@@ -1,0 +1,132 @@
+/**
+ ******************************************************************************
+ * XeniaDestiny: network plumbing for the Destiny localhost-server effort.    *
+ ******************************************************************************
+ * Everything here is driven by environment variables and is inert unless    *
+ * they are set (upstream behaviour is kept otherwise):                       *
+ *   XDR_SRE_STUB=1        funnel every non-loopback TCP connect / UDP        *
+ *                         datagram to the local server (SRE1/SRU1 wire       *
+ *                         format, sre_wire.h = rpcs3/Emu/NP/ServerRE copy)   *
+ *   XDR_STUB_ADDR, XDR_STUB_TCP_PORT, XDR_STUB_UDP_PORT (127.0.0.1, 18080)   *
+ *   XDR_REDIRECT_LOOPBACK=1  also funnel 127/8 destinations                  *
+ *   XDR_NETLOG=<file>     JSONL event log (ServerRE event keys)              *
+ *   XDR_NETLOG_MAX=<n>    data_hex cap in bytes (512)                        *
+ *   XDR_NET_LINK=1        Ethernet link up, XNADDR static/gateway/dns        *
+ *   XDR_LIVE=1            signed in to Live: online XUID, privileges, Gold,  *
+ *                         XAuth, Live hive, title servers (LSP)              *
+ *   XDR_XNADDR_IP=a.b.c.d console IP in XNADDR (10.77.88.2)                  *
+ *   XDR_GAMERTAG=<name>   gamertag of user 0 (XDRGuardian)                   *
+ *   XDR_XAUTH=0           XampXAuthStartup fails (no-token fallback test)    *
+ *   XDR_LSP_SERVERS=ip|info;ip|info  title servers (default 198.18.1.1 with  *
+ *                         ttl,usr,shr,upl,web,prs,std,dbg,bap,dwl)           *
+ *   XDR_XHTTP=0           leave XHttp unimplemented (undefined externs)      *
+ * Multiplayer (PLAN_MP360; all unset = unchanged behaviour):                 *
+ *   XDR_XUID=<16 hex>     user 0's XUID (0009...); also switches on the      *
+ *                         per-console identity derived from XDR_XNADDR_IP    *
+ *                         (MAC, abOnline, XNKID/key from the XUID) and the   *
+ *                         peer / QoS exports. XDR_MP=1 switches them on      *
+ *                         without an XUID.                                   *
+ *   XDR_REDIRECT_ONLY=<CIDR,...>  stub mode funnels only these ranges        *
+ *   XDR_PEER_CIDRS=<CIDR,...>  only these addresses count as peers (default any)*
+ *   XDR_INVITE_FILE=<path>  one 0x54-byte XINVITE_INFO answered once to      *
+ *                         XLiveBase 0x58023 (then renamed <path>.done)       *
+ *   XDR_XLOG=1            info-level log of XGI / XLiveBase / XAM messages   *
+ ******************************************************************************
+ */
+
+#ifndef XENIA_KERNEL_XAM_XDR_NET_H_
+#define XENIA_KERNEL_XAM_XDR_NET_H_
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace xe {
+namespace kernel {
+namespace xam {
+namespace xdr {
+
+struct LspServer {
+  uint32_t ip;  // host order
+  std::string info;
+};
+
+struct NetConfig {
+  bool stub = false;
+  std::string stub_addr = "127.0.0.1";
+  uint16_t tcp_port = 18080;
+  uint16_t udp_port = 18080;
+  bool redirect_loopback = false;
+  bool link = false;
+  bool live = false;
+  bool xauth = true;
+  bool xhttp = true;
+  uint32_t xnaddr_ip = 0x0A4D5802;  // 10.77.88.2, host order
+  std::string gamertag = "XDRGuardian";
+  std::string pokes;
+  std::vector<LspServer> lsp;
+  size_t netlog_max = 512;
+  // XeniaDestiny (PLAN_MP360):
+  bool xuid_set = false;
+  uint64_t xuid = 0;
+  bool mp = false;  // per-console identity + peer / QoS exports
+  std::vector<std::pair<uint32_t, uint32_t>> redirect_only;  // (net, mask), host order
+  std::string invite_file;
+  std::vector<std::pair<uint32_t, uint32_t>> peer_cidrs;  // XDR_PEER_CIDRS (empty = any real address)
+  bool xlog = false;
+  uint32_t stub_ip = 0;  // stub_addr as host-order IP (0 when unset)
+};
+
+const NetConfig& Config();
+
+// Fake-IP table (host order). Host names given to Xenia (XHttpConnect) get 198.18.0.N;
+// LSP title servers are registered under their ip with the name "lsp".
+uint32_t FakeIpForHost(const std::string& host);
+std::string HostForIp(uint32_t ip);
+void RegisterIpName(uint32_t ip, const std::string& name);
+std::string IpToString(uint32_t ip);
+
+bool ShouldFunnel(uint32_t ip);
+// Connects fd to the stub's TCP port with the fd temporarily in blocking mode and writes the SRE1
+// preamble; the fd's flags are restored. Returns 0 or an errno value.
+int FunnelTcpConnect(int fd, uint32_t orig_ip, uint16_t orig_port, const std::string& host, int sock_id);
+// New blocking TCP socket to the stub with the preamble written. Returns fd >= 0, or -errno.
+int FunnelTcpOpen(uint32_t orig_ip, uint16_t orig_port, const std::string& host, int id);
+// Fills a sockaddr_in for the stub's UDP port (returns false when stub mode is off).
+bool StubUdpAddr(void* sockaddr_in_out);
+
+// XDR_POKE=addr:size:expected:value[,...] (hex; size 1, 2 or 4; big-endian guest values): guest
+// data/code writes applied once when the title module is launched, each only if the current value
+// equals <expected> (otherwise refused and logged). translate maps a guest address to host memory.
+void ApplyPokes(uint8_t* (*translate)(void* ctx, uint32_t addr), void* ctx);
+
+// errno -> Winsock error (WSAEWOULDBLOCK 10035 ...). in_connect maps EINPROGRESS to 10035.
+uint32_t ErrnoToWsa(int e, bool in_connect = false);
+
+// JSONL netlog. Inert unless XDR_NETLOG is set.
+bool NetlogEnabled();
+class Event {
+ public:
+  Event(const char* type, const char* op);
+  Event& Str(const char* key, std::string_view v);
+  Event& Num(const char* key, int64_t v);
+  Event& Hex(const char* key, uint64_t v);
+  Event& Bool(const char* key, bool v);
+  Event& Data(const void* p, size_t n);  // "len" + capped "data_hex"
+  Event& DataKey(const char* key, const void* p, size_t n);  // capped hex under <key>
+  void Emit();
+
+ private:
+  std::string s_;
+  bool on_;
+};
+
+}  // namespace xdr
+}  // namespace xam
+}  // namespace kernel
+}  // namespace xe
+
+#endif  // XENIA_KERNEL_XAM_XDR_NET_H_

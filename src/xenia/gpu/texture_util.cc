@@ -9,6 +9,8 @@
 
 #include "xenia/gpu/texture_util.h"
 
+#include <cstdlib>  // XeniaDestiny
+
 #include <algorithm>
 #include <cstring>
 
@@ -82,6 +84,21 @@ void GetSubresourcesFromFetchConstant(
   if (mip_page == 0) {
     mip_min_level = 0;
     mip_max_level = 0;
+  } else if (fetch.mip_min_level > fetch.mip_max_level && [] {
+               // XeniaDestiny: a fetch constant with mip_min_level >
+               // mip_max_level is clamped to mip_max_level (upstream raised
+               // max to min instead, dropping the base level). Destiny's UI
+               // textures use min 1, max 0 with base_address == mip_address
+               // and only render correctly this way (title screen logo).
+               // Env XDR_MIPCLAMP=0 restores the upstream behavior.
+               static const bool e = [] {
+                 const char* v = std::getenv("XDR_MIPCLAMP");
+                 return !(v && *v == '0');
+               }();
+               return e;
+             }()) {
+    mip_min_level = std::min(uint32_t(fetch.mip_max_level), size_mip_max_level);
+    mip_max_level = mip_min_level;
   } else {
     mip_min_level = std::min(uint32_t(fetch.mip_min_level), size_mip_max_level);
     mip_max_level =

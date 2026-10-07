@@ -2198,12 +2198,30 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
         }
 
         // Apply the exponent bias from the bits 13:18 of the fetch constant
-        // word 4.
+        // word 3 (exp_adjust in xe_gpu_texture_fetch_t, as the DXBC
+        // translator reads it).
+        // XeniaDestiny: upstream read word 4 here, where bits 13:18 are part
+        // of the LOD bias (bits 12:21) - a non-zero LOD bias scaled every
+        // texture fetch result (Destiny's UI: LOD bias -0.5 -> 2^-8, a black
+        // screen on Vulkan).
+        id_vector_temp_.clear();
+        id_vector_temp_.push_back(const_int_0_);
+        id_vector_temp_.push_back(builder_->makeIntConstant(
+            int((fetch_constant_word_0_index + 3) >> 2)));
+        id_vector_temp_.push_back(builder_->makeIntConstant(
+            int((fetch_constant_word_0_index + 3) & 3)));
+        spv::Id fetch_constant_word_3_signed = builder_->createUnaryOp(
+            spv::OpBitcast, type_int_,
+            builder_->createLoad(
+                builder_->createAccessChain(spv::StorageClassUniform,
+                                            uniform_fetch_constants_,
+                                            id_vector_temp_),
+                spv::NoPrecision));
         spv::Id result_exponent_bias = builder_->createBinBuiltinCall(
             type_float_, ext_inst_glsl_std_450_, GLSLstd450Ldexp,
             const_float_1_,
             builder_->createTriOp(spv::OpBitFieldSExtract, type_int_,
-                                  fetch_constant_word_4_signed,
+                                  fetch_constant_word_3_signed,
                                   builder_->makeUintConstant(13),
                                   builder_->makeUintConstant(6)));
         {

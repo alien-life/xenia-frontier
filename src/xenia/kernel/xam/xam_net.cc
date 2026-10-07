@@ -8,6 +8,11 @@
  */
 
 #include <cstring>
+#include <algorithm>  // XeniaDestiny (XNetRandom)
+#include <atomic>     // XeniaDestiny
+#include <cstdlib>    // XeniaDestiny
+#include <mutex>      // XeniaDestiny
+#include <random>     // XeniaDestiny
 
 #include "xenia/base/clock.h"
 #include "xenia/base/logging.h"
@@ -15,12 +20,21 @@
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xam/xam_module.h"
 #include "xenia/kernel/xam/xam_private.h"
+#include "xenia/kernel/xam/xdr_net.h"  // XeniaDestiny
 #include "xenia/kernel/xboxkrnl/xboxkrnl_error.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_threading.h"
 #include "xenia/kernel/xevent.h"
 #include "xenia/kernel/xsocket.h"
 #include "xenia/kernel/xthread.h"
 #include "xenia/xbox.h"
+#include "xenia/kernel/xam/xdr_mp.h"  // XeniaDestiny (PLAN_MP360)
+#include "third_party/fmt/include/fmt/format.h"
+#include <algorithm>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
 
 #ifdef XE_PLATFORM_WIN32
 // NOTE: must be included last as it expects windows.h to already be included.
@@ -31,6 +45,7 @@
 #include <netinet/in.h>
 #include <netinet/ip.h>
 #include <sys/socket.h>
+#include <errno.h>  // XeniaDestiny
 #endif
 
 namespace xe {
@@ -224,10 +239,35 @@ DECLARE_XAM_EXPORT1(NetDll_XNetGetOpt, kNetworking, kSketchy);
 
 dword_result_t NetDll_XNetRandom_entry(dword_t caller, lpvoid_t buffer_ptr,
                                        dword_t length) {
-  // For now, constant values.
-  // This makes replicating things easier.
-  std::memset(buffer_ptr, 0xBB, length);
-
+  // XeniaDestiny: real random bytes. Upstream filled 0xBB, so every game start got the same random seed
+  // (game options +4, 0x8333CF98 = 0xBBBBBBBB): Destiny's data arrays re-initialised their handle salts to the
+  // same values, a stale presentation handle from character creation resolved again in the world load, and
+  // connect state 0x22 (physics_join) never ended (FINDINGS X86/X87). XDR_XNETRANDOM_CONST=1 restores upstream.
+  static const bool const_fill = [] {
+    const char* v = std::getenv("XDR_XNETRANDOM_CONST");
+    return v && v[0] == '1';
+  }();
+  if (const_fill) {
+    std::memset(buffer_ptr, 0xBB, length);
+    return 0;
+  }
+  static std::mutex rng_mutex;
+  static std::mt19937_64 rng{[] {
+    std::random_device rd;
+    return (uint64_t(rd()) << 32) ^ rd();
+  }()};
+  uint8_t* out = buffer_ptr.as<uint8_t*>();
+  {
+    std::lock_guard<std::mutex> lock(rng_mutex);
+    for (uint32_t i = 0; i < length; i += 8) {
+      uint64_t r = rng();
+      std::memcpy(out + i, &r, std::min<uint32_t>(8, length - i));
+    }
+  }
+  static std::atomic<int> logged{0};
+  if (xdr::NetlogEnabled() && logged.fetch_add(1) < 50) {
+    xdr::Event("xnet", "XNetRandom").Num("len", length).Emit();
+  }
   return 0;
 }
 DECLARE_XAM_EXPORT1(NetDll_XNetRandom, kNetworking, kStub);
@@ -449,8 +489,36 @@ struct XnAddrStatus {
   static const uint32_t XNET_GET_XNADDR_TROUBLESHOOT = 0x00008000;
 };
 
-dword_result_t NetDll_XNetGetTitleXnAddr_entry(dword_t caller,
+dword_result_t NetDll_XNetGetTitleXnAddr_impl(dword_t caller,
                                                pointer_t<XNADDR> addr_ptr) {
+  // XeniaDestiny: XDR_NET_LINK=1 reports a static address with gateway and DNS
+  // (plus ONLINE under XDR_LIVE=1), the namespace's address and a stable MAC.
+  const auto& xc = xdr::Config();
+  if (xc.link) {
+    addr_ptr.Zero();
+    addr_ptr->ina.s_addr = htonl(xc.xnaddr_ip);
+    addr_ptr->inaOnline.s_addr = xc.live ? htonl(xc.xnaddr_ip) : 0;
+    addr_ptr->wPortOnline = xc.live ? 3074 : 0;
+    const uint8_t mac[6] = {0x00, 0x22, 0x48, 0x58, 0x44, 0x52};
+    std::memcpy(addr_ptr->abEnet, mac, 6);
+    for (int i = 0; i < 20; ++i) {
+      addr_ptr->abOnline[i] = static_cast<uint8_t>(0x58 + i);
+    }
+    if (xc.mp) {  // XeniaDestiny (PLAN_MP360 G1): per-console identity from the IP
+      xdr::mp::DeriveIdentity(xc.xnaddr_ip, addr_ptr->abEnet, addr_ptr->abOnline);
+    }
+    uint32_t status = XnAddrStatus::XNET_GET_XNADDR_ETHERNET |
+                      XnAddrStatus::XNET_GET_XNADDR_STATIC |
+                      XnAddrStatus::XNET_GET_XNADDR_GATEWAY |
+                      XnAddrStatus::XNET_GET_XNADDR_DNS;
+    if (xc.live) status |= XnAddrStatus::XNET_GET_XNADDR_ONLINE;
+    static bool logged = false;
+    if (!logged) {
+      logged = true;
+      xdr::Event("xnet", "XNetGetTitleXnAddr").Hex("ret", status).Emit();
+    }
+    return status;
+  }
   // Just return a loopback address atm.
   addr_ptr->ina.s_addr = htonl(INADDR_LOOPBACK);
   addr_ptr->inaOnline.s_addr = 0;
@@ -473,6 +541,13 @@ dword_result_t NetDll_XNetGetTitleXnAddr_entry(dword_t caller,
 
   return XnAddrStatus::XNET_GET_XNADDR_STATIC;
 }
+dword_result_t NetDll_XNetGetTitleXnAddr_entry(dword_t caller, pointer_t<XNADDR> addr_ptr) {
+  dword_result_t r = NetDll_XNetGetTitleXnAddr_impl(caller, addr_ptr);
+  if (xdr::Config().xlog) {  // XeniaDestiny (PLAN_MP360 G19)
+    xdr::mp::XnetLog("XNetGetTitleXnAddr", fmt::format("addr={:08X}", addr_ptr.guest_address()) + fmt::format(" -> ina={:08X} online={:08X} port={}", uint32_t(addr_ptr->ina.s_addr), uint32_t(addr_ptr->inaOnline.s_addr), uint16_t(addr_ptr->wPortOnline)), uint32_t(r));
+  }
+  return r;
+}
 DECLARE_XAM_EXPORT1(NetDll_XNetGetTitleXnAddr, kNetworking, kStub);
 
 dword_result_t NetDll_XNetGetDebugXnAddr_entry(dword_t caller,
@@ -484,11 +559,24 @@ dword_result_t NetDll_XNetGetDebugXnAddr_entry(dword_t caller,
 }
 DECLARE_XAM_EXPORT1(NetDll_XNetGetDebugXnAddr, kNetworking, kStub);
 
-dword_result_t NetDll_XNetXnAddrToMachineId_entry(dword_t caller,
+dword_result_t NetDll_XNetXnAddrToMachineId_impl(dword_t caller,
                                                   pointer_t<XNADDR> addr_ptr,
                                                   lpdword_t id_ptr) {
+  // XeniaDestiny (PLAN_MP360 G4): a machine id derived from the XNADDR.
+  if (xdr::Config().mp && addr_ptr && id_ptr) {
+    uint64_t id = xdr::mp::MachineId(reinterpret_cast<const uint8_t*>(addr_ptr.host_address()));
+    xe::store_and_swap<uint64_t>(kernel_memory()->TranslateVirtual(id_ptr.guest_address()), id);
+    return 0;
+  }
   // Tell the caller we're not signed in to live (non-zero ret)
   return 1;
+}
+dword_result_t NetDll_XNetXnAddrToMachineId_entry(dword_t caller, pointer_t<XNADDR> addr_ptr, lpdword_t id_ptr) {
+  dword_result_t r = NetDll_XNetXnAddrToMachineId_impl(caller, addr_ptr, id_ptr);
+  if (xdr::Config().xlog) {  // XeniaDestiny (PLAN_MP360 G19)
+    xdr::mp::XnetLog("XNetXnAddrToMachineId", fmt::format("xnaddr={:08X} out={:08X}", addr_ptr.guest_address(), id_ptr.guest_address()) , uint32_t(r));
+  }
+  return r;
 }
 DECLARE_XAM_EXPORT1(NetDll_XNetXnAddrToMachineId, kNetworking, kStub);
 
@@ -501,19 +589,64 @@ DECLARE_XAM_EXPORT1(NetDll_XNetInAddrToString, kNetworking, kStub);
 
 // This converts a XNet address to an IN_ADDR. The IN_ADDR is used for
 // subsequent socket calls (like a handle to a XNet address)
-dword_result_t NetDll_XNetXnAddrToInAddr_entry(dword_t caller,
+dword_result_t NetDll_XNetXnAddrToInAddr_impl(dword_t caller,
                                                pointer_t<XNADDR> xn_addr,
                                                lpvoid_t xid, lpvoid_t in_addr) {
+  // XeniaDestiny (PLAN_MP360 G4): the peer's real IP (inaOnline, else ina).
+  if (xdr::Config().mp && xn_addr && in_addr) {
+    uint32_t ip = ntohl(xn_addr->inaOnline.s_addr ? xn_addr->inaOnline.s_addr
+                                                  : xn_addr->ina.s_addr);
+    if (xdr::mp::IsPeerAddr(ip)) {
+      uint64_t id = xid ? xe::load_and_swap<uint64_t>(
+                              kernel_memory()->TranslateVirtual(xid.guest_address()))
+                        : 0;
+      uint32_t secure = xdr::mp::SecureFor(ip);  // the title only connects first-octet-0 addresses
+      xdr::mp::RegisterPeer(secure, reinterpret_cast<const uint8_t*>(xn_addr.host_address()), id);
+      xe::store_and_swap<uint32_t>(kernel_memory()->TranslateVirtual(in_addr.guest_address()), secure);
+      xdr::Event("xnet", "XNetXnAddrToInAddr").Str("ip", xdr::IpToString(ip)).Str("secure", xdr::IpToString(secure)).Num("ret", 0).Emit();
+      return 0;
+    }
+  }
   return 1;
+}
+dword_result_t NetDll_XNetXnAddrToInAddr_entry(dword_t caller, pointer_t<XNADDR> xn_addr, lpvoid_t xid, lpvoid_t in_addr) {
+  dword_result_t r = NetDll_XNetXnAddrToInAddr_impl(caller, xn_addr, xid, in_addr);
+  if (xdr::Config().xlog) {  // XeniaDestiny (PLAN_MP360 G19)
+    xdr::mp::XnetLog("XNetXnAddrToInAddr", fmt::format("xnaddr={:08X} xnkid={:08X} out={:08X} ina={} inaOnline={}", xn_addr.guest_address(), xid.guest_address(), in_addr.guest_address(), xn_addr ? xdr::IpToString(ntohl(xn_addr->ina.s_addr)) : "-", xn_addr ? xdr::IpToString(ntohl(xn_addr->inaOnline.s_addr)) : "-") , uint32_t(r));
+  }
+  return r;
 }
 DECLARE_XAM_EXPORT1(NetDll_XNetXnAddrToInAddr, kNetworking, kStub);
 
 // Does the reverse of the above.
 // FIXME: Arguments may not be correct.
-dword_result_t NetDll_XNetInAddrToXnAddr_entry(dword_t caller, lpvoid_t in_addr,
+dword_result_t NetDll_XNetInAddrToXnAddr_impl(dword_t caller, dword_t in_addr,
                                                pointer_t<XNADDR> xn_addr,
                                                lpvoid_t xid) {
+  // XeniaDestiny (PLAN_MP360 G4): the registered entry, else rebuilt from the IP.
+  if (xdr::Config().mp && xn_addr) {
+    uint32_t ip = in_addr;
+    const bool secure_known = (ip >> 24) == 0 && xdr::mp::RealForSecure(ip, nullptr);
+    if (secure_known || xdr::mp::IsPeerAddr(ip)) {
+      uint8_t buf[36];
+      uint64_t id = 0;
+      if (!xdr::mp::LookupPeer(ip, buf, &id)) xdr::mp::BuildXnAddr(ip, buf);
+      std::memcpy(reinterpret_cast<void*>(xn_addr.host_address()), buf, 36);
+      if (xid) {
+        xe::store_and_swap<uint64_t>(kernel_memory()->TranslateVirtual(xid.guest_address()), id);
+      }
+      xdr::Event("xnet", "XNetInAddrToXnAddr").Str("ip", xdr::IpToString(ip)).Num("ret", 0).Emit();
+      return 0;
+    }
+  }
   return 1;
+}
+dword_result_t NetDll_XNetInAddrToXnAddr_entry(dword_t caller, dword_t in_addr, pointer_t<XNADDR> xn_addr, lpvoid_t xid) {
+  dword_result_t r = NetDll_XNetInAddrToXnAddr_impl(caller, in_addr, xn_addr, xid);
+  if (xdr::Config().xlog) {  // XeniaDestiny (PLAN_MP360 G19)
+    xdr::mp::XnetLog("XNetInAddrToXnAddr", fmt::format("ina={} out={:08X} xnkid={:08X}", xdr::IpToString(in_addr), xn_addr.guest_address(), xid.guest_address()) , uint32_t(r));
+  }
+  return r;
 }
 DECLARE_XAM_EXPORT1(NetDll_XNetInAddrToXnAddr, kNetworking, kStub);
 
@@ -535,7 +668,18 @@ struct XEthernetStatus {
 };
 
 dword_result_t NetDll_XNetGetEthernetLinkStatus_entry(dword_t caller) {
-  return 0;
+  // XeniaDestiny: XDR_NET_LINK=1 -> ACTIVE | 100MBPS | FULL_DUPLEX (wired).
+  uint32_t ret = xdr::Config().link
+                     ? (XEthernetStatus::XNET_ETHERNET_LINK_ACTIVE |
+                        XEthernetStatus::XNET_ETHERNET_LINK_100MBPS |
+                        XEthernetStatus::XNET_ETHERNET_LINK_FULL_DUPLEX)
+                     : 0;
+  static int logged = 0;
+  if (logged < 3) {
+    ++logged;
+    xdr::Event("xnet", "XNetGetEthernetLinkStatus").Hex("ret", ret).Emit();
+  }
+  return ret;
 }
 DECLARE_XAM_EXPORT1(NetDll_XNetGetEthernetLinkStatus, kNetworking, kStub);
 
@@ -589,22 +733,210 @@ dword_result_t NetDll_XNetQosServiceLookup_entry(dword_t caller, dword_t flags,
 }
 DECLARE_XAM_EXPORT1(NetDll_XNetQosServiceLookup, kNetworking, kStub);
 
+// XeniaDestiny (PLAN_MP360 G6): a QoS lookup runs on a worker thread that probes the
+// peers' UDP 3074 responders (xdr_mp.cc) and fills the XNQOS block in guest memory.
+// Layout (guest order): u32 count, u32 count_pending, then count x 24-byte XNQOSINFO
+// {u8 flags, u8 rsv, u16 xmit, u16 recv, u16 cb, u32 pb, u16 rtt_min, u16 rtt_med, u32 up, u32 down}.
+namespace {
+struct QosLookupState {
+  std::mutex mutex;
+  bool done = false;
+  bool released = false;
+  uint32_t guest = 0;
+  std::vector<uint32_t> data_blocks;
+};
+std::mutex g_qos_lookups_mutex;
+std::map<uint32_t, std::shared_ptr<QosLookupState>> g_qos_lookups;
+
+void QosFreeLocked(QosLookupState* st) {
+  for (uint32_t b : st->data_blocks) {
+    kernel_memory()->SystemHeapFree(b);
+  }
+  st->data_blocks.clear();
+  kernel_memory()->SystemHeapFree(st->guest);
+}
+}  // namespace
+
+dword_result_t NetDll_XNetQosLookup_impl(
+    dword_t caller, dword_t cxna, lpdword_t apxna, lpdword_t apxnkid,
+    lpdword_t apxnkey, dword_t cina, lpdword_t aina, lpdword_t axnkid,
+    dword_t probes, dword_t bps, dword_t flags, dword_t event_handle,
+    lpdword_t pqos) {
+  // Unexported (undefined extern, returns the caller value) unless multiplayer is on.
+  if (!xdr::Config().mp) {
+    return uint32_t(caller);
+  }
+  uint32_t n = std::min<uint32_t>(cxna, 32);
+  uint32_t guest = kernel_memory()->SystemHeapAlloc(8 + 24 * std::max<uint32_t>(n, 1));
+  auto* g = kernel_memory()->TranslateVirtual<uint8_t*>(guest);
+  xe::store_and_swap<uint32_t>(g + 0, n);
+  xe::store_and_swap<uint32_t>(g + 4, n);
+  if (pqos) {
+    *pqos = guest;
+  }
+  struct Target {
+    uint32_t ip;
+    uint64_t xnkid;
+  };
+  std::vector<Target> targets;
+  for (uint32_t i = 0; i < n; ++i) {
+    Target t{0, 0};
+    auto rd = [](lpdword_t& arr, uint32_t idx) -> uint32_t {
+      return arr ? xe::load_and_swap<uint32_t>(
+                       kernel_memory()->TranslateVirtual(arr.guest_address() + 4 * idx))
+                 : 0;
+    };
+    uint32_t xp = rd(apxna, i);
+    uint32_t kp = rd(apxnkid, i);
+    if (xp) {
+      auto* x = kernel_memory()->TranslateVirtual<XNADDR*>(xp);
+      t.ip = ntohl(x->inaOnline.s_addr ? x->inaOnline.s_addr : x->ina.s_addr);
+    }
+    if (kp) {
+      t.xnkid = xe::load_and_swap<uint64_t>(kernel_memory()->TranslateVirtual(kp));
+    }
+    targets.push_back(t);
+  }
+  auto st = std::make_shared<QosLookupState>();
+  st->guest = guest;
+  {
+    std::lock_guard<std::mutex> lock(g_qos_lookups_mutex);
+    g_qos_lookups[guest] = st;
+  }
+  xdr::Event("xnet", "XNetQosLookup").Num("count", n).Num("probes", probes).Emit();
+  KernelState* ks = kernel_state();
+  uint32_t ev_handle = event_handle;
+  uint32_t nprobes = probes ? uint32_t(probes) : 2;
+  std::thread([ks, st, targets, nprobes, ev_handle, guest]() {
+    for (uint32_t i = 0; i < targets.size(); ++i) {
+      xdr::mp::QosProbeResult r;
+      if (xdr::mp::IsPeerAddr(targets[i].ip)) {
+        xdr::mp::QosProbe(targets[i].ip, targets[i].xnkid, int(nprobes), &r);
+      }
+      std::lock_guard<std::mutex> lock(st->mutex);
+      if (st->released) {
+        continue;
+      }
+      auto* e = kernel_memory()->TranslateVirtual<uint8_t*>(guest + 8 + 24 * i);
+      std::memset(e, 0, 24);
+      e[0] = 0x01 | (r.contacted ? 0x02 : 0) | (r.data_len ? 0x08 : 0);
+      xe::store_and_swap<uint16_t>(e + 2, r.xmit);
+      xe::store_and_swap<uint16_t>(e + 4, r.recv);
+      if (r.data_len) {
+        uint32_t blk = kernel_memory()->SystemHeapAlloc(r.data_len);
+        std::memcpy(kernel_memory()->TranslateVirtual<uint8_t*>(blk), r.data, r.data_len);
+        st->data_blocks.push_back(blk);
+        xe::store_and_swap<uint16_t>(e + 6, uint16_t(r.data_len));
+        xe::store_and_swap<uint32_t>(e + 8, blk);
+      }
+      xe::store_and_swap<uint16_t>(e + 12, r.rtt_min);
+      xe::store_and_swap<uint16_t>(e + 14, r.rtt_med);
+      auto* g2 = kernel_memory()->TranslateVirtual<uint8_t*>(guest);
+      xe::store_and_swap<uint32_t>(g2 + 4, uint32_t(targets.size() - i - 1));
+      xdr::Event("xnet", "XNetQosResult").Str("ip", xdr::IpToString(targets[i].ip))
+          .Bool("contacted", r.contacted).Num("recv", r.recv).Num("rtt_min", r.rtt_min).Emit();
+    }
+    bool free_now;
+    {
+      std::lock_guard<std::mutex> lock(st->mutex);
+      st->done = true;
+      free_now = st->released;
+      if (free_now) QosFreeLocked(st.get());
+    }
+    if (ev_handle && !free_now) {
+      auto ev = ks->object_table()->LookupObject<XEvent>(ev_handle);
+      if (ev) ev->Set(0, false);
+    }
+  }).detach();
+  return 0;
+}
+dword_result_t NetDll_XNetQosLookup_entry(dword_t caller, dword_t cxna, lpdword_t apxna, lpdword_t apxnkid, lpdword_t apxnkey, dword_t cina, lpdword_t aina, lpdword_t axnkid, dword_t probes, dword_t bps, dword_t flags, dword_t event_handle, lpdword_t pqos) {
+  dword_result_t r = NetDll_XNetQosLookup_impl(caller, cxna, apxna, apxnkid, apxnkey, cina, aina, axnkid, probes, bps, flags, event_handle, pqos);
+  if (xdr::Config().xlog) {  // XeniaDestiny (PLAN_MP360 G19)
+    xdr::mp::XnetLog("XNetQosLookup", fmt::format("cxna={} cina={} probes={} bps={} flags={:X} event={:X}", uint32_t(cxna), uint32_t(cina), uint32_t(probes), uint32_t(bps), uint32_t(flags), uint32_t(event_handle)) , uint32_t(r));
+  }
+  return r;
+}
+DECLARE_XAM_EXPORT1(NetDll_XNetQosLookup, kNetworking, kStub);
+
 dword_result_t NetDll_XNetQosRelease_entry(dword_t caller,
                                            pointer_t<XNQOS> qos) {
   if (!qos) {
     return X_STATUS_INVALID_PARAMETER;
+  }
+  if (xdr::Config().mp) {  // XeniaDestiny (G6): free after the worker is done
+    std::shared_ptr<QosLookupState> st;
+    {
+      std::lock_guard<std::mutex> lock(g_qos_lookups_mutex);
+      auto it = g_qos_lookups.find(qos.guest_address());
+      if (it != g_qos_lookups.end()) {
+        st = it->second;
+        g_qos_lookups.erase(it);
+      }
+    }
+    if (st) {
+      std::lock_guard<std::mutex> lock(st->mutex);
+      st->released = true;
+      if (st->done) QosFreeLocked(st.get());
+      return 0;
+    }
   }
   kernel_memory()->SystemHeapFree(qos.guest_address());
   return 0;
 }
 DECLARE_XAM_EXPORT1(NetDll_XNetQosRelease, kNetworking, kStub);
 
-dword_result_t NetDll_XNetQosListen_entry(dword_t caller, lpvoid_t id,
+dword_result_t NetDll_XNetQosListen_impl(dword_t caller, lpvoid_t id,
                                           lpvoid_t data, dword_t data_size,
                                           dword_t r7, dword_t flags) {
+  if (xdr::Config().mp && id) {  // XeniaDestiny (G6)
+    uint64_t xnkid =
+        xe::load_and_swap<uint64_t>(kernel_memory()->TranslateVirtual(id.guest_address()));
+    std::vector<uint8_t> buf;
+    if ((flags & 0x04) && data && data_size) {
+      uint32_t n = std::min<uint32_t>(data_size, 512);
+      buf.assign(kernel_memory()->TranslateVirtual<uint8_t*>(data.guest_address()),
+                 kernel_memory()->TranslateVirtual<uint8_t*>(data.guest_address()) + n);
+    }
+    xdr::mp::QosListen(xnkid, buf.data(), uint32_t(buf.size()), flags);
+    xdr::Event("xnet", "XNetQosListen").Hex("xnkid", xnkid).Hex("flags", flags)
+        .Num("size", data_size).Emit();
+    return 0;
+  }
   return X_ERROR_FUNCTION_FAILED;
 }
+dword_result_t NetDll_XNetQosListen_entry(dword_t caller, lpvoid_t id, lpvoid_t data, dword_t data_size, dword_t r7, dword_t flags) {
+  dword_result_t r = NetDll_XNetQosListen_impl(caller, id, data, data_size, r7, flags);
+  if (xdr::Config().xlog) {  // XeniaDestiny (PLAN_MP360 G19)
+    xdr::mp::XnetLog("XNetQosListen", fmt::format("id={:08X} size={} bps={} flags={:X}", id.guest_address(), uint32_t(data_size), uint32_t(r7), uint32_t(flags)) , uint32_t(r));
+  }
+  return r;
+}
 DECLARE_XAM_EXPORT1(NetDll_XNetQosListen, kNetworking, kStub);
+
+dword_result_t NetDll_XNetQosGetListenStats_impl(dword_t caller, lpvoid_t id,
+                                                  lpvoid_t stats) {
+  if (!xdr::Config().mp) {
+    return uint32_t(caller);  // undefined extern, as before
+  }
+  uint32_t v[7];
+  if (!id || !stats ||
+      !xdr::mp::QosListenStats(
+          xe::load_and_swap<uint64_t>(kernel_memory()->TranslateVirtual(id.guest_address())), v)) {
+    return X_ERROR_FUNCTION_FAILED;
+  }
+  auto* p = kernel_memory()->TranslateVirtual<uint8_t*>(stats.guest_address());
+  for (int i = 0; i < 7; ++i) xe::store_and_swap<uint32_t>(p + 4 * i, v[i]);
+  return 0;
+}
+dword_result_t NetDll_XNetQosGetListenStats_entry(dword_t caller, lpvoid_t id, lpvoid_t stats) {
+  dword_result_t r = NetDll_XNetQosGetListenStats_impl(caller, id, stats);
+  if (xdr::Config().xlog) {  // XeniaDestiny (PLAN_MP360 G19)
+    xdr::mp::XnetLog("XNetQosGetListenStats", fmt::format("id={:08X}", id.guest_address()) , uint32_t(r));
+  }
+  return r;
+}
+DECLARE_XAM_EXPORT1(NetDll_XNetQosGetListenStats, kNetworking, kStub);
 
 dword_result_t NetDll_inet_addr_entry(lpstring_t addr_ptr) {
   if (!addr_ptr) {
@@ -675,7 +1007,7 @@ int_result_t NetDll_shutdown_entry(dword_t caller, dword_t socket_handle,
     uint32_t error_code = WSAGetLastError();
     XThread::SetLastError(error_code);
 #else
-    XThread::SetLastError(0x0);
+    XThread::SetLastError(xdr::ErrnoToWsa(errno));  // XeniaDestiny
 #endif
   }
   return ret;
@@ -694,6 +1026,9 @@ dword_result_t NetDll_setsockopt_entry(dword_t caller, dword_t socket_handle,
   }
 
   X_STATUS status = socket->SetOption(level, optname, optval_ptr, optlen);
+  if (XFAILED(status)) {
+    XThread::SetLastError(xdr::ErrnoToWsa(errno));  // XeniaDestiny
+  }
   return XSUCCEEDED(status) ? 0 : -1;
 }
 DECLARE_XAM_EXPORT1(NetDll_setsockopt, kNetworking, kImplemented);
@@ -710,7 +1045,7 @@ dword_result_t NetDll_ioctlsocket_entry(dword_t caller, dword_t socket_handle,
 
   X_STATUS status = socket->IOControl(cmd, arg_ptr);
   if (XFAILED(status)) {
-    XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
+    XThread::SetLastError(xdr::ErrnoToWsa(errno));  // XeniaDestiny
     return -1;
   }
 
@@ -733,7 +1068,7 @@ dword_result_t NetDll_bind_entry(dword_t caller, dword_t socket_handle,
   N_XSOCKADDR_IN native_name(name);
   X_STATUS status = socket->Bind(&native_name, namelen);
   if (XFAILED(status)) {
-    XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
+    XThread::SetLastError(xdr::ErrnoToWsa(errno));  // XeniaDestiny
     return -1;
   }
 
@@ -755,7 +1090,8 @@ dword_result_t NetDll_connect_entry(dword_t caller, dword_t socket_handle,
   N_XSOCKADDR native_name(name);
   X_STATUS status = socket->Connect(&native_name, namelen);
   if (XFAILED(status)) {
-    XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
+    // XeniaDestiny: WSAEWOULDBLOCK for a pending non-blocking connect, etc.
+    XThread::SetLastError(xdr::ErrnoToWsa(errno, true));
     return -1;
   }
 
@@ -775,7 +1111,7 @@ dword_result_t NetDll_listen_entry(dword_t caller, dword_t socket_handle,
 
   X_STATUS status = socket->Listen(backlog);
   if (XFAILED(status)) {
-    XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
+    XThread::SetLastError(xdr::ErrnoToWsa(errno));  // XeniaDestiny
     return -1;
   }
 
@@ -810,6 +1146,7 @@ dword_result_t NetDll_accept_entry(dword_t caller, dword_t socket_handle,
 
     return new_socket->handle();
   } else {
+    XThread::SetLastError(xdr::ErrnoToWsa(errno));  // XeniaDestiny
     return -1;
   }
 }
@@ -826,7 +1163,7 @@ struct host_set {
 
   void Load(const x_fd_set* guest_set) {
     assert_true(guest_set->fd_count < 64);
-    this->count = guest_set->fd_count;
+    this->count = std::min<uint32_t>(guest_set->fd_count, 64);  // XeniaDestiny
     for (uint32_t i = 0; i < this->count; ++i) {
       auto socket_handle = static_cast<X_HANDLE>(guest_set->fd_array[i]);
       if (socket_handle == -1) {
@@ -837,6 +1174,10 @@ struct host_set {
       auto socket =
           kernel_state()->object_table()->LookupObject<XSocket>(socket_handle);
       assert_not_null(socket);
+      if (!socket) {  // XeniaDestiny: a closed handle must not crash select
+        this->count = i;
+        break;
+      }
       this->sockets[i] = socket;
     }
   }
@@ -901,7 +1242,15 @@ int_result_t NetDll_select_entry(int_t caller, int_t nfds,
         reinterpret_cast<int32_t*>(&timeout.tv_usec));
     timeout_in = &timeout;
   }
-  int ret = select(nfds, readfds ? &native_readfds : nullptr,
+  // XeniaDestiny: the guest's nfds means nothing to the host; pass the highest
+  // native fd + 1.
+  int max_fd = -1;
+  for (auto* hs : {&host_readfds, &host_writefds, &host_exceptfds}) {
+    for (uint32_t i = 0; i < hs->count; ++i) {
+      max_fd = std::max(max_fd, static_cast<int>(hs->sockets[i]->native_handle()));
+    }
+  }
+  int ret = select(max_fd + 1, readfds ? &native_readfds : nullptr,
                    writefds ? &native_writefds : nullptr,
                    exceptfds ? &native_exceptfds : nullptr, timeout_in);
   if (readfds) {
@@ -918,6 +1267,9 @@ int_result_t NetDll_select_entry(int_t caller, int_t nfds,
   }
 
   // TODO(gibbed): modify ret to be what's actually copied to the guest fd_sets?
+  if (ret < 0) {
+    XThread::SetLastError(xdr::ErrnoToWsa(errno));  // XeniaDestiny
+  }
   return ret;
 }
 DECLARE_XAM_EXPORT1(NetDll_select, kNetworking, kImplemented);
@@ -933,7 +1285,11 @@ dword_result_t NetDll_recv_entry(dword_t caller, dword_t socket_handle,
     return -1;
   }
 
-  return socket->Recv(buf_ptr, buf_len, flags);
+  int ret = socket->Recv(buf_ptr, buf_len, flags);
+  if (ret < 0) {
+    XThread::SetLastError(xdr::ErrnoToWsa(errno));  // XeniaDestiny
+  }
+  return ret;
 }
 DECLARE_XAM_EXPORT1(NetDll_recv, kNetworking, kImplemented);
 
@@ -974,7 +1330,7 @@ dword_result_t NetDll_recvfrom_entry(dword_t caller, dword_t socket_handle,
     uint32_t error_code = WSAGetLastError();
     XThread::SetLastError(error_code);
 #else
-    XThread::SetLastError(0x0);
+    XThread::SetLastError(xdr::ErrnoToWsa(errno));  // XeniaDestiny
 #endif
   }
 
@@ -993,7 +1349,11 @@ dword_result_t NetDll_send_entry(dword_t caller, dword_t socket_handle,
     return -1;
   }
 
-  return socket->Send(buf_ptr, buf_len, flags);
+  int ret = socket->Send(buf_ptr, buf_len, flags);
+  if (ret < 0) {
+    XThread::SetLastError(xdr::ErrnoToWsa(errno));  // XeniaDestiny
+  }
+  return ret;
 }
 DECLARE_XAM_EXPORT1(NetDll_send, kNetworking, kImplemented);
 
@@ -1010,8 +1370,17 @@ dword_result_t NetDll_sendto_entry(dword_t caller, dword_t socket_handle,
     return -1;
   }
 
-  N_XSOCKADDR_IN native_to(to_ptr);
-  return socket->SendTo(buf_ptr, buf_len, flags, &native_to, to_len);
+  // XeniaDestiny: a null destination (connected UDP socket) stays null.
+  N_XSOCKADDR_IN native_to;
+  if (to_ptr) {
+    native_to = *to_ptr;
+  }
+  int ret = socket->SendTo(buf_ptr, buf_len, flags,
+                           to_ptr ? &native_to : nullptr, to_len);
+  if (ret < 0) {
+    XThread::SetLastError(xdr::ErrnoToWsa(errno));
+  }
+  return ret;
 }
 DECLARE_XAM_EXPORT1(NetDll_sendto, kNetworking, kImplemented);
 
@@ -1032,6 +1401,273 @@ void NetDll_WSASetLastError_entry(dword_t error_code) {
   XThread::SetLastError(error_code);
 }
 DECLARE_XAM_EXPORT1(NetDll_WSASetLastError, kNetworking, kImplemented);
+
+// ---------------------------------------------------------------------------
+// XeniaDestiny: Xbox Live plumbing Destiny needs (gated by XDR_LIVE / XDR_*;
+// see xdr_net.h). Without XDR_LIVE these report "not signed in / no service".
+// ---------------------------------------------------------------------------
+
+struct X_SGADDR {
+  in_addr ina_security_gateway;
+  xe::be<uint32_t> security_parameter_index;
+  xe::be<uint64_t> xbox_id;
+  uint8_t reserved[4];
+};
+
+dword_result_t NetDll_XnpLogonGetStatus_entry(dword_t caller,
+                                              pointer_t<X_SGADDR> sgaddr_ptr,
+                                              lpdword_t reason_ptr) {
+  if (sgaddr_ptr) {
+    sgaddr_ptr.Zero();
+  }
+  if (reason_ptr) {
+    *reason_ptr = 0;
+  }
+  xdr::Event("xnet", "XnpLogonGetStatus").Num("ret", 0).Emit();
+  return 0;
+}
+DECLARE_XAM_EXPORT1(NetDll_XnpLogonGetStatus, kNetworking, kStub);
+
+dword_result_t XNetLogonGetTitleID_entry(dword_t caller, lpvoid_t params) {
+  return kernel_state()->title_id();
+}
+DECLARE_XAM_EXPORT1(XNetLogonGetTitleID, kNetworking, kImplemented);
+
+// Title servers (LSP): the address from the enumeration is used as-is.
+dword_result_t NetDll_XNetServerToInAddr_entry(dword_t caller,
+                                               dword_t server_addr,
+                                               dword_t service_id,
+                                               lpdword_t pina) {
+  uint32_t ret = 0;
+  if (!xdr::Config().live) {
+    ret = 10050;  // WSAENETDOWN
+  } else if (!server_addr || !pina) {
+    ret = 10022;  // WSAEINVAL
+  } else {
+    // in_addr bytes in guest memory are network order = the BE value.
+    *pina = server_addr.value();
+  }
+  xdr::Event("xnet", "XNetServerToInAddr")
+      .Str("server", xdr::IpToString(server_addr))
+      .Hex("service_id", service_id)
+      .Num("ret", ret)
+      .Emit();
+  return ret;
+}
+DECLARE_XAM_EXPORT1(NetDll_XNetServerToInAddr, kNetworking, kImplemented);
+
+dword_result_t NetDll_XNetConnect_impl(dword_t caller, dword_t addr) {
+  xdr::Event("xnet", "XNetConnect")
+      .Str("addr", xdr::IpToString(addr))
+      .Num("ret", 0)
+      .Emit();
+  return 0;
+}
+dword_result_t NetDll_XNetConnect_entry(dword_t caller, dword_t addr) {
+  dword_result_t r = NetDll_XNetConnect_impl(caller, addr);
+  if (xdr::Config().xlog) {  // XeniaDestiny (PLAN_MP360 G19)
+    xdr::mp::XnetLog("XNetConnect", fmt::format("addr={}", xdr::IpToString(addr)) , uint32_t(r));
+  }
+  return r;
+}
+DECLARE_XAM_EXPORT1(NetDll_XNetConnect, kNetworking, kStub);
+
+dword_result_t NetDll_XNetGetConnectStatus_impl(dword_t caller, dword_t addr) {
+  // XNET_CONNECT_STATUS_CONNECTED (secure association not emulated).
+  uint32_t ret = xdr::Config().live ? 2 : 3;  // 3 = LOST
+  if (xdr::Config().mp) {  // XeniaDestiny (G5): a registered peer is CONNECTED
+    uint8_t xa[36];
+    if (xdr::mp::LookupPeer(addr, xa, nullptr)) ret = 2;
+  }
+  static int logged = 0;
+  if (logged < 20) {
+    ++logged;
+    xdr::Event("xnet", "XNetGetConnectStatus")
+        .Str("addr", xdr::IpToString(addr))
+        .Num("ret", ret)
+        .Emit();
+  }
+  return ret;
+}
+dword_result_t NetDll_XNetGetConnectStatus_entry(dword_t caller, dword_t addr) {
+  dword_result_t r = NetDll_XNetGetConnectStatus_impl(caller, addr);
+  if (xdr::Config().xlog) {  // XeniaDestiny (PLAN_MP360 G19)
+    xdr::mp::XnetLog("XNetGetConnectStatus", fmt::format("addr={}", xdr::IpToString(addr)) , uint32_t(r));
+  }
+  return r;
+}
+DECLARE_XAM_EXPORT1(NetDll_XNetGetConnectStatus, kNetworking, kStub);
+
+dword_result_t NetDll_XNetUnregisterInAddr_impl(dword_t caller, dword_t addr) {
+  if (xdr::Config().mp) xdr::mp::UnregisterPeer(addr);  // XeniaDestiny (G4)
+  xdr::Event("xnet", "XNetUnregisterInAddr")
+      .Str("addr", xdr::IpToString(addr))
+      .Emit();
+  return 0;
+}
+dword_result_t NetDll_XNetUnregisterInAddr_entry(dword_t caller, dword_t addr) {
+  dword_result_t r = NetDll_XNetUnregisterInAddr_impl(caller, addr);
+  if (xdr::Config().xlog) {  // XeniaDestiny (PLAN_MP360 G19)
+    xdr::mp::XnetLog("XNetUnregisterInAddr", fmt::format("addr={}", xdr::IpToString(addr)) , uint32_t(r));
+  }
+  return r;
+}
+DECLARE_XAM_EXPORT1(NetDll_XNetUnregisterInAddr, kNetworking, kStub);
+
+dword_result_t NetDll_XNetUnregisterKey_impl(dword_t caller, lpvoid_t key_id) {
+  return 0;
+}
+dword_result_t NetDll_XNetUnregisterKey_entry(dword_t caller, lpvoid_t key_id) {
+  dword_result_t r = NetDll_XNetUnregisterKey_impl(caller, key_id);
+  if (xdr::Config().xlog) {  // XeniaDestiny (PLAN_MP360 G19)
+    xdr::mp::XnetLog("XNetUnregisterKey", fmt::format("key={:08X}", key_id.guest_address()) , uint32_t(r));
+  }
+  return r;
+}
+DECLARE_XAM_EXPORT1(NetDll_XNetUnregisterKey, kNetworking, kStub);
+
+// Destiny's socket helper sends with two WSABUFs (0x82539E78).
+dword_result_t NetDll_WSASend_entry(dword_t caller, dword_t socket_handle,
+                                    pointer_t<XWSABUF> buffers,
+                                    dword_t num_buffers,
+                                    lpdword_t num_bytes_sent, dword_t flags,
+                                    pointer_t<XWSAOVERLAPPED> overlapped,
+                                    lpvoid_t completion_routine) {
+  auto socket =
+      kernel_state()->object_table()->LookupObject<XSocket>(socket_handle);
+  if (!socket) {
+    XThread::SetLastError(0x2736);  // WSAENOTSOCK
+    return -1;
+  }
+  if (overlapped || completion_routine) {
+    xdr::Event("socket", "WSASend").Str("result", "overlapped unsupported").Emit();
+  }
+  std::vector<uint8_t> data;
+  for (uint32_t i = 0; i < num_buffers; i++) {
+    const uint8_t* b =
+        kernel_memory()->TranslateVirtual<const uint8_t*>(buffers[i].buf_ptr);
+    data.insert(data.end(), b, b + buffers[i].len);
+  }
+  int ret = socket->Send(data.data(), static_cast<uint32_t>(data.size()), flags);
+  if (ret < 0) {
+    XThread::SetLastError(xdr::ErrnoToWsa(errno));
+    return -1;
+  }
+  if (num_bytes_sent) {
+    *num_bytes_sent = static_cast<uint32_t>(ret);
+  }
+  return 0;
+}
+DECLARE_XAM_EXPORT1(NetDll_WSASend, kNetworking, kImplemented);
+
+// Live hive: Destiny reads "LiveServiceUrl.activeservices" (0x83127338) to pick
+// the Demonware environment (contains "part" -> dev, "cert" -> cert, else prod).
+dword_result_t XamQueryLiveHiveA_entry(lpstring_t name_ptr, lpvoid_t out_ptr,
+                                       dword_t out_len,
+                                       pointer_t<XAM_OVERLAPPED> overlapped) {
+  std::string name = name_ptr ? std::string(name_ptr.value()) : std::string();
+  const bool live = xdr::Config().live;
+  const std::string value = "prod";
+  xdr::Event("xnet", "XamQueryLiveHiveA")
+      .Str("key", name)
+      .Str("value", live ? value : "")
+      .Bool("answered", live)
+      .Emit();
+  if (!live) {
+    return 0x80070490;  // HRESULT_FROM_WIN32(ERROR_NOT_FOUND)
+  }
+  if (!out_ptr || out_len < value.size() + 1) {
+    return 0x8007007A;  // HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)
+  }
+  std::memset(out_ptr, 0, out_len);
+  std::memcpy(out_ptr, value.data(), value.size());
+  if (overlapped) {
+    kernel_state()->CompleteOverlappedImmediate(overlapped.guest_address(),
+                                                X_ERROR_SUCCESS);
+    return 0x8000000A;  // E_PENDING: completion through the overlapped
+  }
+  return 0;
+}
+DECLARE_XAM_EXPORT1(XamQueryLiveHiveA, kNetworking, kStub);
+
+// XAuth: Destiny's XHttp client asks for a token for every https URL and sends
+// it as "Authorization: XBL2.0 x=<token>" (0x830728B0). The token data is read
+// as a C string (token+8).
+struct X_RELYING_PARTY_TOKEN {
+  xe::be<uint32_t> reserved;
+  xe::be<uint32_t> length;
+  xe::be<uint32_t> token_data_ptr;
+};
+
+dword_result_t XampXAuthStartup_entry(lpvoid_t settings) {
+  uint32_t ret = (xdr::Config().live && xdr::Config().xauth) ? 0 : 0x80158406;
+  xdr::Event("xnet", "XampXAuthStartup").Hex("ret", ret).Emit();
+  return ret;
+}
+DECLARE_XAM_EXPORT1(XampXAuthStartup, kNetworking, kStub);
+
+void XampXAuthShutdown_entry(lpdword_t count_ptr) {
+  if (count_ptr) {
+    *count_ptr = 0;
+  }
+}
+DECLARE_XAM_EXPORT1(XampXAuthShutdown, kNetworking, kStub);
+
+dword_result_t XampXAuthGetTitleBuffer_entry() { return 0; }
+DECLARE_XAM_EXPORT1(XampXAuthGetTitleBuffer, kNetworking, kStub);
+
+dword_result_t XamGetToken_entry(dword_t user_index, lpstring_t url_ptr,
+                                 dword_t url_size, lpdword_t token_out_ptr,
+                                 pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
+  std::string url;
+  if (url_ptr) {
+    url.assign(url_ptr.value().data(),
+               std::min<size_t>(url_ptr.value().size(), url_size));
+  }
+  const bool ok = xdr::Config().live && xdr::Config().xauth;
+  xdr::Event("xnet", "XamGetToken")
+      .Num("user", user_index)
+      .Str("url", url)
+      .Bool("token", ok)
+      .Emit();
+  if (!ok) {
+    return 0x80158406;
+  }
+  if (!token_out_ptr) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+  const std::string token = "XDR-MOCK-XAUTH-TOKEN";
+  uint32_t tok = kernel_memory()->SystemHeapAlloc(sizeof(X_RELYING_PARTY_TOKEN));
+  uint32_t data = kernel_memory()->SystemHeapAlloc(
+      static_cast<uint32_t>(token.size() + 1));
+  auto* t = kernel_memory()->TranslateVirtual<X_RELYING_PARTY_TOKEN*>(tok);
+  auto* d = kernel_memory()->TranslateVirtual<char*>(data);
+  std::memcpy(d, token.c_str(), token.size() + 1);
+  t->reserved = 0;
+  t->length = static_cast<uint32_t>(token.size());
+  t->token_data_ptr = data;
+  *token_out_ptr = tok;
+  if (overlapped_ptr) {
+    kernel_state()->CompleteOverlappedImmediate(overlapped_ptr.guest_address(),
+                                                X_ERROR_SUCCESS);
+    return X_ERROR_IO_PENDING;
+  }
+  return 0;
+}
+DECLARE_XAM_EXPORT1(XamGetToken, kNetworking, kStub);
+
+void XamFreeToken_entry(pointer_t<X_RELYING_PARTY_TOKEN> token_ptr) {
+  if (token_ptr) {
+    if (token_ptr->token_data_ptr) {
+      kernel_memory()->SystemHeapFree(token_ptr->token_data_ptr);
+    }
+    kernel_memory()->SystemHeapFree(token_ptr.guest_address());
+  }
+}
+DECLARE_XAM_EXPORT1(XamFreeToken, kNetworking, kImplemented);
+
+dword_result_t XamBackgroundDownloadSetMode_entry(dword_t mode) { return 0; }
+DECLARE_XAM_EXPORT1(XamBackgroundDownloadSetMode, kNetworking, kStub);
 
 }  // namespace xam
 }  // namespace kernel

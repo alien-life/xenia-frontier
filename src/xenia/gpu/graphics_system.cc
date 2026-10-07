@@ -9,6 +9,8 @@
 
 #include "xenia/gpu/graphics_system.h"
 
+#include <atomic>
+
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -206,6 +208,13 @@ uint32_t GraphicsSystem::ReadRegister(uint32_t addr) {
 
 void GraphicsSystem::WriteRegister(uint32_t addr, uint32_t value) {
   uint32_t r = (addr & 0xFFFF) / 4;
+  // XeniaDestiny: diagnostics, capped (Destiny's D3D waits on a GPU fence at boot).
+  {
+    static std::atomic<uint32_t> xdr_n{0};
+    if (xdr_n.fetch_add(1) < 60) {
+      XELOGI("XDR: GPU reg write {:04X} <- {:08X}", r, value);
+    }
+  }
 
   switch (r) {
     case 0x01C5:  // CP_RB_WPTR

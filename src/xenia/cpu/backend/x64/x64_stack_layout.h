@@ -10,6 +10,7 @@
 #ifndef XENIA_CPU_BACKEND_X64_X64_STACK_LAYOUT_H_
 #define XENIA_CPU_BACKEND_X64_X64_STACK_LAYOUT_H_
 
+#include "xenia/base/platform.h"
 #include "xenia/base/vec128.h"
 #include "xenia/cpu/backend/x64/x64_backend.h"
 #include "xenia/cpu/backend/x64/x64_emitter.h"
@@ -88,11 +89,21 @@ class StackLayout {
    *  | (rdx home)       | (rdx home)       | rsp + 0x110
    *  +------------------+------------------+
    */
+  // XeniaDestiny (Linux SysV): xmm6-15 are volatile on SysV but hold JIT-allocated values
+  // (xmm_reg_map_ is xmm4-15), so the guest-to-host thunk saves them too: 16 slots there.
+#if XE_PLATFORM_LINUX
+  XEPACKEDSTRUCT(Thunk, {
+    uint64_t arg_temp[3];
+    uint64_t r[9];
+    vec128_t xmm[16];
+  });
+#else
   XEPACKEDSTRUCT(Thunk, {
     uint64_t arg_temp[3];
     uint64_t r[9];
     vec128_t xmm[10];
   });
+#endif
   static_assert(sizeof(Thunk) % 16 == 0,
                 "sizeof(Thunk) must be a multiple of 16!");
   static const size_t THUNK_STACK_SIZE = sizeof(Thunk) + 8;

@@ -38,6 +38,62 @@ namespace gpu {
 class GraphicsSystem;
 class Shader;
 
+// XeniaDestiny: viz query (conditional survey) / ZPD / resolve diagnostics and
+// runtime GPU controls. Read from the env at start (XDR_VIZ, XDR_ZPD_HOST,
+// XDR_RESOLVE_READBACK, XDR_RESOLVE_READBACK_ASYNC) and, checked twice a
+// second, from the control file $XDR_DUMP_DIR/xdr_gpu.ctl (key=value lines)
+// when it changed:
+//   viz=<mode>  0 (default) upstream: every predicated draw is drawn; 1 skip
+//               every predicated draw (diagnostic); 2 host occlusion queries,
+//               the last resolved answer per viz ID; 3 host queries, waiting
+//               for the GPU at the first predicated draw (exact, ~1-2 fps).
+//   zpdq=<n>    EVENT_WRITE_ZPD sample counts: 0 upstream fake count; 1
+//               (default) host occlusion queries over the draws between begin
+//               and end, the guest's end structure keeps D3D's pending
+//               sentinel until the GPU result is written (async); 2 waits.
+//   zpd=<n>     the fake count (query_occlusion_fake_sample_count).
+//   rbk=<bytes> CPU readback of resolves up to that size (default 16384, 0
+//               off); rbka=<0|1> synchronous / async (default async).
+//   diag=<n>    per-draw / resolve / query log of the next n frames.
+//   psdepth=<0|1> vtxclamp=<0|1> vtxkill=<0|1> vtxdiag=<n>  see below.
+struct XdrGpuState {
+  uint32_t viz_mode = 0;
+  // Host-counted ZPD (EVENT_WRITE_ZPD) sample counts instead of the fake.
+  uint32_t zpd_host = 0;
+  uint32_t resolve_readback_max = 0;
+  // Resolve readback mode: 0 = synchronous (waits for the GPU), 1 = async
+  // (copied to the guest once the submission completes, no wait).
+  uint32_t resolve_readback_async = 1;
+  uint32_t diag_frames_left = 0;
+  // XeniaDestiny: draw bisection (diagnostic): skip draws [skip_from, skip_to)
+  // of every frame, and / or draws whose pixel shader hash is skip_ps.
+  uint32_t skip_from = 0, skip_to = 0, draw_index = 0;
+  uint64_t skip_ps = 0;
+  // XeniaDestiny: graphics pipeline review (2026-10-07). Live-switchable
+  // (ctl keys psdepth / vtxclamp / vtxdiag; env XDR_PS_DEPTH / XDR_VTX_CLAMP /
+  // XDR_VTXDIAG at boot):
+  //   ps_depth   1 = pixel shader oDepth reaches the host depth buffer
+  //              (0 = upstream: the oDepth write is dropped and the rasterized
+  //              Z of the primitive is written instead).
+  //   vtx_clamp  1 = vertex index & 0xFFFFFF and clamped to VGT_MIN/MAX_VTX_INDX
+  //              like the guest GPU and the DXBC translator (0 = upstream).
+  //   vtx_diag   >0 = vertex fetch range diagnostic, cap of detail lines.
+  //   vtx_kill   1 = the vertex shader's kill flag (oPts.z) kills the primitive
+  //              like the guest GPU and the DXBC translator (0 = upstream:
+  //              ignored, the vertex is drawn where the shader left it).
+  //              Default 1 (engineer, 2026-10-07: guest semantics; the
+  //              geometry shader key carries the cull distance too).
+  uint32_t ps_depth = 1, vtx_clamp = 1, vtx_diag = 0, vtx_kill = 1;
+  uint64_t frame = 0;
+  // Counters since the last periodic stats line.
+  uint64_t viz_begin = 0, survey_draws = 0, survey_killed = 0,
+           predicated_draws = 0, predicated_skipped = 0,
+           predicated_visible = 0, zpd_events = 0, zpd_end = 0,
+           resolves = 0, resolves_read_back = 0, resolve_bytes_read_back = 0,
+           memexport_draws = 0, host_queries = 0;
+};
+XdrGpuState& XdrGpu();
+
 struct SwapState {
   // Lock must be held when changing data in this structure.
   std::mutex mutex;
@@ -237,6 +293,23 @@ class CommandProcessor {
                          IndexBufferInfo* index_buffer_info,
                          bool major_mode_explicit) = 0;
   virtual bool IssueCopy() = 0;
+
+  // XeniaDestiny: host occlusion queries for Xenos viz queries (XdrGpu
+  // viz_mode 2). The backend counts the samples of the survey draws issued
+  // between Begin and End and answers XdrVizQueryVisible for a predicated
+  // draw. Backends without support keep the upstream behaviour (visible).
+  virtual bool XdrVizSupported() const { return false; }
+  virtual void XdrVizBegin(uint32_t id) {}
+  virtual void XdrVizEnd(uint32_t id) {}
+  // Returns false if the draw must be skipped.
+  virtual bool XdrVizPredicate(uint32_t id) { return true; }
+  // ZPD: returns true if the backend handled the event (wrote the counts).
+  virtual bool XdrZpdEvent(uint32_t address, bool is_end) { return false; }
+  // Called while the command processor idles (non-blocking result pickup).
+  virtual void XdrIdlePoll() {}
+  // True while a survey draw is being issued by the base class.
+  bool xdr_viz_survey_draw_ = false;
+  uint32_t xdr_viz_survey_id_ = 0;
 
   // "Actual" is for the command processor thread, to be read by the
   // implementations.

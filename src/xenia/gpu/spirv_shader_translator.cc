@@ -10,6 +10,7 @@
 #include "xenia/gpu/spirv_shader_translator.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -139,6 +140,9 @@ void SpirvShaderTranslator::Reset() {
   main_memexport_allowed_ = spv::NoResult;
   var_main_point_size_edge_flag_kill_vertex_ = spv::NoResult;
   var_main_kill_pixel_ = spv::NoResult;
+  var_main_fragment_depth_ = spv::NoResult;
+  output_fragment_depth_ = spv::NoResult;
+  output_per_vertex_has_cull_distance_ = false;
   var_main_fsi_color_written_ = spv::NoResult;
 
   main_switch_op_.reset();
@@ -301,6 +305,12 @@ void SpirvShaderTranslator::StartTranslation() {
        type_float4_array_4},
       {"edram_blend_constant", offsetof(SystemConstants, edram_blend_constant),
        type_float4_},
+      // XeniaDestiny: vertex index clamp.
+      {"vertex_index_min", offsetof(SystemConstants, vertex_index_min),
+       type_uint_},
+      {"vertex_index_max", offsetof(SystemConstants, vertex_index_max),
+       type_uint_},
+      {"xdr_controls", offsetof(SystemConstants, xdr_controls), type_uint_},
   };
   id_vector_temp_.clear();
   id_vector_temp_.reserve(xe::countof(system_constants));
@@ -710,6 +720,11 @@ std::vector<uint8_t> SpirvShaderTranslator::CompleteTranslation() {
     if (IsExecutionModeEarlyFragmentTests()) {
       builder_->addExecutionMode(function_main_,
                                  spv::ExecutionModeEarlyFragmentTests);
+    }
+    if (output_fragment_depth_ != spv::NoResult) {
+      // XeniaDestiny: the shader writes gl_FragDepth (oDepth).
+      builder_->addExecutionMode(function_main_,
+                                 spv::ExecutionModeDepthReplacing);
     }
     if (edram_fragment_shader_interlock_) {
       // Accessing per-sample values, so interlocking just when there's common
@@ -1260,9 +1275,21 @@ void SpirvShaderTranslator::StartVertexOrTessEvalShaderBeforeMain() {
   }
 
   // Create the gl_PerVertex output for used system outputs.
+  // XeniaDestiny: plus gl_CullDistance[1] when the shader writes the vertex
+  // kill flag (oPts.z) and the device supports cull distances.
+  output_per_vertex_has_cull_distance_ =
+      features_.cull_distance &&
+      (current_shader().writes_point_size_edge_flag_kill_vertex() & 0b100);
   std::vector<spv::Id> struct_per_vertex_members;
   struct_per_vertex_members.reserve(kOutputPerVertexMemberCount);
   struct_per_vertex_members.push_back(type_float4_);
+  spv::Id type_float_array_1 = spv::NoResult;
+  if (output_per_vertex_has_cull_distance_) {
+    builder_->addCapability(spv::CapabilityCullDistance);
+    type_float_array_1 =
+        builder_->makeArrayType(type_float_, builder_->makeUintConstant(1), 0);
+    struct_per_vertex_members.push_back(type_float_array_1);
+  }
   spv::Id type_struct_per_vertex =
       builder_->makeStructType(struct_per_vertex_members, "gl_PerVertex");
   builder_->addMemberName(type_struct_per_vertex,
@@ -1270,6 +1297,14 @@ void SpirvShaderTranslator::StartVertexOrTessEvalShaderBeforeMain() {
   builder_->addMemberDecoration(type_struct_per_vertex,
                                 kOutputPerVertexMemberPosition,
                                 spv::DecorationBuiltIn, spv::BuiltInPosition);
+  if (output_per_vertex_has_cull_distance_) {
+    builder_->addMemberName(type_struct_per_vertex,
+                            kOutputPerVertexMemberCullDistance,
+                            "gl_CullDistance");
+    builder_->addMemberDecoration(
+        type_struct_per_vertex, kOutputPerVertexMemberCullDistance,
+        spv::DecorationBuiltIn, spv::BuiltInCullDistance);
+  }
   builder_->addDecoration(type_struct_per_vertex, spv::DecorationBlock);
   output_per_vertex_ = builder_->createVariable(
       spv::NoPrecision, spv::StorageClassOutput, type_struct_per_vertex, "");
@@ -1507,13 +1542,66 @@ void SpirvShaderTranslator::StartVertexOrTessEvalShaderInMain() {
                                    spv::StorageClassUniform,
                                    uniform_system_constants_, id_vector_temp_),
                                spv::NoPrecision));
+      spv::Id vertex_index_float;
+      {
+        // XeniaDestiny: as the guest GPU and the DXBC translator
+        // (RemapAndConvertVertexIndices): only the low 24 bits of the offset
+        // index are used, and the index is clamped to VGT_MIN_VTX_INDX ...
+        // VGT_MAX_VTX_INDX before fetching. Upstream (signed, unclamped) if
+        // kXdrControlVtxClamp is off.
+        spv::Id vertex_index_uint = builder_->createBinOp(
+            spv::OpBitwiseAnd, type_uint_,
+            builder_->createUnaryOp(spv::OpBitcast, type_uint_, vertex_index),
+            builder_->makeUintConstant(xenos::kVertexIndexMask));
+        id_vector_temp_.clear();
+        id_vector_temp_.push_back(
+            builder_->makeIntConstant(kSystemConstantVertexIndexMin));
+        vertex_index_uint = builder_->createBinBuiltinCall(
+            type_uint_, ext_inst_glsl_std_450_, GLSLstd450UMax,
+            vertex_index_uint,
+            builder_->createLoad(
+                builder_->createAccessChain(spv::StorageClassUniform,
+                                            uniform_system_constants_,
+                                            id_vector_temp_),
+                spv::NoPrecision));
+        id_vector_temp_.clear();
+        id_vector_temp_.push_back(
+            builder_->makeIntConstant(kSystemConstantVertexIndexMax));
+        vertex_index_uint = builder_->createBinBuiltinCall(
+            type_uint_, ext_inst_glsl_std_450_, GLSLstd450UMin,
+            vertex_index_uint,
+            builder_->createLoad(
+                builder_->createAccessChain(spv::StorageClassUniform,
+                                            uniform_system_constants_,
+                                            id_vector_temp_),
+                spv::NoPrecision));
+        id_vector_temp_.clear();
+        id_vector_temp_.push_back(
+            builder_->makeIntConstant(kSystemConstantXdrControls));
+        spv::Id vertex_index_clamp = builder_->createBinOp(
+            spv::OpINotEqual, type_bool_,
+            builder_->createBinOp(
+                spv::OpBitwiseAnd, type_uint_,
+                builder_->createLoad(
+                    builder_->createAccessChain(spv::StorageClassUniform,
+                                                uniform_system_constants_,
+                                                id_vector_temp_),
+                    spv::NoPrecision),
+                builder_->makeUintConstant(kXdrControlVtxClamp)),
+            const_uint_0_);
+        vertex_index_float = builder_->createTriOp(
+            spv::OpSelect, type_float_, vertex_index_clamp,
+            builder_->createUnaryOp(spv::OpConvertUToF, type_float_,
+                                    vertex_index_uint),
+            builder_->createUnaryOp(spv::OpConvertSToF, type_float_,
+                                    vertex_index));
+      }
       // Write the index to r0.x as float.
       id_vector_temp_.clear();
       id_vector_temp_.push_back(const_int_0_);
       id_vector_temp_.push_back(const_int_0_);
       builder_->createStore(
-          builder_->createUnaryOp(spv::OpConvertSToF, type_float_,
-                                  vertex_index),
+          vertex_index_float,
           builder_->createAccessChain(spv::StorageClassFunction,
                                       var_main_registers_, id_vector_temp_));
     }
@@ -1622,6 +1710,77 @@ void SpirvShaderTranslator::CompleteVertexOrTessEvalShaderInMain() {
       spv::OpVectorTimesScalar, type_float3_, ndc_offset, position_w);
   position_xyz = builder_->createNoContractionBinOp(
       spv::OpFAdd, type_float3_, position_xyz, ndc_offset_mul_w);
+
+  // XeniaDestiny: vertex kill (oPts.z bits 0:30 not zero), as in the DXBC
+  // translator: with PA_CL_CLIP_CNTL.vtx_kill_or a killed vertex kills the
+  // primitive (W = NaN), otherwise all vertices must be killed (cull distance
+  // -1). Live switch kXdrControlVtxKill; upstream ignored the flag.
+  spv::Id position_w_out = position_w;
+  if (current_shader().writes_point_size_edge_flag_kill_vertex() & 0b100) {
+    assert_true(var_main_point_size_edge_flag_kill_vertex_ != spv::NoResult);
+    id_vector_temp_.clear();
+    id_vector_temp_.push_back(builder_->makeIntConstant(2));
+    spv::Id vertex_kill = builder_->createBinOp(
+        spv::OpINotEqual, type_bool_,
+        builder_->createBinOp(
+            spv::OpBitwiseAnd, type_uint_,
+            builder_->createUnaryOp(
+                spv::OpBitcast, type_uint_,
+                builder_->createLoad(
+                    builder_->createAccessChain(
+                        spv::StorageClassFunction,
+                        var_main_point_size_edge_flag_kill_vertex_,
+                        id_vector_temp_),
+                    spv::NoPrecision)),
+            builder_->makeUintConstant(0x7FFFFFFFu)),
+        const_uint_0_);
+    id_vector_temp_.clear();
+    id_vector_temp_.push_back(
+        builder_->makeIntConstant(kSystemConstantXdrControls));
+    spv::Id xdr_controls = builder_->createLoad(
+        builder_->createAccessChain(spv::StorageClassUniform,
+                                    uniform_system_constants_, id_vector_temp_),
+        spv::NoPrecision);
+    vertex_kill = builder_->createBinOp(
+        spv::OpLogicalAnd, type_bool_, vertex_kill,
+        builder_->createBinOp(
+            spv::OpINotEqual, type_bool_,
+            builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, xdr_controls,
+                                  builder_->makeUintConstant(
+                                      kXdrControlVtxKill)),
+            const_uint_0_));
+    spv::Id vertex_kill_or = builder_->createBinOp(
+        spv::OpINotEqual, type_bool_,
+        builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, xdr_controls,
+                              builder_->makeUintConstant(kXdrControlVtxKillOr)),
+        const_uint_0_);
+    if (output_per_vertex_has_cull_distance_) {
+      // AND: all vertices of the primitive killed.
+      id_vector_temp_.clear();
+      id_vector_temp_.push_back(
+          builder_->makeIntConstant(kOutputPerVertexMemberCullDistance));
+      id_vector_temp_.push_back(const_int_0_);
+      builder_->createStore(
+          builder_->createTriOp(
+              spv::OpSelect, type_float_,
+              builder_->createBinOp(
+                  spv::OpLogicalAnd, type_bool_, vertex_kill,
+                  builder_->createUnaryOp(spv::OpLogicalNot, type_bool_,
+                                          vertex_kill_or)),
+              builder_->makeFloatConstant(-1.0f), const_float_0_),
+          builder_->createAccessChain(spv::StorageClassOutput,
+                                      output_per_vertex_, id_vector_temp_));
+    }
+    // OR (or AND without cull distance support): NaN W.
+    spv::Id vertex_kill_nan = vertex_kill;
+    if (output_per_vertex_has_cull_distance_) {
+      vertex_kill_nan = builder_->createBinOp(
+          spv::OpLogicalAnd, type_bool_, vertex_kill, vertex_kill_or);
+    }
+    position_w_out = builder_->createTriOp(
+        spv::OpSelect, type_float_, vertex_kill_nan,
+        builder_->makeFloatConstant(std::nanf("")), position_w);
+  }
 
   // Write the point size.
   if (output_point_size_ != spv::NoResult) {
@@ -1742,7 +1901,7 @@ void SpirvShaderTranslator::CompleteVertexOrTessEvalShaderInMain() {
       composite_construct_op->addIdOperand(point_position_xy);
       composite_construct_op->addIdOperand(
           builder_->createCompositeExtract(position_xyz, type_float_, 2));
-      composite_construct_op->addIdOperand(position_w);
+      composite_construct_op->addIdOperand(position_w_out);
       position = composite_construct_op->getResultId();
       builder_->getBuildPoint()->addInstruction(
           std::move(composite_construct_op));
@@ -1774,7 +1933,7 @@ void SpirvShaderTranslator::CompleteVertexOrTessEvalShaderInMain() {
           std::make_unique<spv::Instruction>(
               builder_->getUniqueId(), type_float4_, spv::OpCompositeConstruct);
       composite_construct_op->addIdOperand(position_xyz);
-      composite_construct_op->addIdOperand(position_w);
+      composite_construct_op->addIdOperand(position_w_out);
       position = composite_construct_op->getResultId();
       builder_->getBuildPoint()->addInstruction(
           std::move(composite_construct_op));
@@ -1862,7 +2021,10 @@ void SpirvShaderTranslator::StartFragmentShaderBeforeMain() {
   // TODO(Triang3l): More conditions - alpha to coverage (if RT 0 is written,
   // and there's no early depth / stencil), depth writing in the fragment shader
   // (per-sample if supported).
-  if (edram_fragment_shader_interlock_ || param_gen_needed) {
+  // XeniaDestiny: also when writing oDepth on the host render target path
+  // (gl_FragCoord.z is written when kXdrControlPsDepth is off).
+  if (edram_fragment_shader_interlock_ || param_gen_needed ||
+      (!is_depth_only_fragment_shader_ && current_shader().writes_depth())) {
     input_fragment_coordinates_ = builder_->createVariable(
         spv::NoPrecision, spv::StorageClassInput, type_float4_, "gl_FragCoord");
     builder_->addDecoration(input_fragment_coordinates_, spv::DecorationBuiltIn,
@@ -1926,6 +2088,16 @@ void SpirvShaderTranslator::StartFragmentShaderBeforeMain() {
                                 spv::DecorationInvariant);
         main_interface_.push_back(output_fragment_data_rt);
       }
+      // XeniaDestiny: depth export (oDepth) to gl_FragDepth on the host render
+      // target path. Upstream dropped it (StoreResult had no kDepth case).
+      if (current_shader().writes_depth()) {
+        output_fragment_depth_ = builder_->createVariable(
+            spv::NoPrecision, spv::StorageClassOutput, type_float_,
+            "gl_FragDepth");
+        builder_->addDecoration(output_fragment_depth_, spv::DecorationBuiltIn,
+                                spv::BuiltInFragDepth);
+        main_interface_.push_back(output_fragment_depth_);
+      }
     }
   }
 }
@@ -1956,6 +2128,14 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
     // For killing with fragment shader interlock when demotion is supported,
     // using OpIsHelperInvocationEXT to avoid allocating a variable in addition
     // to the execution mask GPUs naturally have.
+  }
+
+  // XeniaDestiny: the guest oDepth, zero-initialized like the DXBC translator
+  // does (assumptions can't be made about the integrity of the guest code).
+  if (output_fragment_depth_ != spv::NoResult) {
+    var_main_fragment_depth_ = builder_->createVariable(
+        spv::NoPrecision, spv::StorageClassFunction, type_float_,
+        "xe_var_fragment_depth", const_float_0_);
   }
 
   if (edram_fragment_shader_interlock_) {
@@ -2570,6 +2750,12 @@ void SpirvShaderTranslator::StoreResult(const InstructionResult& result,
                                            << result.storage_index)),
             var_main_fsi_color_written_);
       }
+    } break;
+    case InstructionStorageTarget::kDepth: {
+      // XeniaDestiny: oDepth (X only); spv::NoResult (dropped, upstream) if
+      // the export is disabled or with fragment shader interlock.
+      assert_true(is_pixel_shader());
+      target_pointer = var_main_fragment_depth_;
     } break;
     case InstructionStorageTarget::kExportAddress: {
       // spv::NoResult if memory export usage is unsupported or invalid.

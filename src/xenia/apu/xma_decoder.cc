@@ -10,6 +10,7 @@
 #include "xenia/apu/xma_decoder.h"
 
 #include "xenia/apu/xma_context.h"
+#include "xenia/apu/xdr_audio_diag.h"  // XeniaDestiny: audio diagnostic
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
@@ -167,6 +168,8 @@ void XmaDecoder::WorkerThreadMain() {
       // registers_.next_context = (n + 1) % kContextCount;
     }
 
+    xdr_audio::Report();  // XeniaDestiny: audio diagnostic
+
     if (paused_) {
       pause_fence_.Signal();
       resume_fence_.Wait();
@@ -231,6 +234,9 @@ uint32_t XmaDecoder::AllocateContext() {
   }
 
   XmaContext& context = contexts_[index];
+  if (xdr_audio::On()) {  // XeniaDestiny: audio diagnostic
+    xdr_audio::S().xma_alloc++;
+  }
   assert_false(context.is_allocated());
   context.set_is_allocated(true);
   return context.guest_ptr();
@@ -300,6 +306,18 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
   assert_true(r < XmaRegisterFile::kRegisterCount);
   register_file_[r] = value;
 
+  if (xdr_audio::On()) {  // XeniaDestiny: audio diagnostic
+    auto& s = xdr_audio::S();
+    if (r >= XmaRegister::Context0Kick && r <= XmaRegister::Context9Kick) {
+      s.reg_kick++;
+    } else if (r >= XmaRegister::Context0Lock && r <= XmaRegister::Context9Lock) {
+      s.reg_lock++;
+    } else if (r >= XmaRegister::Context0Clear && r <= XmaRegister::Context9Clear) {
+      s.reg_clear++;
+    } else {
+      s.reg_other++;
+    }
+  }
   if (r >= XmaRegister::Context0Kick && r <= XmaRegister::Context9Kick) {
     // Context kick command.
     // This will kick off the given hardware contexts.

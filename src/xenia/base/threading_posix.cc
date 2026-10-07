@@ -1088,12 +1088,19 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
     std::unique_lock<std::mutex> lock(thread->handle_.state_mutex_);
     thread->handle_.state_ =
         create_suspended ? State::kSuspended : State::kRunning;
+    // XeniaDestiny: suspend_count_ must be set in the same critical section as
+    // the state. Upstream set it in a second one: a Resume() between the two
+    // (it only waits for state != kUninitialized) decremented 0 -> 0xFFFFFFFF,
+    // then the thread stored 1 and waited for 0 forever (lost wakeup: a thread
+    // created suspended never ran; boot hangs seen in w5-rt1 / s1b-p1).
+    if (create_suspended) {
+      thread->handle_.suspend_count_ = 1;
+    }
     thread->handle_.state_signal_.notify_all();
   }
 
   if (create_suspended) {
     std::unique_lock<std::mutex> lock(thread->handle_.state_mutex_);
-    thread->handle_.suspend_count_ = 1;
     thread->handle_.state_signal_.wait(
         lock, [thread] { return thread->handle_.suspend_count_ == 0; });
   }

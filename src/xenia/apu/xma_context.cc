@@ -13,6 +13,7 @@
 #include <cstring>
 
 #include "xenia/apu/xma_decoder.h"
+#include "xenia/apu/xdr_audio_diag.h"  // XeniaDestiny: audio diagnostic
 #include "xenia/apu/xma_helpers.h"
 #include "xenia/base/bit_stream.h"
 #include "xenia/base/logging.h"
@@ -97,6 +98,9 @@ bool XmaContext::Work() {
   }
 
   set_is_enabled(false);
+  if (xdr_audio::On()) {  // XeniaDestiny: audio diagnostic
+    xdr_audio::S().xma_work++;
+  }
 
   auto context_ptr = memory()->TranslateVirtual(guest_ptr());
   XMA_CONTEXT_DATA data(context_ptr);
@@ -111,7 +115,8 @@ void XmaContext::Enable() {
   auto context_ptr = memory()->TranslateVirtual(guest_ptr());
   XMA_CONTEXT_DATA data(context_ptr);
 
-  XELOGAPU("XmaContext: kicking context {} (buffer {} {}/{} bits)", id(),
+  // XeniaDestiny: Debug, not Info (~6 700 lines/s in the world once sound plays; X146, X147)
+  XELOGD("XmaContext: kicking context {} (buffer {} {}/{} bits)", id(),
            data.current_buffer, data.input_buffer_read_offset,
            (data.current_buffer == 0 ? data.input_buffer_0_packet_count
                                      : data.input_buffer_1_packet_count) *
@@ -119,6 +124,19 @@ void XmaContext::Enable() {
 
   data.Store(context_ptr);
 
+  if (xdr_audio::On()) {  // XeniaDestiny: audio diagnostic (first 40 kicks logged with the context state)
+    xdr_audio::S().xma_kicks++;
+    if (xdr_audio::S().kick_logs++ < 40) {
+      XELOGI(
+          "XDR: audio xma kick ctx {} in0 {:08X} v{} n{} in1 {:08X} v{} n{} cur {} rd {} out {:08X} v{} blocks {} "
+          "rd {} wr {} rate {} stereo {} loop {}/{}-{}",
+          id(), data.input_buffer_0_ptr, data.input_buffer_0_valid, data.input_buffer_0_packet_count,
+          data.input_buffer_1_ptr, data.input_buffer_1_valid, data.input_buffer_1_packet_count, data.current_buffer,
+          data.input_buffer_read_offset, data.output_buffer_ptr, data.output_buffer_valid,
+          data.output_buffer_block_count, data.output_buffer_read_offset, data.output_buffer_write_offset,
+          data.sample_rate, data.is_stereo, data.loop_count, data.loop_start, data.loop_end);
+    }
+  }
   set_is_enabled(true);
 }
 
@@ -135,7 +153,8 @@ bool XmaContext::Block(bool poll) {
 
 void XmaContext::Clear() {
   std::lock_guard<std::mutex> lock(lock_);
-  XELOGAPU("XmaContext: reset context {}", id());
+  // XeniaDestiny: Debug, not Info (~6 700 lines/s in the world once sound plays; X146, X147)
+  XELOGD("XmaContext: reset context {}", id());
 
   auto context_ptr = memory()->TranslateVirtual(guest_ptr());
   XMA_CONTEXT_DATA data(context_ptr);
@@ -152,7 +171,8 @@ void XmaContext::Clear() {
 
 void XmaContext::Disable() {
   std::lock_guard<std::mutex> lock(lock_);
-  XELOGAPU("XmaContext: disabling context {}", id());
+  // XeniaDestiny: Debug, not Info (~6 700 lines/s in the world once sound plays; X146, X147)
+  XELOGD("XmaContext: disabling context {}", id());
   set_is_enabled(false);
 }
 
@@ -315,11 +335,17 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
   // Check the output buffer - we cannot decode anything else if it's
   // unavailable.
   if (!data->output_buffer_valid) {
+    if (xdr_audio::On()) {  // XeniaDestiny: audio diagnostic
+      xdr_audio::S().xma_no_out++;
+    }
     return;
   }
 
   // No available data.
   if (!data->input_buffer_0_valid && !data->input_buffer_1_valid) {
+    if (xdr_audio::On()) {  // XeniaDestiny: audio diagnostic
+      xdr_audio::S().xma_no_in++;
+    }
     data->output_buffer_valid = 0;
     return;
   }
@@ -599,6 +625,9 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
     else
     */
     if (ret < 0) {
+      if (xdr_audio::On()) {  // XeniaDestiny: audio diagnostic
+        xdr_audio::S().xma_err++;
+      }
       XELOGE("XmaContext {}: Error during decoding", id());
       assert_always();
       return;  // TODO bail out
@@ -615,6 +644,14 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
       // assert_true(frame_is_split == (frame_idx == -1));
 
       //			dump_raw(av_frame_, id());
+      if (xdr_audio::On()) {  // XeniaDestiny: audio diagnostic (FFmpeg output, planar host floats)
+        xdr_audio::S().xma_frames++;
+        for (int ch = 0; ch <= int(bool(data->is_stereo)); ch++) {
+          xdr_audio::MaxBits(xdr_audio::S().xma_peak_bits,
+                             xdr_audio::PeakBits(reinterpret_cast<const float*>(av_frame_->data[ch]),
+                                                 kSamplesPerFrame, false, nullptr));
+        }
+      }
       ConvertFrame((const uint8_t**)av_frame_->data, bool(data->is_stereo),
                    raw_frame_.data());
       // decoded_consumed_samples_ += kSamplesPerFrame;

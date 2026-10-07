@@ -195,10 +195,18 @@ std::unique_ptr<FileHandle> FileHandle::OpenExisting(
 bool GetInfo(const std::filesystem::path& path, FileInfo* out_info) {
   struct stat st;
   if (stat(path.c_str(), &st) == 0) {
+    // XeniaDestiny: fill name/path/size like the Windows version does. Without
+    // the name, entries created at runtime (HostPathEntry::CreateEntryInternal)
+    // had an empty name, so e.g. a directory the game had just created could
+    // not be resolved and files inside it failed with STATUS_NO_SUCH_FILE.
+    out_info->name = path.filename();
+    out_info->path = path.parent_path();
     if (S_ISDIR(st.st_mode)) {
       out_info->type = FileInfo::Type::kDirectory;
+      out_info->total_size = 0;
     } else {
       out_info->type = FileInfo::Type::kFile;
+      out_info->total_size = st.st_size;
     }
     out_info->create_timestamp = convertUnixtimeToWinFiletime(st.st_ctime);
     out_info->access_timestamp = convertUnixtimeToWinFiletime(st.st_atime);

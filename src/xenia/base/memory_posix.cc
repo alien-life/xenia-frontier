@@ -13,6 +13,8 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <cstddef>
+#include <mutex>  // XeniaDestiny: posix shared views
+#include <vector>  // XeniaDestiny: posix shared views
 
 #include "xenia/base/math.h"
 #include "xenia/base/platform.h"
@@ -81,21 +83,63 @@ uint32_t ToPosixProtectFlags(PageAccess access) {
 
 bool IsWritableExecutableMemorySupported() { return true; }
 
+// XeniaDestiny: posix shared views. Upstream mapped every file view as
+// private anonymous memory (ignoring the file) and re-mmapped every commit with
+// MAP_FIXED|MAP_ANONYMOUS, so the guest's virtual views (0xA/0xC/0xE...) and the
+// physical view the GPU reads were separate memory. Views are now MAP_SHARED
+// aliases of one memfd, and a commit at a fixed address is an mprotect, as in
+// xenia-canary.
+static std::mutex file_views_mutex_;
+static std::vector<std::pair<uintptr_t, uintptr_t>> file_views_;
+
+static bool IsInFileView(const void* base_address, size_t length) {
+  uintptr_t begin = reinterpret_cast<uintptr_t>(base_address);
+  uintptr_t end = begin + length;
+  std::lock_guard<std::mutex> lock(file_views_mutex_);
+  for (const auto& view : file_views_) {
+    if (begin < view.second && end > view.first) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void* AllocFixed(void* base_address, size_t length,
                  AllocationType allocation_type, PageAccess access) {
-  // mmap does not support reserve / commit, so ignore allocation_type.
   uint32_t prot = ToPosixProtectFlags(access);
-  void* result = mmap(base_address, length, prot,
-                      MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, -1, 0);
+  if (base_address != nullptr &&
+      (allocation_type == AllocationType::kCommit ||
+       IsInFileView(base_address, length))) {
+    // XeniaDestiny: posix shared views - committing inside an existing
+    // reservation or file view only changes the protection, so the pages keep
+    // their backing (and their contents).
+    return Protect(base_address, length, access) ? base_address : nullptr;
+  }
+  int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+  if (base_address != nullptr) {
+    flags |= MAP_FIXED_NOREPLACE;
+  }
+  void* result = mmap(base_address, length, prot, flags, -1, 0);
   if (result == MAP_FAILED) {
     return nullptr;
-  } else {
-    return result;
   }
+  if (base_address != nullptr && result != base_address) {
+    // Kernels before 4.17 treat MAP_FIXED_NOREPLACE as a hint.
+    munmap(result, length);
+    return nullptr;
+  }
+  return result;
 }
 
 bool DeallocFixed(void* base_address, size_t length,
                   DeallocationType deallocation_type) {
+  // XeniaDestiny: posix shared views - never punch holes into a file view.
+  if (IsInFileView(base_address, length ? length : 1)) {
+    if (deallocation_type == DeallocationType::kDecommit && length) {
+      return Protect(base_address, length, PageAccess::kNoAccess);
+    }
+    return false;
+  }
   return munmap(base_address, length) == 0;
 }
 
@@ -155,13 +199,39 @@ FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path,
       assert_always();
       return kFileMappingHandleInvalid;
   }
+  // XeniaDestiny: posix shared views - memfd first. /dev/shm is mounted noexec
+  // in containers, which would make the code cache's PROT_EXEC view fail, and
+  // a memfd is not limited by the /dev/shm size.
+  {
+    unsigned int memfd_flags = MFD_CLOEXEC;
+#ifdef MFD_EXEC
+    if (access == PageAccess::kExecuteReadOnly ||
+        access == PageAccess::kExecuteReadWrite) {
+      memfd_flags |= MFD_EXEC;
+    }
+#endif
+    int fd = memfd_create(path.c_str(), memfd_flags);
+    if (fd < 0) {
+      fd = memfd_create(path.c_str(), MFD_CLOEXEC);
+    }
+    if (fd >= 0) {
+      if (ftruncate64(fd, length) == 0) {
+        return fd;
+      }
+      close(fd);
+    }
+  }
   oflag |= O_CREAT;
   auto full_path = "/" / path;
   int ret = shm_open(full_path.c_str(), oflag, 0777);
   if (ret < 0) {
     return kFileMappingHandleInvalid;
   }
-  ftruncate64(ret, length);
+  if (ftruncate64(ret, length) != 0) {
+    close(ret);
+    shm_unlink(full_path.c_str());
+    return kFileMappingHandleInvalid;
+  }
   return ret;
 #endif
 }
@@ -177,13 +247,42 @@ void CloseFileMappingHandle(FileMappingHandle handle,
 
 void* MapFileView(FileMappingHandle handle, void* base_address, size_t length,
                   PageAccess access, size_t file_offset) {
+  // XeniaDestiny: posix shared views - map the file itself, shared, at exactly
+  // the requested address (or fail so the caller can try another base).
   uint32_t prot = ToPosixProtectFlags(access);
-  return mmap64(base_address, length, prot, MAP_PRIVATE | MAP_ANONYMOUS, handle,
-                file_offset);
+  int flags = MAP_SHARED;
+  if (base_address != nullptr) {
+    flags |= MAP_FIXED_NOREPLACE;
+  }
+  void* result = mmap64(base_address, length, prot, flags, handle, file_offset);
+  if (result == MAP_FAILED) {
+    return nullptr;
+  }
+  if (base_address != nullptr && result != base_address) {
+    munmap(result, length);
+    return nullptr;
+  }
+  {
+    std::lock_guard<std::mutex> lock(file_views_mutex_);
+    file_views_.emplace_back(reinterpret_cast<uintptr_t>(result),
+                             reinterpret_cast<uintptr_t>(result) + length);
+  }
+  return result;
 }
 
 bool UnmapFileView(FileMappingHandle handle, void* base_address,
                    size_t length) {
+  {
+    // XeniaDestiny: posix shared views - forget the range.
+    std::lock_guard<std::mutex> lock(file_views_mutex_);
+    uintptr_t begin = reinterpret_cast<uintptr_t>(base_address);
+    for (auto it = file_views_.begin(); it != file_views_.end(); ++it) {
+      if (it->first == begin) {
+        file_views_.erase(it);
+        break;
+      }
+    }
+  }
   return munmap(base_address, length) == 0;
 }
 

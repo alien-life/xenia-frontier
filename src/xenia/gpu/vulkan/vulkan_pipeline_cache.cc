@@ -321,12 +321,19 @@ bool VulkanPipelineCache::ConfigurePipeline(
   }
   VkShaderModule geometry_shader = VK_NULL_HANDLE;
   GeometryShaderKey geometry_shader_key;
+  // XeniaDestiny: the translated vertex shader outputs gl_CullDistance[1] for
+  // the vertex kill flag (oPts.z) when the device supports cull distances -
+  // the geometry shader's gl_in[] must declare it too, and culls with it.
+  bool vertex_kill_cull_distance =
+      (vertex_shader->shader().writes_point_size_edge_flag_kill_vertex() &
+       0b100) &&
+      command_processor_.GetVulkanDevice()->properties().shaderCullDistance;
   if (GetGeometryShaderKey(
           description.geometry_shader,
           SpirvShaderTranslator::Modification(vertex_shader->modification()),
           SpirvShaderTranslator::Modification(
               pixel_shader ? pixel_shader->modification() : 0),
-          geometry_shader_key)) {
+          geometry_shader_key, vertex_kill_cull_distance)) {
     geometry_shader = GetGeometryShader(geometry_shader_key);
     if (geometry_shader == VK_NULL_HANDLE) {
       return false;
@@ -760,7 +767,7 @@ bool VulkanPipelineCache::GetGeometryShaderKey(
     PipelineGeometryShader geometry_shader_type,
     SpirvShaderTranslator::Modification vertex_shader_modification,
     SpirvShaderTranslator::Modification pixel_shader_modification,
-    GeometryShaderKey& key_out) {
+    GeometryShaderKey& key_out, bool vertex_kill_cull_distance) {
   if (geometry_shader_type == PipelineGeometryShader::kNone) {
     return false;
   }
@@ -785,8 +792,9 @@ bool VulkanPipelineCache::GetGeometryShaderKey(
       /* vertex_shader_modification.vertex.user_clip_plane_count */ 0;
   key.user_clip_plane_cull =
       /* vertex_shader_modification.vertex.user_clip_plane_cull */ 0;
-  key.has_vertex_kill_and =
-      /* vertex_shader_modification.vertex.vertex_kill_and */ 0;
+  // XeniaDestiny: was 0 - the vertex shader's gl_CullDistance[0] (vertex
+  // kill, AND mode) is now an input of the geometry shader.
+  key.has_vertex_kill_and = vertex_kill_cull_distance ? 1 : 0;
   key.has_point_size =
       vertex_shader_modification.vertex.output_point_parameters;
   key.has_point_coordinates = pixel_shader_modification.pixel.param_gen_point;

@@ -50,6 +50,7 @@
 #include "xenia/vfs/devices/null_device.h"
 #include "xenia/vfs/devices/stfs_container_device.h"
 #include "xenia/vfs/virtual_file_system.h"
+#include "xenia/xdr_pine.h"  // XeniaDestiny: PINE memory server
 
 #if XE_ARCH_AMD64
 #include "xenia/cpu/backend/x64/x64_backend.h"
@@ -108,6 +109,9 @@ Emulator::Emulator(const std::filesystem::path& command_line,
       restore_fence_() {}
 
 Emulator::~Emulator() {
+  // XeniaDestiny: stop the PINE memory server before anything is torn down.
+  xdr_pine::Stop();
+
   // Note that we delete things in the reverse order they were initialized.
 
   // Give the systems time to shutdown before we delete them.
@@ -163,6 +167,8 @@ X_STATUS Emulator::Setup(
   if (!memory_->Initialize()) {
     return false;
   }
+  // XeniaDestiny: PINE memory server (XDR_PINE_SOCK; XDR_PINE_SELFTEST=1).
+  xdr_pine::StartFromEnv(this);
 
   // Shared export resolver used to attach and query for HLE exports.
   export_resolver_ = std::make_unique<xe::cpu::ExportResolver>();
@@ -585,6 +591,50 @@ bool Emulator::ExceptionCallback(Exception* ex) {
   XELOGE("Thread Handle: 0x{:08X}", current_thread->handle());
   XELOGE("PC: 0x{:08X}",
          guest_function->MapMachineCodeToGuestAddress(ex->pc()));
+  // XeniaDestiny: say what faulted, so a guest crash identifies itself
+  // (write-watch race vs. bad guest pointer).
+  if (ex->code() == Exception::Code::kAccessViolation) {
+    const char* op = "unknown";
+    switch (ex->access_violation_operation()) {
+      case Exception::AccessViolationOperation::kRead:
+        op = "read";
+        break;
+      case Exception::AccessViolationOperation::kWrite:
+        op = "write";
+        break;
+      default:
+        break;
+    }
+    uint64_t fault = ex->fault_address();
+    XELOGE("XDR: fault host 0x{:016X} op {} host pc 0x{:016X}", fault, op,
+           ex->pc());
+    uint8_t* vbase = memory()->virtual_membase();
+    uint8_t* pbase = memory()->physical_membase();
+    if (fault >= uint64_t(vbase) && fault < uint64_t(pbase)) {
+      uint32_t va = memory()->HostToGuestVirtual(reinterpret_cast<void*>(fault));
+      BaseHeap* heap = memory()->LookupHeap(va);
+      if (!heap) {
+        XELOGE("XDR: fault guest VA 0x{:08X}, no heap", va);
+      } else if (heap->heap_type() == HeapType::kGuestPhysical) {
+        uint32_t protect, state;
+        bool watched;
+        static_cast<PhysicalHeap*>(heap)->XdrDescribePage(va, &protect, &state,
+                                                          &watched);
+        XELOGE(
+            "XDR: fault guest VA 0x{:08X}, heap physical base 0x{:08X}, page "
+            "protect {:X} state {:X} watched {}",
+            va, heap->heap_base(), protect, state, watched ? 1 : 0);
+      } else {
+        XELOGE("XDR: fault guest VA 0x{:08X}, heap type {} base 0x{:08X}", va,
+               int(heap->heap_type()), heap->heap_base());
+      }
+    } else if (fault >= uint64_t(pbase) && fault < uint64_t(pbase) + 0x20000000) {
+      XELOGE("XDR: fault guest physical 0x{:08X}", uint32_t(fault - uint64_t(pbase)));
+    }
+  } else {
+    XELOGE("XDR: exception code {} host pc 0x{:016X}", int(ex->code()),
+           ex->pc());
+  }
   XELOGE("Registers:");
   for (int i = 0; i < 32; i++) {
     XELOGE(" r{:<3} = {:016X}", i, context->r[i]);

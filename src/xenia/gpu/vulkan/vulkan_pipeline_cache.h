@@ -269,7 +269,8 @@ class VulkanPipelineCache {
       PipelineGeometryShader geometry_shader_type,
       SpirvShaderTranslator::Modification vertex_shader_modification,
       SpirvShaderTranslator::Modification pixel_shader_modification,
-      GeometryShaderKey& key_out);
+      GeometryShaderKey& key_out,
+      bool vertex_kill_cull_distance = false);  // XeniaDestiny
   VkShaderModule GetGeometryShader(GeometryShaderKey key);
 
   // Can be called from creation threads - all needed data must be fully set up

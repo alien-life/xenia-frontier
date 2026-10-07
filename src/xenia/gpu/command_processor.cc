@@ -13,6 +13,9 @@
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
+#include <cstdio>   // XeniaDestiny
+#include <cstdlib>  // XeniaDestiny
+#include <sys/stat.h>  // XeniaDestiny
 
 #include "third_party/fmt/include/fmt/format.h"
 #include "xenia/base/byte_stream.h"
@@ -33,6 +36,146 @@ namespace xe {
 namespace gpu {
 
 using namespace xe::gpu::xenos;
+
+// XeniaDestiny: viz query / ZPD / resolve diagnostics and runtime controls
+// (see XdrGpuState in command_processor.h).
+XdrGpuState& XdrGpu() {
+  static XdrGpuState state = [] {
+    XdrGpuState s;
+    if (const char* e = std::getenv("XDR_VIZ")) {
+      s.viz_mode = uint32_t(std::strtoul(e, nullptr, 10));
+    } else {
+      s.viz_mode = 0;
+    }
+    // Defaults (FINDINGS X133-X137): host-counted ZPD results delivered when
+    // the GPU has them (1), async CPU readback of resolves up to 16 KB.
+    s.zpd_host = 1;
+    s.resolve_readback_max = 16384;
+    if (const char* e = std::getenv("XDR_ZPD_HOST")) {
+      s.zpd_host = uint32_t(std::strtoul(e, nullptr, 10));
+    }
+    if (const char* e = std::getenv("XDR_RESOLVE_READBACK_ASYNC")) {
+      s.resolve_readback_async = uint32_t(std::strtoul(e, nullptr, 10));
+    }
+    if (const char* e = std::getenv("XDR_RESOLVE_READBACK")) {
+      s.resolve_readback_max = uint32_t(std::strtoul(e, nullptr, 0));
+    }
+    // XeniaDestiny: graphics pipeline review (see XdrGpuState).
+    if (const char* e = std::getenv("XDR_PS_DEPTH")) {
+      s.ps_depth = uint32_t(std::strtoul(e, nullptr, 0));
+    }
+    if (const char* e = std::getenv("XDR_VTX_CLAMP")) {
+      s.vtx_clamp = uint32_t(std::strtoul(e, nullptr, 0));
+    }
+    if (const char* e = std::getenv("XDR_VTXDIAG")) {
+      s.vtx_diag = uint32_t(std::strtoul(e, nullptr, 0));
+    }
+    if (const char* e = std::getenv("XDR_VTX_KILL")) {
+      s.vtx_kill = uint32_t(std::strtoul(e, nullptr, 0));
+    }
+    return s;
+  }();
+  return state;
+}
+
+namespace {
+// Called once per swap on the command processor thread.
+void XdrGpuOnSwap() {
+  XdrGpuState& g = XdrGpu();
+  ++g.frame;
+  g.draw_index = 0;  // XeniaDestiny: draw bisection
+  if (g.diag_frames_left) {
+    if (--g.diag_frames_left == 0) {
+      XELOGI("XDR: framediag end at frame {}", g.frame);
+    } else {
+      XELOGI("XDR: framediag swap, frame {}", g.frame);
+    }
+  }
+  // Control file, checked about every 15 swaps (twice a second at 30 fps).
+  static std::string ctl_path = [] {
+    const char* d = std::getenv("XDR_DUMP_DIR");
+    return d ? std::string(d) + "/xdr_gpu.ctl" : std::string();
+  }();
+  static int64_t ctl_mtime = -1;
+  static bool logged_start = false;
+  if (!logged_start) {
+    logged_start = true;
+    XELOGI("XDR: gpu ctl viz {} zpdq {} rbk {} zpd {} psdepth {} vtxclamp {} "
+           "vtxkill {} vtxdiag {} (file {})",
+           g.viz_mode, g.zpd_host, g.resolve_readback_max,
+           cvars::query_occlusion_fake_sample_count, g.ps_depth, g.vtx_clamp,
+           g.vtx_kill, g.vtx_diag, ctl_path);
+  }
+  if (!ctl_path.empty() && (g.frame % 15) == 0) {
+    struct stat st;
+    if (::stat(ctl_path.c_str(), &st) == 0 &&
+        int64_t(st.st_mtime) * 1000000000 + st.st_mtim.tv_nsec != ctl_mtime) {
+      ctl_mtime = int64_t(st.st_mtime) * 1000000000 + st.st_mtim.tv_nsec;
+      if (FILE* f = std::fopen(ctl_path.c_str(), "r")) {
+        char line[256];
+        while (std::fgets(line, sizeof(line), f)) {
+          char key[64];
+          long long value;
+          if (std::sscanf(line, " %63[a-z_] = %lli", key, &value) != 2) {
+            continue;
+          }
+          std::string k(key);
+          if (k == "viz") {
+            g.viz_mode = uint32_t(value);
+          } else if (k == "zpdq") {
+            g.zpd_host = uint32_t(value);
+          } else if (k == "zpd") {
+            cvars::query_occlusion_fake_sample_count = int32_t(value);
+          } else if (k == "rbka") {
+            g.resolve_readback_async = uint32_t(value);
+          } else if (k == "rbk") {
+            g.resolve_readback_max = uint32_t(value);
+          } else if (k == "diag") {
+            g.diag_frames_left = uint32_t(value);
+          } else if (k == "skipa") {
+            g.skip_from = uint32_t(value);
+          } else if (k == "skipb") {
+            g.skip_to = uint32_t(value);
+          } else if (k == "skipps") {
+            g.skip_ps = uint64_t(value);
+          } else if (k == "psdepth") {
+            g.ps_depth = uint32_t(value);
+          } else if (k == "vtxclamp") {
+            g.vtx_clamp = uint32_t(value);
+          } else if (k == "vtxdiag") {
+            g.vtx_diag = uint32_t(value);
+          } else if (k == "vtxkill") {
+            g.vtx_kill = uint32_t(value);
+          }
+        }
+        std::fclose(f);
+        XELOGI(
+            "XDR: gpu ctl applied at frame {}: viz {} zpdq {} rbk {} rbka {} "
+            "zpd {} diag {} psdepth {} vtxclamp {} vtxkill {} vtxdiag {}",
+            g.frame, g.viz_mode, g.zpd_host, g.resolve_readback_max,
+            g.resolve_readback_async,
+            cvars::query_occlusion_fake_sample_count, g.diag_frames_left,
+            g.ps_depth, g.vtx_clamp, g.vtx_kill, g.vtx_diag);
+      }
+    }
+  }
+  // Periodic counters, every 300 swaps (10 s at 30 fps).
+  if ((g.frame % 300) == 0) {
+    XELOGI(
+        "XDR: vizstat frame {} viz {} begins {} surveys {} killed {} "
+        "predicated {} visible {} skipped {} hostq {} zpd {} zpd_end {} "
+        "resolves {} rbk {} rbk_bytes {} memexport {}",
+        g.frame, g.viz_mode, g.viz_begin, g.survey_draws, g.survey_killed,
+        g.predicated_draws, g.predicated_visible, g.predicated_skipped,
+        g.host_queries, g.zpd_events, g.zpd_end, g.resolves,
+        g.resolves_read_back, g.resolve_bytes_read_back, g.memexport_draws);
+    g.viz_begin = g.survey_draws = g.survey_killed = g.predicated_draws =
+        g.predicated_visible = g.predicated_skipped = g.host_queries =
+            g.zpd_events = g.zpd_end = g.resolves = g.resolves_read_back =
+                g.resolve_bytes_read_back = g.memexport_draws = 0;
+  }
+}
+}  // namespace
 
 CommandProcessor::CommandProcessor(GraphicsSystem* graphics_system,
                                    kernel::KernelState* kernel_state)
@@ -224,6 +367,10 @@ void CommandProcessor::WorkerThreadMain() {
 
         xe::threading::MaybeYield();
         loop_count++;
+        // XeniaDestiny: pick up GPU query / readback results while idle.
+        if ((loop_count & 63) == 0 || loop_count > 500) {
+          XdrIdlePoll();
+        }
         write_ptr_index = write_ptr_index_.load();
       } while (worker_running_ && pending_fns_.empty() &&
                (write_ptr_index == 0xBAADF00D ||
@@ -236,6 +383,14 @@ void CommandProcessor::WorkerThreadMain() {
     assert_true(read_ptr_index_ != write_ptr_index);
 
     // Execute. Note that we handle wraparound transparently.
+    {
+      // XeniaDestiny: diagnostics, capped.
+      static uint32_t xdr_n = 0;
+      if (xdr_n++ < 40) {
+        XELOGI("XDR: CP executing primary buffer {:08X} -> {:08X}", read_ptr_index_,
+               write_ptr_index);
+      }
+    }
     read_ptr_index_ = ExecutePrimaryBuffer(read_ptr_index_, write_ptr_index);
 
     // TODO(benvanik): use reader->Read_update_freq_ and only issue after moving
@@ -687,6 +842,13 @@ bool CommandProcessor::ExecutePacketType3(RingBuffer* reader, uint32_t packet) {
   uint32_t opcode = (packet >> 8) & 0x7F;
   uint32_t count = ((packet >> 16) & 0x3FFF) + 1;
   auto data_start_offset = reader->read_offset();
+  {
+    // XeniaDestiny: diagnostics, capped.
+    static uint32_t xdr_n = 0;
+    if (xdr_n++ < 300) {
+      XELOGI("XDR: PM4 type3 op {:02X} count {} packet {:08X}", opcode, count, packet);
+    }
+  }
 
   if (reader->read_count() < count * sizeof(uint32_t)) {
     XELOGE(
@@ -935,6 +1097,7 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(RingBuffer* reader,
   reader->AdvanceRead((count - 4) * sizeof(uint32_t));
 
   IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+  XdrGpuOnSwap();  // XeniaDestiny
 
   ++counter_;
   return true;
@@ -1099,6 +1262,13 @@ bool CommandProcessor::ExecutePacketType3_MEM_WRITE(RingBuffer* reader,
     auto endianness = static_cast<xenos::Endian>(write_addr & 0x3);
     auto addr = write_addr & ~0x3;
     write_data = GpuSwap(write_data, endianness);
+    {
+      // XeniaDestiny: diagnostics, capped.
+      static uint32_t xdr_n = 0;
+      if (xdr_n++ < 60) {
+        XELOGI("XDR: MEM_WRITE {:08X} <- {:08X}", addr, write_data);
+      }
+    }
     xe::store(memory_->TranslatePhysical(addr), write_data);
     trace_writer_.WriteMemoryWrite(CpuToGpu(addr), 4);
     write_addr += 4;
@@ -1210,6 +1380,14 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_SHD(RingBuffer* reader,
   }
   auto endianness = static_cast<xenos::Endian>(address & 0x3);
   address &= ~0x3;
+  {
+    // XeniaDestiny: diagnostics, capped.
+    static uint32_t xdr_n = 0;
+    if (xdr_n++ < 60) {
+      XELOGI("XDR: EVENT_WRITE_SHD {:08X} <- {:08X} (initiator {:08X})", address, data_value,
+             initiator);
+    }
+  }
   data_value = GpuSwap(data_value, endianness);
   xe::store(memory_->TranslatePhysical(address), data_value);
   trace_writer_.WriteMemoryWrite(CpuToGpu(address), 4);
@@ -1271,6 +1449,19 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(RingBuffer* reader,
     // Older versions of D3D also checks for ZFail (4D5307D5).
     bool is_end_via_z_fail = pSampleCounts->ZFail_A == kQueryFinished &&
                              pSampleCounts->ZFail_B == kQueryFinished;
+    // XeniaDestiny: counters / per-frame log.
+    ++XdrGpu().zpd_events;
+    XdrGpu().zpd_end += (is_end_via_z_pass || is_end_via_z_fail) ? 1 : 0;
+    if (XdrGpu().diag_frames_left) {
+      XELOGI("XDR: fd zpd addr {:08X} end {} fake {}",
+             register_file_->values[XE_GPU_REG_RB_SAMPLE_COUNT_ADDR],
+             int(is_end_via_z_pass || is_end_via_z_fail), fake_sample_count);
+    }
+    if (XdrGpu().zpd_host &&
+        XdrZpdEvent(register_file_->values[XE_GPU_REG_RB_SAMPLE_COUNT_ADDR],
+                    is_end_via_z_pass || is_end_via_z_fail)) {
+      return true;  // XeniaDestiny: host-counted
+    }
     std::memset(pSampleCounts, 0, sizeof(xe_gpu_depth_sample_counts));
     if (is_end_via_z_pass || is_end_via_z_fail) {
       pSampleCounts->ZPass_A = fake_sample_count;
@@ -1369,6 +1560,88 @@ bool CommandProcessor::ExecutePacketType3Draw(RingBuffer* reader,
   // Skip to the next command, for example, if there are immediate indexes that
   // we don't support yet.
   reader->AdvanceRead(count_remaining * sizeof(uint32_t));
+
+  // XeniaDestiny: viz query handling and diagnostics. A predicated draw
+  // (token bit 8) depends on the visibility of the survey with the token's ID;
+  // a survey draw (PA_SC_VIZ_QUERY.viz_query_ena) counts toward its ID, and
+  // with kill_pix_post_hi_z it only tests (no writes).
+  XdrGpuState& xdr = XdrGpu();
+  if (draw_succeeded) {
+    auto xdr_viz = register_file_->Get<reg::PA_SC_VIZ_QUERY>();
+    bool xdr_host_viz = xdr.viz_mode >= 2 && XdrVizSupported();
+    if (xdr.diag_frames_left) {
+      auto& rv = register_file_->values;
+      XELOGI(
+          "XDR: fd draw idx {} tok {:03X} viz {:03X} n {} prim {} src {} mode {} "
+          "surf {:08X} ci {:08X} {:08X} {:08X} {:08X} di {:08X} dctl {:08X} "
+          "cmask {:08X} bc0 {:08X} cctl {:08X} sref {:08X} vs {:016X} ps "
+          "{:016X}",
+          XdrGpu().draw_index - 1, viz_query_condition, xdr_viz.value,
+          vgt_draw_initiator.num_indices,
+          uint32_t(vgt_draw_initiator.prim_type),
+          uint32_t(vgt_draw_initiator.source_select),
+          rv[XE_GPU_REG_RB_MODECONTROL], rv[XE_GPU_REG_RB_SURFACE_INFO],
+          rv[XE_GPU_REG_RB_COLOR_INFO], rv[XE_GPU_REG_RB_COLOR1_INFO],
+          rv[XE_GPU_REG_RB_COLOR2_INFO], rv[XE_GPU_REG_RB_COLOR3_INFO],
+          rv[XE_GPU_REG_RB_DEPTH_INFO], rv[XE_GPU_REG_RB_DEPTHCONTROL],
+          rv[XE_GPU_REG_RB_COLOR_MASK], rv[XE_GPU_REG_RB_BLENDCONTROL0],
+          rv[XE_GPU_REG_RB_COLORCONTROL], rv[XE_GPU_REG_RB_STENCILREFMASK],
+          active_vertex_shader_ ? active_vertex_shader_->ucode_data_hash() : 0,
+          active_pixel_shader_ ? active_pixel_shader_->ucode_data_hash() : 0);
+    }
+    if (xdr_viz.viz_query_ena) {
+      ++xdr.survey_draws;
+      xdr.survey_killed += xdr_viz.kill_pix_post_hi_z;
+    }
+    if (viz_query_condition & 0x100) {
+      ++xdr.predicated_draws;
+      bool xdr_draw = true;
+      if (xdr.viz_mode == 1) {
+        xdr_draw = false;
+      } else if (xdr_host_viz) {
+        xdr_draw = XdrVizPredicate(viz_query_condition & 0x3F);
+      }
+      // Resolves (copy mode) are never skipped.
+      if (!xdr_draw && register_file_->Get<reg::RB_MODECONTROL>().edram_mode ==
+                           xenos::EdramMode::kCopy) {
+        xdr_draw = true;
+      }
+      if (xdr_draw) {
+        ++xdr.predicated_visible;
+      } else {
+        ++xdr.predicated_skipped;
+        return true;
+      }
+    }
+    if (xdr_host_viz && xdr_viz.viz_query_ena) {
+      // Survey draw on the host: issued inside a host occlusion query; with
+      // kill_pix_post_hi_z without color, depth or stencil writes.
+      auto& rv = register_file_->values;
+      uint32_t saved_cmask = rv[XE_GPU_REG_RB_COLOR_MASK];
+      uint32_t saved_dctl = rv[XE_GPU_REG_RB_DEPTHCONTROL];
+      uint32_t saved_sref = rv[XE_GPU_REG_RB_STENCILREFMASK];
+      uint32_t saved_sref_bf = rv[XE_GPU_REG_RB_STENCILREFMASK_BF];
+      if (xdr_viz.kill_pix_post_hi_z) {
+        rv[XE_GPU_REG_RB_COLOR_MASK] = 0;
+        rv[XE_GPU_REG_RB_DEPTHCONTROL] &= ~uint32_t(1u << 2);  // z_write
+        rv[XE_GPU_REG_RB_STENCILREFMASK] &= ~uint32_t(0xFF0000);
+        rv[XE_GPU_REG_RB_STENCILREFMASK_BF] &= ~uint32_t(0xFF0000);
+      }
+      xdr_viz_survey_draw_ = true;
+      xdr_viz_survey_id_ = xdr_viz.viz_query_id;
+      draw_succeeded = IssueDraw(
+          vgt_draw_initiator.prim_type, vgt_draw_initiator.num_indices,
+          is_indexed ? &index_buffer_info : nullptr,
+          xenos::IsMajorModeExplicit(vgt_draw_initiator.major_mode,
+                                     vgt_draw_initiator.prim_type));
+      xdr_viz_survey_draw_ = false;
+      rv[XE_GPU_REG_RB_COLOR_MASK] = saved_cmask;
+      rv[XE_GPU_REG_RB_DEPTHCONTROL] = saved_dctl;
+      rv[XE_GPU_REG_RB_STENCILREFMASK] = saved_sref;
+      rv[XE_GPU_REG_RB_STENCILREFMASK_BF] = saved_sref_bf;
+      return true;
+    }
+  }
 
   if (draw_succeeded) {
     auto viz_query = register_file_->Get<reg::PA_SC_VIZ_QUERY>();
@@ -1615,10 +1888,18 @@ bool CommandProcessor::ExecutePacketType3_VIZ_QUERY(RingBuffer* reader,
     // is different to the register)
     WriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR, VIZQUERY_START);
     XELOGGPU("Begin viz query ID {:02X}", id);
+    // XeniaDestiny
+    ++XdrGpu().viz_begin;
+    if (XdrGpu().viz_mode >= 2 && XdrVizSupported()) {
+      XdrVizBegin(id);
+    }
   } else {
     // end the viz query
     WriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR, VIZQUERY_END);
     XELOGGPU("End viz query ID {:02X}", id);
+    if (XdrGpu().viz_mode >= 2 && XdrVizSupported()) {
+      XdrVizEnd(id);  // XeniaDestiny
+    }
     // The scan converter writes the internal result back to the register here.
     // We just fake it and say it was visible in case it is read back.
     if (id < 32) {

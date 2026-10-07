@@ -10,8 +10,13 @@
 #include "xenia/memory.h"
 
 #include <algorithm>
+#include <atomic>  // XeniaDestiny
+#include <chrono>   // XeniaDestiny
+#include <cstdlib>  // XeniaDestiny
 #include <cstring>
+#include <thread>  // XeniaDestiny
 #include <utility>
+#include <vector>  // XeniaDestiny
 
 #include "third_party/fmt/include/fmt/format.h"
 #include "xenia/base/assert.h"
@@ -124,6 +129,134 @@ Memory::~Memory() {
   physical_membase_ = nullptr;
 }
 
+// XeniaDestiny: number of write faults retried by XdrRetryStaleWriteFault
+// (read by the write-watch self-test).
+static std::atomic<uint64_t> xdr_ww_retries{0};
+// XeniaDestiny: write faults in a physical heap that no callback handled
+// (in a guest thread, Emulator::ExceptionCallback turns them into the guest
+// crash dump; a host thread just re-executes the store).
+static std::atomic<uint64_t> xdr_ww_unhandled{0};
+
+// XeniaDestiny: write-watch race self-test (env XDR_WW_SELFTEST=<rounds>,
+// diagnostic, off by default). Reproduces the race of the user's guest crash
+// (FINDINGS X104/X105) deterministically through the real signal path: a
+// 64 KB guest physical allocation is write-watched, 4 host threads write to
+// its first two system pages at the same moment, and an invalidation callback
+// holds the global lock for 2 ms while the first fault is handled, so the
+// other threads fault on pages that are unwatched by the time they get the
+// lock. With the retry (default) they are retried; with XDR_WW_RETRY=0 the
+// access violation callback returns false for them ("not handled": in a guest
+// thread Emulator::ExceptionCallback then writes the guest crash dump; a host
+// thread just re-executes the store, which succeeds once the page has been
+// unprotected). A thread still faulting after 1 s counts as "stuck" and is
+// released by making the pages writable.
+namespace {
+struct XdrWwSelfTestState {
+  uint32_t phys_start;
+  uint32_t phys_end;
+  std::atomic<uint32_t> callback_hits{0};
+};
+std::pair<uint32_t, uint32_t> XdrWwSelfTestCallback(void* context,
+                                                     uint32_t start,
+                                                     uint32_t length, bool) {
+  auto* st = static_cast<XdrWwSelfTestState*>(context);
+  if (start < st->phys_end && start + length > st->phys_start) {
+    ++st->callback_hits;
+    xe::threading::Sleep(std::chrono::microseconds(2000));
+  }
+  return std::make_pair(uint32_t(0), UINT32_MAX);
+}
+}  // namespace
+
+static void XdrWriteWatchSelfTest(Memory* memory) {
+  const char* e = std::getenv("XDR_WW_SELFTEST");
+  uint32_t rounds = e ? uint32_t(std::strtoul(e, nullptr, 10)) : 0;
+  if (!rounds) {
+    return;
+  }
+  const uint32_t kThreads = 4;
+  BaseHeap* heap = memory->LookupHeapByType(true, 64 * 1024);
+  uint32_t va = 0;
+  if (!heap || !heap->Alloc(0x10000, 0x10000,
+                            kMemoryAllocationReserve | kMemoryAllocationCommit,
+                            kMemoryProtectRead | kMemoryProtectWrite, false,
+                            &va)) {
+    XELOGE("XDR: write-watch self-test: allocation failed");
+    return;
+  }
+  XdrWwSelfTestState st;
+  st.phys_start = va & 0x1FFFFFFF;
+  st.phys_end = st.phys_start + 0x10000;
+  void* cb = memory->RegisterPhysicalMemoryInvalidationCallback(
+      XdrWwSelfTestCallback, &st);
+  uint8_t* host = memory->TranslateVirtual(va);
+  uint64_t retries_before = xdr_ww_retries.load();
+  uint64_t unhandled_before = xdr_ww_unhandled.load();
+  uint32_t values_bad = 0, stuck_total = 0, rounds_with_race = 0;
+  for (uint32_t r = 0; r < rounds; ++r) {
+    std::memset(host, 0, 0x10000);
+    uint64_t retries_round = xdr_ww_retries.load();
+    uint64_t unhandled_round = xdr_ww_unhandled.load();
+    memory->EnablePhysicalMemoryAccessCallbacks(st.phys_start, 0x10000, true,
+                                                false);
+    std::atomic<uint32_t> ready{0}, done{0};
+    std::atomic<bool> go{false};
+    std::vector<std::thread> threads;
+    for (uint32_t i = 0; i < kThreads; ++i) {
+      threads.emplace_back([&, i] {
+        auto* p = reinterpret_cast<volatile uint32_t*>(
+            host + (i & 1) * 4096 + i * 64);
+        ++ready;
+        while (!go.load(std::memory_order_acquire)) {
+        }
+        *p = 0x5EED0000u | (r << 8) | i;
+        ++done;
+      });
+    }
+    while (ready.load() != kThreads) {
+    }
+    go.store(true, std::memory_order_release);
+    auto t0 = std::chrono::steady_clock::now();
+    while (done.load() != kThreads &&
+           std::chrono::steady_clock::now() - t0 < std::chrono::seconds(1)) {
+      xe::threading::Sleep(std::chrono::microseconds(1000));
+    }
+    uint32_t stuck = kThreads - done.load();
+    if (stuck) {
+      // Unhandled write faults loop on the store; release them.
+      xe::memory::Protect(host, 0x10000, xe::memory::PageAccess::kReadWrite);
+      stuck_total += stuck;
+    }
+    for (auto& t : threads) {
+      t.join();
+    }
+    for (uint32_t i = 0; i < kThreads; ++i) {
+      uint32_t v = *reinterpret_cast<volatile uint32_t*>(
+          host + (i & 1) * 4096 + i * 64);
+      if (v != (0x5EED0000u | (r << 8) | i)) {
+        ++values_bad;
+      }
+    }
+    if (stuck || xdr_ww_retries.load() != retries_round ||
+        xdr_ww_unhandled.load() != unhandled_round) {
+      ++rounds_with_race;
+    }
+  }
+  memory->UnregisterPhysicalMemoryInvalidationCallback(cb);
+  heap->Release(va);
+  uint64_t unhandled = xdr_ww_unhandled.load() - unhandled_before;
+  XELOGI(
+      "XDR: write-watch self-test: rounds {} threads {} callback hits {} "
+      "rounds with a race {} retried {} not handled (guest crash in a guest "
+      "thread) {} stuck {} values {} -> {}",
+      rounds, kThreads, st.callback_hits.load(), rounds_with_race,
+      xdr_ww_retries.load() - retries_before, unhandled, stuck_total,
+      values_bad ? "BAD" : "ok",
+      (!unhandled && !stuck_total && !values_bad && rounds_with_race)
+          ? "PASS"
+          : "FAIL");
+}
+
 bool Memory::Initialize() {
   file_name_ = fmt::format("xenia_memory_{}", Clock::QueryHostTickCount());
 
@@ -132,7 +265,10 @@ bool Memory::Initialize() {
   mapping_ = xe::memory::CreateFileMappingHandle(
       file_name_,
       // entire 4gb space + 512mb physical:
-      0x11FFFFFFF, xe::memory::PageAccess::kReadWrite, false);
+      // XeniaDestiny: posix shared views - +0x1000 so the 0xE0000000 view
+      // (file offset 0x100001000 with 4 KB granularity) ends inside the file
+      // instead of SIGBUSing on its last page.
+      0x120001000, xe::memory::PageAccess::kReadWrite, false);
   if (mapping_ == xe::memory::kFileMappingHandleInvalid) {
     XELOGE("Unable to reserve the 4gb guest address space.");
     assert_always();
@@ -195,6 +331,21 @@ bool Memory::Initialize() {
       kMemoryAllocationReserve | kMemoryAllocationCommit,
       kMemoryProtectRead | kMemoryProtectWrite);
 
+  // XeniaDestiny: posix shared views - check once that a guest physical alias
+  // (0xC0000000, committed above) and the raw physical view are the same
+  // memory, which the GPU command processor relies on.
+  {
+    auto* virt = reinterpret_cast<volatile uint32_t*>(
+        TranslateVirtual(0xC0000000 + 0x100));
+    auto* phys =
+        reinterpret_cast<volatile uint32_t*>(TranslatePhysical(0x100));
+    uint32_t saved = *virt;
+    *virt = 0xC0FFEE01;
+    bool ok = *phys == 0xC0FFEE01;
+    *virt = saved;
+    XELOGI("XDR: physical alias {}", ok ? "OK" : "BROKEN");
+  }
+
   // Add handlers for MMIO.
   mmio_handler_ = cpu::MMIOHandler::Install(
       virtual_membase_, physical_membase_, physical_membase_ + 0x1FFFFFFF,
@@ -204,6 +355,9 @@ bool Memory::Initialize() {
     assert_always();
     return false;
   }
+
+  // XeniaDestiny: optional write-watch race self-test (XDR_WW_SELFTEST).
+  XdrWriteWatchSelfTest(this);
 
   // ?
   uint32_t unk_phys_alloc;
@@ -461,8 +615,27 @@ bool Memory::AccessViolationCallback(
   // Will be rounded to physical page boundaries internally, so just pass 1 as
   // the length - guranteed not to cross page boundaries also.
   auto physical_heap = static_cast<PhysicalHeap*>(heap);
-  return physical_heap->TriggerCallbacks(std::move(global_lock_locked_once),
-                                         virtual_address, 1, is_write, false);
+  // XeniaDestiny: write-watch race. Several guest threads can fault on pages
+  // of the same watched range at once; the first one to get the global lock
+  // unwatches and unprotects the range (up to a 4 MB window), and the others
+  // then find no watched page, TriggerCallbacks returns false, and the fault
+  // became a guest crash dump. MMIOHandler::ExceptionCallback is meant to catch
+  // this with memory::QueryProtect, but that is a stub on posix. Re-check here
+  // with the heap's own state, under the global lock that is still held.
+  if (is_write && physical_heap->XdrRetryStaleWriteFault(virtual_address)) {
+    return true;
+  }
+  bool handled = physical_heap->TriggerCallbacks(
+      std::move(global_lock_locked_once), virtual_address, 1, is_write, false);
+  if (!handled) {
+    // XeniaDestiny: count / log faults that will not be retried.
+    uint64_t n = ++xdr_ww_unhandled;
+    if (n == 1 || n == 10 || n == 100 || n == 1000) {
+      XELOGI("XDR: physical heap {} fault not handled #{} va {:08X}",
+             is_write ? "write" : "read", n, virtual_address);
+    }
+  }
+  return handled;
 }
 
 bool Memory::AccessViolationCallbackThunk(
@@ -1674,12 +1847,93 @@ void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address,
   }
 }
 
+// XeniaDestiny: see Memory::AccessViolationCallback. Must be called with the
+// global critical region locked. Returns true (retry the access) if the system
+// page is no longer write-watched but the guest page is committed read-write,
+// after making sure the host page is writable; false otherwise (watched: the
+// normal callback path follows; not guest-writable: a real access violation).
+// XDR_WW_RETRY=0 disables it (diagnostic A/B).
+bool PhysicalHeap::XdrRetryStaleWriteFault(uint32_t virtual_address) {
+  static const bool enabled = [] {
+    const char* e = std::getenv("XDR_WW_RETRY");
+    bool on = !(e && e[0] == '0');
+    XELOGI("XDR: write-watch race retry {}", on ? "on" : "off (XDR_WW_RETRY=0)");
+    return on;
+  }();
+  if (!enabled || virtual_address < heap_base_) {
+    return false;
+  }
+  uint32_t heap_relative_address = virtual_address - heap_base_;
+  if (heap_relative_address >= heap_size_) {
+    return false;
+  }
+  uint32_t system_page =
+      (heap_relative_address + host_address_offset()) / system_page_size_;
+  if (system_page >= system_page_count_) {
+    return false;
+  }
+  if (system_page_flags_[system_page >> 6].notify_on_invalidation &
+      (uint64_t(1) << (system_page & 63))) {
+    return false;
+  }
+  const PageEntry& page_entry =
+      page_table_[heap_relative_address / page_size_];
+  if (!(page_entry.state & kMemoryAllocationCommit) ||
+      ToPageAccess(page_entry.current_protect) !=
+          xe::memory::PageAccess::kReadWrite) {
+    return false;
+  }
+  // Idempotent if the other thread already unprotected the page; guarantees
+  // the retried store makes progress otherwise.
+  xe::memory::Protect(membase_ + heap_base_ + system_page * system_page_size_,
+                      system_page_size_, xe::memory::PageAccess::kReadWrite);
+  uint64_t n = ++xdr_ww_retries;
+  if (n == 1 || n == 10 || n == 100 || n == 1000 || n == 10000 ||
+      n == 100000 || n == 1000000) {
+    XELOGI("XDR: write-watch race retried #{} va {:08X}", n, virtual_address);
+  }
+  return true;
+}
+
+void PhysicalHeap::XdrDescribePage(uint32_t virtual_address,
+                                   uint32_t* current_protect, uint32_t* state,
+                                   bool* watched) const {
+  *current_protect = 0;
+  *state = 0;
+  *watched = false;
+  if (virtual_address < heap_base_ ||
+      virtual_address - heap_base_ >= heap_size_) {
+    return;
+  }
+  uint32_t heap_relative_address = virtual_address - heap_base_;
+  const PageEntry& page_entry =
+      page_table_[heap_relative_address / page_size_];
+  *current_protect = page_entry.current_protect;
+  *state = page_entry.state;
+  uint32_t system_page =
+      (heap_relative_address + host_address_offset()) / system_page_size_;
+  if (system_page < system_page_count_) {
+    *watched = (system_page_flags_[system_page >> 6].notify_on_invalidation &
+                (uint64_t(1) << (system_page & 63))) != 0;
+  }
+}
+
 bool PhysicalHeap::TriggerCallbacks(
     std::unique_lock<std::recursive_mutex> global_lock_locked_once,
     uint32_t virtual_address, uint32_t length, bool is_write,
     bool unwatch_exact_range, bool unprotect) {
   // TODO(Triang3l): Support read watches.
   assert_true(is_write);
+  {
+    // XeniaDestiny: diagnostics - is write-watch invalidation firing on Linux?
+    static std::atomic<uint64_t> xdr_n{0};
+    uint64_t n = ++xdr_n;
+    if (n == 1 || n == 10 || n == 100 || n == 1000 || n == 10000 ||
+        n == 100000 || n == 1000000) {
+      XELOGI("XDR: PhysicalHeap::TriggerCallbacks #{} va {:08X} len {:X}", n,
+             virtual_address, length);
+    }
+  }
   if (!is_write) {
     return false;
   }
@@ -1727,6 +1981,24 @@ bool PhysicalHeap::TriggerCallbacks(
   }
   if (!any_watched) {
     return false;
+  }
+
+  {
+    // XeniaDestiny: diagnostic only - XDR_WW_RACE_DELAY_US=<us> holds the
+    // global lock this long before unwatching, so concurrent write-watch
+    // faults on the same range pile up behind it (provokes the race that
+    // XdrRetryStaleWriteFault handles).
+    static const uint32_t xdr_delay_us = [] {
+      const char* e = std::getenv("XDR_WW_RACE_DELAY_US");
+      uint32_t v = e ? uint32_t(std::strtoul(e, nullptr, 10)) : 0;
+      if (v) {
+        XELOGI("XDR: write-watch race delay {} us (diagnostic)", v);
+      }
+      return v;
+    }();
+    if (xdr_delay_us) {
+      xe::threading::Sleep(std::chrono::microseconds(xdr_delay_us));
+    }
   }
 
   // Trigger callbacks.

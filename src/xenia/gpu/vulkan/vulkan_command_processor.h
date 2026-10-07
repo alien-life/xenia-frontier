@@ -273,6 +273,17 @@ class VulkanCommandProcessor : public CommandProcessor {
                  bool major_mode_explicit) override;
   bool IssueCopy() override;
 
+  // XeniaDestiny: host occlusion queries for Xenos viz queries.
+  bool XdrVizSupported() const override {
+    return xdr_viz_query_pool_ != VK_NULL_HANDLE;
+  }
+  void XdrVizBegin(uint32_t id) override;
+  void XdrVizEnd(uint32_t id) override;
+  bool XdrVizPredicate(uint32_t id) override;
+  bool XdrZpdEvent(uint32_t address, bool is_end) override;
+  void XdrIdlePoll() override;
+  void PrepareForWait() override;
+
   void InitializeTrace() override;
 
  private:
@@ -430,6 +441,8 @@ class VulkanCommandProcessor : public CommandProcessor {
   void UpdateDynamicState(const draw_util::ViewportInfo& viewport_info,
                           bool primitive_polygonal,
                           reg::RB_DEPTHCONTROL normalized_depth_control);
+  // XeniaDestiny: output clamp on the host render target path (XDR_RT_CLAMP).
+  bool XdrRtClampTarget(xenos::ColorRenderTargetFormat format) const;
   void UpdateSystemConstantValues(
       bool primitive_polygonal,
       const PrimitiveProcessor::ProcessingResult& primitive_processing_result,
@@ -467,6 +480,73 @@ class VulkanCommandProcessor : public CommandProcessor {
 
   ui::vulkan::VulkanGPUCompletionTimeline completion_timeline_;
   bool submission_open_ = false;
+
+  // XeniaDestiny: host occlusion queries for Xenos viz queries. One query
+  // slot per survey draw, a ring of slots reset per submission (in the real
+  // command buffer before the deferred commands) and harvested once their
+  // submission has completed. An instance is one Begin..End of a viz ID.
+  static constexpr uint32_t kXdrVizQuerySlots = 4096;
+  VkQueryPool xdr_viz_query_pool_ = VK_NULL_HANDLE;
+  uint64_t xdr_viz_slot_alloc_ = 0;  // monotonic, next slot
+  uint64_t xdr_viz_slot_free_ = 0;   // monotonic, first unharvested slot
+  uint64_t xdr_viz_slot_reset_ = 0;  // monotonic, first slot not yet reset
+  struct XdrVizSlot {
+    uint64_t submission;
+    uint64_t instance;  // viz instance or 0
+    uint32_t id;
+    uint64_t report;  // ZPD report or 0
+  };
+  // ZPD reports (EVENT_WRITE_ZPD begin .. end) counted by the same slots.
+  struct XdrZpdReport {
+    uint32_t end_address = 0;
+    uint32_t pending = 0;
+    uint64_t samples = 0;
+    bool ended = false;
+    bool fallback = false;
+  };
+  // Ended reports still waiting for their slots (results written later).
+  uint32_t xdr_zpd_awaiting_ = 0;
+  std::unordered_map<uint64_t, XdrZpdReport> xdr_zpd_reports_;
+  uint64_t xdr_zpd_next_report_ = 1;
+  uint64_t xdr_zpd_current_ = 0;
+  void XdrZpdWrite(uint32_t address, uint64_t count);
+  std::deque<XdrVizSlot> xdr_viz_slots_;
+  struct XdrVizInstance {
+    uint32_t id = 0;
+    uint32_t pending = 0;
+    uint64_t samples = 0;
+    bool active = true;
+    bool fallback = false;
+    bool surveyed = false;
+    bool resolved = false;
+    bool visible = true;
+  };
+  std::unordered_map<uint64_t, XdrVizInstance> xdr_viz_instances_;
+  uint64_t xdr_viz_next_instance_ = 1;
+  uint64_t xdr_viz_current_[64] = {};
+  int8_t xdr_viz_last_visible_[64];
+  void XdrVizHarvest();
+  void XdrVizRetire(uint64_t instance_index, XdrVizInstance& instance);
+  // XeniaDestiny: CPU readback of small resolves (XdrGpu rbk).
+  // Async: a host-visible ring; each readback is copied by the GPU into it
+  // and written to guest memory once its submission has completed.
+  static constexpr uint32_t kXdrRbkRingSize = 8u << 20;
+  VkBuffer xdr_rbk_ring_ = VK_NULL_HANDLE;
+  VkDeviceMemory xdr_rbk_ring_memory_ = VK_NULL_HANDLE;
+  void* xdr_rbk_ring_mapping_ = nullptr;
+  uint64_t xdr_rbk_ring_head_ = 0;  // monotonic bytes allocated
+  uint64_t xdr_rbk_ring_tail_ = 0;  // monotonic bytes released
+  struct XdrRbkPending {
+    uint64_t submission;
+    uint64_t ring_offset;  // monotonic
+    uint32_t guest_address;
+    uint32_t length;
+  };
+  std::deque<XdrRbkPending> xdr_rbk_pending_;
+  void XdrRbkHarvest();
+  VkBuffer xdr_rbk_buffer_ = VK_NULL_HANDLE;
+  VkDeviceMemory xdr_rbk_memory_ = VK_NULL_HANDLE;
+  uint32_t xdr_rbk_size_ = 0;
   // In case vkQueueSubmit fails after something like a successful
   // vkQueueBindSparse, to wait correctly on the next attempt.
   std::vector<VkSemaphore> current_submission_wait_semaphores_;

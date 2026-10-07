@@ -10,6 +10,9 @@
 #include "xenia/gpu/vulkan/vulkan_command_processor.h"
 
 #include <algorithm>
+#include <chrono>  // XeniaDestiny
+#include <cstdio>  // XeniaDestiny
+#include <cstdlib>  // XeniaDestiny
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -47,6 +50,218 @@ namespace shaders {
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/apply_gamma_table_ps.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/fullscreen_cw_vs.h"
 }  // namespace shaders
+
+// XeniaDestiny: vertex fetch range diagnostic, env XDR_VTXDIAG=<cap of detail
+// lines> (default 0 = off, zero cost). For every draw it scans the guest
+// indices (CPU side), applies VGT_INDX_OFFSET and the 24-bit mask, and checks
+// (1) indices outside VGT_MIN_VTX_INDX...VGT_MAX_VTX_INDX, (2) vertex fetches
+// (index operand r0.x) past the end of the fetch constant's buffer, without
+// and with the guest clamp - only that range is uploaded to the shared
+// memory, so a fetch past it reads stale data on the host, (3) 0xFFFF 16-bit
+// indices without primitive reset, (4) float16 vertex components with the
+// exponent 31 (finite on the Xenos, Inf / NaN in the host's unpacking).
+// A summary line every 300 frames.
+namespace {
+uint32_t XdrVtxDiagCap() { return XdrGpu().vtx_diag; }
+
+uint32_t XdrVertexFormatWords(xenos::VertexFormat format) {
+  switch (format) {
+    case xenos::VertexFormat::k_16_16_16_16:
+    case xenos::VertexFormat::k_16_16_16_16_FLOAT:
+    case xenos::VertexFormat::k_32_32:
+    case xenos::VertexFormat::k_32_32_FLOAT:
+      return 2;
+    case xenos::VertexFormat::k_32_32_32_FLOAT:
+      return 3;
+    case xenos::VertexFormat::k_32_32_32_32:
+    case xenos::VertexFormat::k_32_32_32_32_FLOAT:
+      return 4;
+    default:
+      return 1;
+  }
+}
+
+void XdrVertexDiag(const RegisterFile& regs, const Memory& memory,
+                   const Shader& vs, uint64_t ps_hash, bool indexed,
+                   uint32_t ib_base, size_t ib_length, bool ib32,
+                   xenos::Endian ib_endian, uint32_t index_count) {
+  uint32_t cap = XdrVtxDiagCap();
+  if (!cap) {
+    return;
+  }
+  static uint64_t st_draws = 0, st_outside = 0, st_oob = 0, st_oob_clamped = 0,
+                  st_oob_indexed = 0,
+                  st_ffff = 0, st_f16ext_draws = 0, st_f16ext_values = 0,
+                  st_next_frame = 0;
+  static uint32_t st_lines = 0;
+  uint64_t frame = XdrGpu().frame;
+  if (frame >= st_next_frame) {
+    if (st_next_frame) {
+      XELOGI(
+          "XDR: vtxdiag summary frame {} draws {} outside_minmax {} "
+          "oob {} oob_even_clamped {} oob_indexed {} ffff_noreset {} "
+          "f16ext_draws {} f16ext_values {}",
+          frame, st_draws, st_outside, st_oob, st_oob_clamped, st_oob_indexed,
+          st_ffff,
+          st_f16ext_draws, st_f16ext_values);
+    }
+    st_next_frame = frame + 300;
+  }
+  if (!index_count) {
+    return;
+  }
+  ++st_draws;
+  uint32_t draw_index = XdrGpu().draw_index - 1;
+  uint32_t offset = regs.Get<reg::VGT_INDX_OFFSET>().indx_offset;
+  uint32_t vgt_min = regs.Get<reg::VGT_MIN_VTX_INDX>().min_indx;
+  uint32_t vgt_max = regs.Get<reg::VGT_MAX_VTX_INDX>().max_indx;
+  bool reset = regs.Get<reg::PA_SU_SC_MODE_CNTL>().multi_prim_ib_ena != 0;
+  uint32_t reset_index = regs.Get<reg::VGT_MULTI_PRIM_IB_RESET_INDX>().reset_indx;
+  uint32_t raw_min = UINT32_MAX, raw_max = 0, eff_min = UINT32_MAX,
+           eff_max = 0, outside = 0, ffff = 0;
+  auto consider = [&](uint32_t raw) {
+    raw_min = std::min(raw_min, raw);
+    raw_max = std::max(raw_max, raw);
+    uint32_t eff = (raw + offset) & xenos::kVertexIndexMask;
+    eff_min = std::min(eff_min, eff);
+    eff_max = std::max(eff_max, eff);
+    if (eff < vgt_min || eff > vgt_max) {
+      ++outside;
+    }
+  };
+  if (indexed) {
+    uint32_t index_size = ib32 ? 4 : 2;
+    uint32_t count = uint32_t(
+        std::min(size_t(index_count), ib_length / index_size));
+    if (!count || ib_base >= 0x20000000u ||
+        ib_base + uint64_t(count) * index_size > 0x20000000u) {
+      return;
+    }
+    const uint8_t* p = memory.TranslatePhysical(ib_base);
+    for (uint32_t i = 0; i < count; ++i) {
+      uint32_t raw;
+      if (ib32) {
+        raw = xenos::GpuSwap(reinterpret_cast<const uint32_t*>(p)[i],
+                             ib_endian);
+        if (reset && (raw & 0xFFFFFF) == (reset_index & 0xFFFFFF)) {
+          continue;
+        }
+      } else {
+        raw = xenos::GpuSwap(reinterpret_cast<const uint16_t*>(p)[i],
+                             ib_endian);
+        if (reset && raw == (reset_index & 0xFFFF)) {
+          continue;
+        }
+        if (!reset && raw == 0xFFFF) {
+          ++ffff;
+        }
+      }
+      consider(raw);
+    }
+  } else {
+    consider(0);
+    consider(index_count - 1);
+  }
+  if (eff_min > eff_max) {
+    return;
+  }
+  bool any_oob = false, any_oob_clamped = false;
+  uint64_t f16ext = 0;
+  std::string detail;
+  for (const Shader::VertexBinding& vb : vs.vertex_bindings()) {
+    if (!vb.stride_words) {
+      continue;
+    }
+    bool index_is_r0x = true;
+    uint32_t need_words = 0;
+    for (const auto& attribute : vb.attributes) {
+      const ParsedVertexFetchInstruction& fi = attribute.fetch_instr;
+      if (!fi.is_mini_fetch) {
+        const InstructionOperand& op = fi.operands[0];
+        if (op.storage_source != InstructionStorageSource::kRegister ||
+            op.storage_index != 0 ||
+            op.storage_addressing_mode !=
+                InstructionStorageAddressingMode::kAbsolute ||
+            op.GetComponent(0) != SwizzleSource::kX) {
+          index_is_r0x = false;
+        }
+      }
+      need_words = std::max(
+          need_words, uint32_t(std::max(fi.attributes.offset, int32_t(0))) +
+                          XdrVertexFormatWords(fi.attributes.data_format));
+    }
+    if (!index_is_r0x) {
+      continue;
+    }
+    xenos::xe_gpu_vertex_fetch_t vf = regs.GetVertexFetch(vb.fetch_constant);
+    uint32_t clamped_max = std::min(std::max(eff_max, vgt_min), vgt_max);
+    uint64_t end = uint64_t(eff_max) * vb.stride_words + need_words;
+    uint64_t end_clamped = uint64_t(clamped_max) * vb.stride_words + need_words;
+    bool oob = end > vf.size;
+    bool oob_clamped = end_clamped > vf.size;
+    any_oob |= oob;
+    any_oob_clamped |= oob_clamped;
+    // float16 components with the exponent 31 within the fetched range.
+    uint64_t binding_f16ext = 0;
+    for (const auto& attribute : vb.attributes) {
+      const ParsedVertexFetchInstruction& fi = attribute.fetch_instr;
+      if (fi.attributes.data_format != xenos::VertexFormat::k_16_16_FLOAT &&
+          fi.attributes.data_format !=
+              xenos::VertexFormat::k_16_16_16_16_FLOAT) {
+        continue;
+      }
+      uint32_t words = XdrVertexFormatWords(fi.attributes.data_format);
+      uint32_t v_end = std::min(eff_max, eff_min + 65535u);
+      for (uint32_t v = eff_min; v <= v_end; ++v) {
+        uint64_t word_index =
+            uint64_t(v) * vb.stride_words + std::max(fi.attributes.offset, 0);
+        if (word_index + words > vf.size) {
+          break;
+        }
+        uint64_t address = (uint64_t(vf.address) + word_index) << 2;
+        if (address + words * 4 > 0x20000000u) {
+          break;
+        }
+        const uint32_t* w = reinterpret_cast<const uint32_t*>(
+            memory.TranslatePhysical(uint32_t(address)));
+        for (uint32_t k = 0; k < words; ++k) {
+          uint32_t d = xenos::GpuSwap(w[k], vf.endian);
+          binding_f16ext += ((d >> 10) & 0x1F) == 0x1F;
+          binding_f16ext += ((d >> 26) & 0x1F) == 0x1F;
+        }
+      }
+    }
+    f16ext += binding_f16ext;
+    if (oob || binding_f16ext) {
+      detail += fmt::format(
+          " vf{} {:08X} {:08X} size {} stride {} need {} end {} end_cl {}{}",
+          vb.fetch_constant, vf.dword_0, vf.dword_1, uint32_t(vf.size),
+          vb.stride_words, need_words, end, end_clamped,
+          binding_f16ext ? fmt::format(" f16ext {}", binding_f16ext) : "");
+    }
+  }
+  st_outside += outside != 0;
+  st_oob += any_oob;
+  st_oob_clamped += any_oob_clamped;
+  // Auto-indexed draws often derive the fetch index from r0.x in the shader
+  // (instancing), so their "oob" is only a hint; indexed draws fetch with the
+  // index itself.
+  st_oob_indexed += any_oob && indexed;
+  st_ffff += ffff != 0;
+  st_f16ext_draws += f16ext != 0;
+  st_f16ext_values += f16ext;
+  if ((outside || (any_oob && indexed) || ffff || f16ext) && st_lines < cap) {
+    ++st_lines;
+    XELOGI(
+        "XDR: vtxdiag frame {} idx {} vs {:016X} ps {:016X} n {} {} reset {} "
+        "raw {}..{} off {:X} eff {}..{} vgt {}..{} outside {} ffff {}{}",
+        frame, draw_index, vs.ucode_data_hash(), ps_hash, index_count,
+        indexed ? (ib32 ? "i32" : "i16") : "auto", reset ? 1 : 0, raw_min,
+        raw_max, offset, eff_min, eff_max, vgt_min, vgt_max, outside, ffff,
+        detail);
+  }
+}
+}  // namespace
 
 const VkDescriptorPoolSize
     VulkanCommandProcessor::kDescriptorPoolSizeUniformBuffer = {
@@ -1023,6 +1238,23 @@ bool VulkanCommandProcessor::SetupContext() {
   // Just not to expose uninitialized memory.
   std::memset(&system_constants_, 0, sizeof(system_constants_));
 
+  // XeniaDestiny: occlusion query pool for Xenos viz queries.
+  {
+    VkQueryPoolCreateInfo query_pool_create_info = {
+        VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    query_pool_create_info.queryType = VK_QUERY_TYPE_OCCLUSION;
+    query_pool_create_info.queryCount = kXdrVizQuerySlots;
+    if (dfn.vkCreateQueryPool(device, &query_pool_create_info, nullptr,
+                              &xdr_viz_query_pool_) != VK_SUCCESS) {
+      XELOGW("XDR: no occlusion query pool, viz queries stay visible");
+      xdr_viz_query_pool_ = VK_NULL_HANDLE;
+    }
+    std::memset(xdr_viz_last_visible_, -1, sizeof(xdr_viz_last_visible_));
+    XELOGI("XDR: viz host occlusion queries {} (pool {} slots)",
+           xdr_viz_query_pool_ != VK_NULL_HANDLE ? "available" : "off",
+           kXdrVizQuerySlots);
+  }
+
   return true;
 }
 
@@ -1034,6 +1266,26 @@ void VulkanCommandProcessor::ShutdownContext() {
   const VkDevice device = vulkan_device->device();
 
   DestroyScratchBuffer();
+
+  // XeniaDestiny
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyQueryPool, device,
+                                         xdr_viz_query_pool_);
+  xdr_viz_slots_.clear();
+  xdr_viz_instances_.clear();
+  if (xdr_rbk_ring_mapping_) {
+    dfn.vkUnmapMemory(device, xdr_rbk_ring_memory_);
+    xdr_rbk_ring_mapping_ = nullptr;
+  }
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device,
+                                         xdr_rbk_ring_);
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device,
+                                         xdr_rbk_ring_memory_);
+  xdr_rbk_pending_.clear();
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device,
+                                         xdr_rbk_buffer_);
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device,
+                                         xdr_rbk_memory_);
+  xdr_rbk_size_ = 0;
 
   for (SwapFramebuffer& swap_framebuffer : swap_framebuffers_) {
     ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyFramebuffer, device,
@@ -1237,6 +1489,10 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
                                        uint32_t frontbuffer_height) {
   SCOPE_profile_cpu_f("gpu");
 
+  // XeniaDestiny: deliver finished query results and resolve readbacks.
+  XdrVizHarvest();
+  XdrRbkHarvest();
+
   ui::Presenter* presenter = graphics_system_->presenter();
   if (!presenter) {
     return;
@@ -1247,6 +1503,102 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     return;
   }
 
+  {
+    // XeniaDestiny: diagnostics (black-screen investigation). With env
+    // XDR_READBACK_SWAP=<n>, at swap n the GPU shared memory (what the GPU
+    // sees and what resolves wrote) is read back for the front buffer and for
+    // the ranges in XDR_READBACK_RANGES ("addr:size,addr:size", hex), and
+    // written to $XDR_DUMP_DIR/gpumem_<addr>.bin with a stats log line.
+    static uint32_t xdr_rb_count = 0;
+    static const uint32_t xdr_rb_swap = [] {
+      const char* e = std::getenv("XDR_READBACK_SWAP");
+      return e ? uint32_t(std::strtoul(e, nullptr, 10)) : 0u;
+    }();
+    ++xdr_rb_count;
+    if (xdr_rb_swap && xdr_rb_count == xdr_rb_swap) {
+      std::vector<std::pair<uint32_t, uint32_t>> ranges;
+      ranges.emplace_back(frontbuffer_ptr & 0x1FFFFFFF, 0x398000);
+      if (const char* e = std::getenv("XDR_READBACK_RANGES")) {
+        std::string s(e);
+        size_t pos = 0;
+        while (pos < s.size()) {
+          size_t comma = s.find(',', pos);
+          std::string item =
+              s.substr(pos, comma == std::string::npos ? std::string::npos
+                                                       : comma - pos);
+          size_t colon = item.find(':');
+          if (colon != std::string::npos) {
+            ranges.emplace_back(
+                uint32_t(std::strtoul(item.c_str(), nullptr, 16)) & 0x1FFFFFFF,
+                uint32_t(std::strtoul(item.c_str() + colon + 1, nullptr, 16)));
+          }
+          if (comma == std::string::npos) {
+            break;
+          }
+          pos = comma + 1;
+        }
+      }
+      const char* dump_dir = std::getenv("XDR_DUMP_DIR");
+      const ui::vulkan::VulkanDevice* const rb_device = GetVulkanDevice();
+      const ui::vulkan::VulkanDevice::Functions& rb_dfn =
+          rb_device->functions();
+      for (const auto& range : ranges) {
+        VkBuffer rb_buffer;
+        VkDeviceMemory rb_memory;
+        if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
+                rb_device, range.second, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                ui::vulkan::util::MemoryPurpose::kReadback, rb_buffer,
+                rb_memory)) {
+          XELOGE("XDR: readback buffer creation failed");
+          continue;
+        }
+        BeginSubmission(true);
+        shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
+        SubmitBarriers(true);
+        VkBufferCopy* rb_region = deferred_command_buffer_.CmdCopyBufferEmplace(
+            shared_memory_->buffer(), rb_buffer, 1);
+        rb_region->srcOffset = range.first;
+        rb_region->dstOffset = 0;
+        rb_region->size = range.second;
+        PushBufferMemoryBarrier(rb_buffer, 0, VK_WHOLE_SIZE,
+                                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                VK_PIPELINE_STAGE_HOST_BIT,
+                                VK_ACCESS_TRANSFER_WRITE_BIT,
+                                VK_ACCESS_HOST_READ_BIT);
+        SubmitBarriers(true);
+        EndSubmission(false);
+        AwaitAllQueueOperationsCompletion();
+        void* rb_mapping;
+        if (rb_dfn.vkMapMemory(rb_device->device(), rb_memory, 0,
+                               VK_WHOLE_SIZE, 0,
+                               &rb_mapping) == VK_SUCCESS) {
+          const uint8_t* p = reinterpret_cast<const uint8_t*>(rb_mapping);
+          uint32_t nonzero = 0, maxv = 0;
+          for (uint32_t i = 0; i < range.second; ++i) {
+            nonzero += p[i] != 0;
+            maxv = std::max(maxv, uint32_t(p[i]));
+          }
+          XELOGI("XDR: readback swap #{} gpu {:08X}+{:X}: nonzero bytes {} max {}",
+                 xdr_rb_count, range.first, range.second, nonzero, maxv);
+          if (dump_dir) {
+            std::string path = fmt::format("{}/gpumem_{:08X}.bin", dump_dir,
+                                           range.first);
+            if (FILE* f = std::fopen(path.c_str(), "wb")) {
+              std::fwrite(p, 1, range.second, f);
+              std::fclose(f);
+            }
+          }
+          rb_dfn.vkUnmapMemory(rb_device->device(), rb_memory);
+        }
+        rb_dfn.vkDestroyBuffer(rb_device->device(), rb_buffer, nullptr);
+        rb_dfn.vkFreeMemory(rb_device->device(), rb_memory, nullptr);
+      }
+      if (!BeginSubmission(true)) {
+        return;
+      }
+    }
+  }
+
   // Obtaining the actual front buffer size to pass to RefreshGuestOutput,
   // resolution-scaled if it's a resolve destination, or not otherwise.
   uint32_t frontbuffer_width_scaled, frontbuffer_height_scaled;
@@ -1255,6 +1607,30 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
       frontbuffer_width_scaled, frontbuffer_height_scaled, frontbuffer_format);
   if (swap_texture_view == VK_NULL_HANDLE) {
     return;
+  }
+
+  {
+    // XeniaDestiny: diagnostics (black-screen investigation), capped - the
+    // front buffer and a sample of the gamma ramp at a few swaps.
+    static uint32_t xdr_swaps = 0;
+    ++xdr_swaps;
+    if (xdr_swaps == 1 || xdr_swaps == 60 || xdr_swaps == 300 ||
+        xdr_swaps == 900 || xdr_swaps == 1800) {
+      const reg::DC_LUT_30_COLOR* t = gamma_ramp_256_entry_table();
+      const reg::DC_LUT_PWL_DATA* p = gamma_ramp_pwl_rgb();
+      XELOGI(
+          "XDR: swap #{} fb {:08X} {}x{} fmt {} lut256 r[0,32,64,128,192,255]="
+          "{} {} {} {} {} {} g255={} b255={} pwl[0,32,64,127].base={:04X} "
+          "{:04X} {:04X} {:04X}",
+          xdr_swaps, frontbuffer_ptr, frontbuffer_width, frontbuffer_height,
+          uint32_t(frontbuffer_format), uint32_t(t[0].color_10_red),
+          uint32_t(t[32].color_10_red), uint32_t(t[64].color_10_red),
+          uint32_t(t[128].color_10_red), uint32_t(t[192].color_10_red),
+          uint32_t(t[255].color_10_red), uint32_t(t[255].color_10_green),
+          uint32_t(t[255].color_10_blue), uint32_t(p[0 * 3].base),
+          uint32_t(p[32 * 3].base), uint32_t(p[64 * 3].base),
+          uint32_t(p[127 * 3].base));
+    }
   }
 
   presenter->RefreshGuestOutput(
@@ -2161,7 +2537,100 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
     // Always need a vertex shader.
     return false;
   }
+  {
+    // XeniaDestiny: draw bisection (xdr_gpu.ctl skipa / skipb / skipps).
+    XdrGpuState& xg = XdrGpu();
+    uint32_t xi = xg.draw_index++;
+    if ((xg.skip_to && xi >= xg.skip_from && xi < xg.skip_to) ||
+        (xg.skip_ps && active_pixel_shader() &&
+         (active_pixel_shader()->ucode_data_hash() & 0xFFFFFFFF) == xg.skip_ps)) {  // low 32 bits
+      return true;
+    }
+  }
   pipeline_cache_->AnalyzeShaderUcode(*vertex_shader);
+  {
+    // XeniaDestiny: diagnostics - log one burst of draw state ~25 s after the
+    // first draw (black-screen investigation), capped.
+    // XDR_DRAWDIAG_AT=<seconds after the first draw> moves the window.
+    static auto xdr_first = std::chrono::steady_clock::now();
+    static const int xdr_at_ms = [] {
+      const char* e = std::getenv("XDR_DRAWDIAG_AT");
+      return e ? int(std::atof(e) * 1000.0) : 25000;
+    }();
+    static uint32_t xdr_n = 0;
+    if (xdr_n < 400 && std::chrono::steady_clock::now() - xdr_first >
+                           std::chrono::milliseconds(xdr_at_ms)) {
+      ++xdr_n;
+      auto* ps = active_pixel_shader();
+      XELOGI(
+          "XDR: draw prim {} n {} mode {} vs {:016X} ps {:016X} surf {:08X} "
+          "cinfo0 {:08X} cmask {:08X} blend0 {:08X} cctl {:08X} depth {:08X} "
+          "vte {:08X} vp {:08X} {:08X} {:08X} {:08X} scBR {:08X} "
+          "psc8 {:08X} {:08X} {:08X} {:08X} psc12 {:08X} {:08X} {:08X} {:08X}",
+          uint32_t(prim_type), index_count, uint32_t(edram_mode),
+          vertex_shader->ucode_data_hash(), ps ? ps->ucode_data_hash() : 0,
+          regs[XE_GPU_REG_RB_SURFACE_INFO], regs[XE_GPU_REG_RB_COLOR_INFO],
+          regs[XE_GPU_REG_RB_COLOR_MASK], regs[XE_GPU_REG_RB_BLENDCONTROL0],
+          regs[XE_GPU_REG_RB_COLORCONTROL], regs[XE_GPU_REG_RB_DEPTHCONTROL],
+          regs[XE_GPU_REG_PA_CL_VTE_CNTL], regs[XE_GPU_REG_PA_CL_VPORT_XSCALE],
+          regs[XE_GPU_REG_PA_CL_VPORT_XOFFSET],
+          regs[XE_GPU_REG_PA_CL_VPORT_YSCALE],
+          regs[XE_GPU_REG_PA_CL_VPORT_YOFFSET],
+          regs[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR],
+          regs[XE_GPU_REG_SHADER_CONSTANT_256_X + 32],
+          regs[XE_GPU_REG_SHADER_CONSTANT_256_X + 33],
+          regs[XE_GPU_REG_SHADER_CONSTANT_256_X + 34],
+          regs[XE_GPU_REG_SHADER_CONSTANT_256_X + 35],
+          regs[XE_GPU_REG_SHADER_CONSTANT_256_X + 48],
+          regs[XE_GPU_REG_SHADER_CONSTANT_256_X + 49],
+          regs[XE_GPU_REG_SHADER_CONSTANT_256_X + 50],
+          regs[XE_GPU_REG_SHADER_CONSTANT_256_X + 51]);
+      // XeniaDestiny: UI quad detail - VS constants, vertex fetch, vertices,
+      // first PS texture fetch constant.
+      static uint32_t xdr_ui = 0;
+      if (vertex_shader->ucode_data_hash() == 0x0E4A41FCB4A4197Full &&
+          xdr_ui < 40) {
+        ++xdr_ui;
+        auto vc = [&](uint32_t c, uint32_t k) {
+          return xe::memory::Reinterpret<float>(
+              regs[XE_GPU_REG_SHADER_CONSTANT_000_X + c * 4 + k]);
+        };
+        std::string s;
+        for (uint32_t c : {1u, 2u, 3u, 4u, 8u, 9u, 10u, 11u}) {
+          s += fmt::format(" c{}=({:g},{:g},{:g},{:g})", c, vc(c, 0), vc(c, 1),
+                           vc(c, 2), vc(c, 3));
+        }
+        for (const Shader::VertexBinding& vb :
+             vertex_shader->vertex_bindings()) {
+          auto vf = regs.GetVertexFetch(vb.fetch_constant);
+          s += fmt::format(" vf{} {:08X} {:08X} v=", vb.fetch_constant,
+                           vf.dword_0, vf.dword_1);
+          const uint32_t* vp = reinterpret_cast<const uint32_t*>(
+              memory_->TranslatePhysical(vf.address << 2));
+          for (uint32_t i = 0; i < 16 && i < (vf.size); ++i) {
+            uint32_t d = xenos::GpuSwap(vp[i], vf.endian);
+            s += fmt::format("{:g},", xe::memory::Reinterpret<float>(d));
+          }
+          break;
+        }
+        if (ps) {
+          for (const auto& tb : ps->texture_bindings()) {
+            uint32_t base = XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 +
+                            tb.fetch_constant * 6;
+            s += fmt::format(" tf{} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X}",
+                             tb.fetch_constant, regs[base], regs[base + 1],
+                             regs[base + 2], regs[base + 3], regs[base + 4],
+                             regs[base + 5]);
+            break;
+          }
+        }
+        XELOGI("XDR: uiquad sc {:08X} clip {:08X} vtx {:08X}{}",
+               regs[XE_GPU_REG_PA_SU_SC_MODE_CNTL],
+               regs[XE_GPU_REG_PA_CL_CLIP_CNTL],
+               regs[XE_GPU_REG_PA_SU_VTX_CNTL], s);
+      }
+    }
+  }
   // TODO(Triang3l): If the shader uses memory export, but
   // vertexPipelineStoresAndAtomics is not supported, convert the vertex shader
   // to a compute shader and dispatch it after the draw if the draw doesn't use
@@ -2195,6 +2664,63 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
     if (memexport_ranges_.empty()) {
       // This draw has no effect.
       return true;
+    }
+  }
+  if (vertex_shader->writes_point_size_edge_flag_kill_vertex() & 0b100) {
+    // XeniaDestiny: log the first draw of each vertex shader that writes the
+    // vertex kill flag (capped at 48 shaders; XdrGpuState::vtx_kill).
+    static std::vector<uint64_t> xdr_kill_vs;
+    uint64_t h = vertex_shader->ucode_data_hash();
+    if (xdr_kill_vs.size() < 48 &&
+        std::find(xdr_kill_vs.begin(), xdr_kill_vs.end(), h) ==
+            xdr_kill_vs.end()) {
+      xdr_kill_vs.push_back(h);
+      XELOGI(
+          "XDR: vs writes vertex kill {:016X} ps {:016X} frame {} clip_cntl "
+          "{:08X} prim {} n {} surf {:08X} kill {}",
+          h,
+          active_pixel_shader() ? active_pixel_shader()->ucode_data_hash() : 0,
+          XdrGpu().frame, regs[XE_GPU_REG_PA_CL_CLIP_CNTL],
+          uint32_t(prim_type), index_count, regs[XE_GPU_REG_RB_SURFACE_INFO],
+          XdrGpu().vtx_kill);
+    }
+  }
+  if (regs.Get<reg::PA_CL_CLIP_CNTL>().ucp_ena &&
+      !regs.Get<reg::PA_CL_CLIP_CNTL>().clip_disable) {
+    // XeniaDestiny: user clip planes are not implemented in the SPIR-V vertex
+    // shader (the DXBC one writes SV_ClipDistance / SV_CullDistance); log the
+    // first draw of each vertex shader that has them enabled (capped at 32).
+    static std::vector<uint64_t> xdr_ucp_vs;
+    uint64_t h = vertex_shader->ucode_data_hash();
+    if (xdr_ucp_vs.size() < 32 &&
+        std::find(xdr_ucp_vs.begin(), xdr_ucp_vs.end(), h) ==
+            xdr_ucp_vs.end()) {
+      xdr_ucp_vs.push_back(h);
+      XELOGI(
+          "XDR: vs with user clip planes {:016X} ps {:016X} frame {} "
+          "clip_cntl {:08X} prim {} n {} surf {:08X}",
+          h,
+          active_pixel_shader() ? active_pixel_shader()->ucode_data_hash() : 0,
+          XdrGpu().frame, regs[XE_GPU_REG_PA_CL_CLIP_CNTL],
+          uint32_t(prim_type), index_count, regs[XE_GPU_REG_RB_SURFACE_INFO]);
+    }
+  }
+  if (pixel_shader && pixel_shader->writes_depth()) {
+    // XeniaDestiny: log the first draw of each pixel shader that writes oDepth
+    // (capped at 48 shaders; XDR_PS_DEPTH decides whether it reaches the host).
+    static std::vector<uint64_t> xdr_depth_ps;
+    uint64_t h = pixel_shader->ucode_data_hash();
+    if (xdr_depth_ps.size() < 48 &&
+        std::find(xdr_depth_ps.begin(), xdr_depth_ps.end(), h) ==
+            xdr_depth_ps.end()) {
+      xdr_depth_ps.push_back(h);
+      XELOGI(
+          "XDR: ps writes depth {:016X} vs {:016X} frame {} surf {:08X} di "
+          "{:08X} dctl {:08X} cmask {:08X} export {}",
+          h, vertex_shader->ucode_data_hash(), XdrGpu().frame,
+          regs[XE_GPU_REG_RB_SURFACE_INFO], regs[XE_GPU_REG_RB_DEPTH_INFO],
+          regs[XE_GPU_REG_RB_DEPTHCONTROL], regs[XE_GPU_REG_RB_COLOR_MASK],
+          XdrGpu().ps_depth);
     }
   }
   if (pixel_shader && pixel_shader->memexport_eM_written() != 0 &&
@@ -2516,6 +3042,21 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
     vertex_buffers_resident[vfetch_index >> 6] |= uint64_t(1)
                                                   << (vfetch_index & 63);
   }
+  if (XdrVtxDiagCap()) {
+    // XeniaDestiny: vertex fetch range diagnostic (XDR_VTXDIAG).
+    bool xdr_indexed = regs.Get<reg::VGT_DRAW_INITIATOR>().source_select ==
+                           xenos::SourceSelect::kDMA &&
+                       index_buffer_info && index_buffer_info->guest_base;
+    XdrVertexDiag(
+        regs, *memory_, *vertex_shader,
+        pixel_shader ? pixel_shader->ucode_data_hash() : 0, xdr_indexed,
+        xdr_indexed ? index_buffer_info->guest_base : 0,
+        xdr_indexed ? index_buffer_info->length : 0,
+        xdr_indexed &&
+            index_buffer_info->format == xenos::IndexFormat::kInt32,
+        xdr_indexed ? index_buffer_info->endianness : xenos::Endian::kNone,
+        index_count);
+  }
 
   // Synchronize the memory pages backing memory scatter export streams, and
   // calculate the range that includes the streams for the buffer barrier.
@@ -2558,6 +3099,65 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
       render_target_cache_->last_update_render_pass(),
       render_target_cache_->last_update_framebuffer());
 
+  // XeniaDestiny: a survey draw of a Xenos viz query counts its samples in a
+  // host occlusion query slot of its own.
+  bool xdr_viz_query = false;
+  uint32_t xdr_viz_slot = 0;
+  if (xdr_viz_query_pool_ != VK_NULL_HANDLE &&
+      (xdr_viz_survey_draw_ || xdr_zpd_current_)) {
+    XdrVizInstance* instance = nullptr;
+    uint64_t instance_index = 0;
+    if (xdr_viz_survey_draw_) {
+      instance_index = xdr_viz_current_[xdr_viz_survey_id_ & 63];
+      auto instance_it = xdr_viz_instances_.find(instance_index);
+      if (instance_it != xdr_viz_instances_.end() &&
+          instance_it->second.active) {
+        instance = &instance_it->second;
+        instance->surveyed = true;
+      } else {
+        instance_index = 0;
+      }
+    }
+    XdrZpdReport* report = nullptr;
+    if (xdr_zpd_current_) {
+      auto report_it = xdr_zpd_reports_.find(xdr_zpd_current_);
+      if (report_it != xdr_zpd_reports_.end()) {
+        report = &report_it->second;
+      }
+    }
+    if (instance || report) {
+      if (xdr_viz_slot_alloc_ - xdr_viz_slot_free_ < kXdrVizQuerySlots) {
+        xdr_viz_slot = uint32_t(xdr_viz_slot_alloc_ % kXdrVizQuerySlots);
+        XdrVizSlot& slot = xdr_viz_slots_.emplace_back();
+        slot.submission = GetCurrentSubmission();
+        slot.instance = instance_index;
+        slot.id = xdr_viz_survey_id_ & 63;
+        slot.report = report ? xdr_zpd_current_ : 0;
+        ++xdr_viz_slot_alloc_;
+        if (instance) {
+          ++instance->pending;
+        }
+        if (report) {
+          ++report->pending;
+        }
+        xdr_viz_query = true;
+        ++XdrGpu().host_queries;
+      } else {
+        // Out of slots: this draw can't be measured, keep it visible.
+        if (instance) {
+          instance->fallback = true;
+        }
+        if (report) {
+          report->fallback = true;
+        }
+      }
+    }
+  }
+  if (xdr_viz_query) {
+    deferred_command_buffer_.CmdVkBeginQuery(xdr_viz_query_pool_, xdr_viz_slot,
+                                             0);
+  }
+
   // Draw.
   if (primitive_processing_result.index_buffer_type ==
           PrimitiveProcessor::ProcessedIndexBufferType::kNone ||
@@ -2593,6 +3193,12 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
     deferred_command_buffer_.CmdVkDrawIndexed(
         primitive_processing_result.host_draw_vertex_count, 1, 0, 0, 0);
   }
+  if (xdr_viz_query) {
+    deferred_command_buffer_.CmdVkEndQuery(xdr_viz_query_pool_, xdr_viz_slot);
+  }
+  if (!memexport_ranges_.empty()) {
+    ++XdrGpu().memexport_draws;  // XeniaDestiny
+  }
 
   // Invalidate textures in memexported memory and watch for changes.
   for (const draw_util::MemExportRange& memexport_range : memexport_ranges_) {
@@ -2618,9 +3224,402 @@ bool VulkanCommandProcessor::IssueCopy() {
     return false;
   }
 
-  // TODO(Triang3l): CPU readback.
+  // XeniaDestiny: resolve diagnostics and CPU readback of small resolves
+  // (XdrGpu rbk = the largest resolve in bytes that is read back; the guest
+  // CPU then sees what the GPU wrote, as on the console).
+  XdrGpuState& xdr = XdrGpu();
+  ++xdr.resolves;
+  if (xdr.diag_frames_left) {
+    const RegisterFile& rregs = *register_file_;
+    XELOGI(
+        "XDR: fd resolve {:08X} +{:X} copy_ctl {:08X} dest_info {:08X} "
+        "dest_pitch {:08X} ci {:08X} di {:08X} surf {:08X} window {:08X}",
+        written_address, written_length, rregs[XE_GPU_REG_RB_COPY_CONTROL],
+        rregs[XE_GPU_REG_RB_COPY_DEST_INFO],
+        rregs[XE_GPU_REG_RB_COPY_DEST_PITCH], rregs[XE_GPU_REG_RB_COLOR_INFO],
+        rregs[XE_GPU_REG_RB_DEPTH_INFO], rregs[XE_GPU_REG_RB_SURFACE_INFO],
+        rregs[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR]);
+  }
+  bool xdr_rbk = xdr.resolve_readback_max && written_length &&
+                 written_length <= xdr.resolve_readback_max &&
+                 written_length <= (16u << 20);
+  if (xdr_rbk && xdr.resolve_readback_async &&
+      written_length <= kXdrRbkRingSize / 4) {
+    xdr_rbk = false;
+    const ui::vulkan::VulkanDevice* const rb_device = GetVulkanDevice();
+    const ui::vulkan::VulkanDevice::Functions& rb_dfn = rb_device->functions();
+    if (xdr_rbk_ring_ == VK_NULL_HANDLE) {
+      if (ui::vulkan::util::CreateDedicatedAllocationBuffer(
+              rb_device, kXdrRbkRingSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+              ui::vulkan::util::MemoryPurpose::kReadback, xdr_rbk_ring_,
+              xdr_rbk_ring_memory_)) {
+        if (rb_dfn.vkMapMemory(rb_device->device(), xdr_rbk_ring_memory_, 0,
+                               VK_WHOLE_SIZE, 0,
+                               &xdr_rbk_ring_mapping_) != VK_SUCCESS) {
+          xdr_rbk_ring_mapping_ = nullptr;
+        }
+      }
+    }
+    if (xdr_rbk_ring_mapping_) {
+      // Contiguous space in the ring (skip the tail end if it doesn't fit).
+      uint32_t length_aligned = xe::align(written_length, uint32_t(256));
+      uint64_t head = xdr_rbk_ring_head_;
+      uint64_t offset_in_ring = head % kXdrRbkRingSize;
+      if (offset_in_ring + length_aligned > kXdrRbkRingSize) {
+        head += kXdrRbkRingSize - offset_in_ring;
+        offset_in_ring = 0;
+      }
+      if (head + length_aligned - xdr_rbk_ring_tail_ > kXdrRbkRingSize) {
+        XdrRbkHarvest();
+      }
+      if (head + length_aligned - xdr_rbk_ring_tail_ <= kXdrRbkRingSize &&
+          BeginSubmission(true)) {
+        xdr_rbk_ring_head_ = head + length_aligned;
+        shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
+        SubmitBarriers(true);
+        VkBufferCopy* rb_region =
+            deferred_command_buffer_.CmdCopyBufferEmplace(
+                shared_memory_->buffer(), xdr_rbk_ring_, 1);
+        rb_region->srcOffset = written_address;
+        rb_region->dstOffset = offset_in_ring;
+        rb_region->size = written_length;
+        PushBufferMemoryBarrier(xdr_rbk_ring_, offset_in_ring, written_length,
+                                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                VK_PIPELINE_STAGE_HOST_BIT,
+                                VK_ACCESS_TRANSFER_WRITE_BIT,
+                                VK_ACCESS_HOST_READ_BIT);
+        XdrRbkPending& pending = xdr_rbk_pending_.emplace_back();
+        pending.submission = GetCurrentSubmission();
+        pending.ring_offset = head;
+        pending.guest_address = written_address;
+        pending.length = written_length;
+      }
+    }
+  }
+  if (xdr_rbk) {
+    const ui::vulkan::VulkanDevice* const rb_device = GetVulkanDevice();
+    const ui::vulkan::VulkanDevice::Functions& rb_dfn = rb_device->functions();
+    if (xdr_rbk_size_ < written_length) {
+      ui::vulkan::util::DestroyAndNullHandle(rb_dfn.vkDestroyBuffer,
+                                             rb_device->device(),
+                                             xdr_rbk_buffer_);
+      ui::vulkan::util::DestroyAndNullHandle(
+          rb_dfn.vkFreeMemory, rb_device->device(), xdr_rbk_memory_);
+      xdr_rbk_size_ = 0;
+      uint32_t size = std::max(written_length, uint32_t(64 << 10));
+      if (ui::vulkan::util::CreateDedicatedAllocationBuffer(
+              rb_device, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+              ui::vulkan::util::MemoryPurpose::kReadback, xdr_rbk_buffer_,
+              xdr_rbk_memory_)) {
+        xdr_rbk_size_ = size;
+      }
+    }
+    if (xdr_rbk_size_ >= written_length && BeginSubmission(true)) {
+      shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
+      SubmitBarriers(true);
+      VkBufferCopy* rb_region = deferred_command_buffer_.CmdCopyBufferEmplace(
+          shared_memory_->buffer(), xdr_rbk_buffer_, 1);
+      rb_region->srcOffset = written_address;
+      rb_region->dstOffset = 0;
+      rb_region->size = written_length;
+      PushBufferMemoryBarrier(xdr_rbk_buffer_, 0, VK_WHOLE_SIZE,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              VK_PIPELINE_STAGE_HOST_BIT,
+                              VK_ACCESS_TRANSFER_WRITE_BIT,
+                              VK_ACCESS_HOST_READ_BIT);
+      SubmitBarriers(true);
+      if (AwaitAllQueueOperationsCompletion()) {
+        void* rb_mapping;
+        if (rb_dfn.vkMapMemory(rb_device->device(), xdr_rbk_memory_, 0,
+                               VK_WHOLE_SIZE, 0,
+                               &rb_mapping) == VK_SUCCESS) {
+          VkMappedMemoryRange range = {VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+          range.memory = xdr_rbk_memory_;
+          range.offset = 0;
+          range.size = VK_WHOLE_SIZE;
+          rb_dfn.vkInvalidateMappedMemoryRanges(rb_device->device(), 1,
+                                                &range);
+          std::memcpy(memory_->TranslatePhysical(written_address), rb_mapping,
+                      written_length);
+          rb_dfn.vkUnmapMemory(rb_device->device(), xdr_rbk_memory_);
+          ++xdr.resolves_read_back;
+          xdr.resolve_bytes_read_back += written_length;
+        }
+      }
+    }
+  }
 
   return true;
+}
+
+// XeniaDestiny: async resolve readback - copy finished ring entries into
+// guest memory (the guest CPU then sees what the GPU resolved, a frame or two
+// late, as with canary's readback_resolve=fast).
+void VulkanCommandProcessor::XdrRbkHarvest() {
+  if (xdr_rbk_pending_.empty()) {
+    return;
+  }
+  CheckSubmissionCompletionAndDeviceLoss(0);
+  const uint64_t completed = GetCompletedSubmission();
+  const ui::vulkan::VulkanDevice* const rb_device = GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& rb_dfn = rb_device->functions();
+  bool invalidated = false;
+  XdrGpuState& xdr = XdrGpu();
+  while (!xdr_rbk_pending_.empty() &&
+         xdr_rbk_pending_.front().submission <= completed) {
+    const XdrRbkPending pending = xdr_rbk_pending_.front();
+    xdr_rbk_pending_.pop_front();
+    if (!invalidated) {
+      VkMappedMemoryRange range = {VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+      range.memory = xdr_rbk_ring_memory_;
+      range.offset = 0;
+      range.size = VK_WHOLE_SIZE;
+      rb_dfn.vkInvalidateMappedMemoryRanges(rb_device->device(), 1, &range);
+      invalidated = true;
+    }
+    std::memcpy(memory_->TranslatePhysical(pending.guest_address),
+                reinterpret_cast<const uint8_t*>(xdr_rbk_ring_mapping_) +
+                    pending.ring_offset % kXdrRbkRingSize,
+                pending.length);
+    xdr_rbk_ring_tail_ =
+        pending.ring_offset + xe::align(pending.length, uint32_t(256));
+    ++xdr.resolves_read_back;
+    xdr.resolve_bytes_read_back += pending.length;
+  }
+  if (xdr_rbk_pending_.empty()) {
+    xdr_rbk_ring_tail_ = xdr_rbk_ring_head_;
+  }
+}
+
+// XeniaDestiny: host occlusion queries for Xenos viz queries.
+void VulkanCommandProcessor::XdrVizRetire(uint64_t instance_index,
+                                          XdrVizInstance& instance) {
+  instance.resolved = true;
+  instance.visible = instance.fallback || instance.samples != 0;
+  xdr_viz_last_visible_[instance.id & 63] = instance.visible ? 1 : 0;
+  if (XdrGpu().diag_frames_left) {
+    XELOGI("XDR: fd viz resolved id {:02X} inst {} samples {} fallback {}",
+           instance.id, instance_index, instance.samples,
+           int(instance.fallback));
+  }
+  if (xdr_viz_current_[instance.id & 63] != instance_index) {
+    xdr_viz_instances_.erase(instance_index);
+  }
+}
+
+void VulkanCommandProcessor::XdrVizHarvest() {
+  if (xdr_viz_slots_.empty()) {
+    return;
+  }
+  CheckSubmissionCompletionAndDeviceLoss(0);
+  const uint64_t completed = GetCompletedSubmission();
+  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  while (!xdr_viz_slots_.empty() &&
+         xdr_viz_slots_.front().submission <= completed) {
+    const XdrVizSlot slot = xdr_viz_slots_.front();
+    uint64_t samples = 1;
+    VkResult result = dfn.vkGetQueryPoolResults(
+        vulkan_device->device(), xdr_viz_query_pool_,
+        uint32_t(xdr_viz_slot_free_ % kXdrVizQuerySlots), 1, sizeof(samples),
+        &samples, sizeof(samples), VK_QUERY_RESULT_64_BIT);
+    if (result != VK_SUCCESS) {
+      // Not available (should not happen after completion): visible.
+      samples = 1;
+    }
+    xdr_viz_slots_.pop_front();
+    ++xdr_viz_slot_free_;
+    if (slot.report) {
+      auto report_it = xdr_zpd_reports_.find(slot.report);
+      if (report_it != xdr_zpd_reports_.end()) {
+        XdrZpdReport& report = report_it->second;
+        report.samples += samples;
+        if (report.pending) {
+          --report.pending;
+        }
+        if (report.ended && !report.pending) {
+          uint64_t count = report.fallback
+                               ? uint64_t(std::max(
+                                     cvars::query_occlusion_fake_sample_count,
+                                     0))
+                               : report.samples;
+          XdrZpdWrite(report.end_address, count);
+          if (xdr_zpd_awaiting_) {
+            --xdr_zpd_awaiting_;
+          }
+          if (XdrGpu().diag_frames_left) {
+            XELOGI("XDR: fd zpd resolved {:08X} samples {}",
+                   report.end_address, report.samples);
+          }
+          xdr_zpd_reports_.erase(report_it);
+        }
+      }
+    }
+    if (!slot.instance) {
+      continue;
+    }
+    auto it = xdr_viz_instances_.find(slot.instance);
+    if (it == xdr_viz_instances_.end()) {
+      continue;
+    }
+    XdrVizInstance& instance = it->second;
+    instance.samples += samples;
+    if (instance.pending) {
+      --instance.pending;
+    }
+    if (!instance.active && !instance.pending && !instance.resolved) {
+      XdrVizRetire(slot.instance, instance);
+    }
+  }
+}
+
+void VulkanCommandProcessor::XdrZpdWrite(uint32_t address, uint64_t count) {
+  auto* counts = memory_->TranslatePhysical<xenos::xe_gpu_depth_sample_counts*>(
+      address);
+  std::memset(counts, 0, sizeof(xenos::xe_gpu_depth_sample_counts));
+  uint32_t count32 = uint32_t(std::min(count, uint64_t(0x7FFFFFFF)));
+  counts->ZPass_A = count32;
+  counts->Total_A = count32;
+}
+
+bool VulkanCommandProcessor::XdrZpdEvent(uint32_t address, bool is_end) {
+  if (xdr_viz_query_pool_ == VK_NULL_HANDLE) {
+    return false;
+  }
+  XdrVizHarvest();
+  if (!is_end) {
+    // Begin: the counters are the zero base, as the fake path writes them.
+    XdrZpdWrite(address, 0);
+    uint64_t report_index = xdr_zpd_next_report_++;
+    xdr_zpd_reports_[report_index] = XdrZpdReport();
+    xdr_zpd_current_ = report_index;
+    // Bound the map if the guest never ends reports.
+    if (xdr_zpd_reports_.size() > 4 * kXdrVizQuerySlots) {
+      xdr_zpd_reports_.clear();
+      xdr_zpd_awaiting_ = 0;
+      xdr_zpd_reports_[report_index] = XdrZpdReport();
+    }
+    return true;
+  }
+  auto report_it = xdr_zpd_reports_.find(xdr_zpd_current_);
+  xdr_zpd_current_ = 0;
+  if (report_it == xdr_zpd_reports_.end()) {
+    // End without a begin seen: as the fake path.
+    return false;
+  }
+  XdrZpdReport& report = report_it->second;
+  report.ended = true;
+  report.end_address = address;
+  if (!report.pending) {
+    // Every measured draw is in (or none was drawn): the result is known now.
+    uint64_t count =
+        report.fallback
+            ? uint64_t(std::max(cvars::query_occlusion_fake_sample_count, 0))
+            : report.samples;
+    XdrZpdWrite(address, count);
+    xdr_zpd_reports_.erase(report_it);
+    return true;
+  }
+  ++xdr_zpd_awaiting_;
+  if (XdrGpu().zpd_host >= 2) {
+    // Exact: wait for the GPU now (XdrVizHarvest writes the result).
+    AwaitAllQueueOperationsCompletion();
+    XdrVizHarvest();
+  }
+  // Otherwise the guest's end structure keeps D3D's "pending" sentinel until
+  // XdrVizHarvest writes the real count, as the console's GPU writes it
+  // asynchronously.
+  return true;
+}
+
+void VulkanCommandProcessor::XdrIdlePoll() {
+  if (xdr_zpd_awaiting_ && submission_open_ && !xdr_viz_slots_.empty() &&
+      xdr_viz_slots_.back().submission >= GetCurrentSubmission()) {
+    // The guest may be waiting for a report recorded in the open submission:
+    // submit it so the result can arrive.
+    EndSubmission(false);
+  }
+  XdrVizHarvest();
+  XdrRbkHarvest();
+}
+
+void VulkanCommandProcessor::PrepareForWait() {
+  CommandProcessor::PrepareForWait();
+  XdrIdlePoll();  // XeniaDestiny
+}
+
+void VulkanCommandProcessor::XdrVizBegin(uint32_t id) {
+  id &= 63;
+  // The previous instance of this ID, if still waiting for slots, stays in
+  // the map until its slots are harvested.
+  uint64_t previous = xdr_viz_current_[id];
+  auto previous_it = xdr_viz_instances_.find(previous);
+  if (previous_it != xdr_viz_instances_.end() &&
+      (previous_it->second.resolved || !previous_it->second.pending)) {
+    xdr_viz_instances_.erase(previous_it);
+  }
+  uint64_t instance_index = xdr_viz_next_instance_++;
+  XdrVizInstance& instance = xdr_viz_instances_[instance_index];
+  instance.id = id;
+  xdr_viz_current_[id] = instance_index;
+  // Bound the map if the guest never ends queries.
+  if (xdr_viz_instances_.size() > 4 * kXdrVizQuerySlots) {
+    xdr_viz_instances_.clear();
+    xdr_viz_instances_[instance_index].id = id;
+  }
+}
+
+void VulkanCommandProcessor::XdrVizEnd(uint32_t id) {
+  id &= 63;
+  auto it = xdr_viz_instances_.find(xdr_viz_current_[id]);
+  if (it == xdr_viz_instances_.end()) {
+    return;
+  }
+  XdrVizInstance& instance = it->second;
+  instance.active = false;
+  if (!instance.pending && !instance.resolved) {
+    // No measured survey draw (none issued, or none reached the host): a real
+    // "not visible" unless a survey could not be measured (fallback).
+    XdrVizRetire(it->first, instance);
+  }
+}
+
+bool VulkanCommandProcessor::XdrVizPredicate(uint32_t id) {
+  id &= 63;
+  auto it = xdr_viz_instances_.find(xdr_viz_current_[id]);
+  if (it == xdr_viz_instances_.end()) {
+    // No survey with this ID yet: as upstream.
+    return true;
+  }
+  if (!it->second.resolved) {
+    XdrVizHarvest();
+    it = xdr_viz_instances_.find(xdr_viz_current_[id]);
+    if (it == xdr_viz_instances_.end()) {
+      return true;
+    }
+  }
+  XdrVizInstance& instance = it->second;
+  if (instance.resolved) {
+    return instance.visible;
+  }
+  if (instance.fallback || instance.active) {
+    return true;
+  }
+  if (XdrGpu().viz_mode >= 3) {
+    // Exact: submit and wait for this instance's slots.
+    uint64_t instance_index = it->first;
+    AwaitAllQueueOperationsCompletion();
+    XdrVizHarvest();
+    it = xdr_viz_instances_.find(instance_index);
+    if (it != xdr_viz_instances_.end() && it->second.resolved) {
+      return it->second.visible;
+    }
+    return true;
+  }
+  // Latent: the last resolved answer for this ID (normally the previous
+  // frame's), else visible.
+  int8_t last = xdr_viz_last_visible_[id];
+  return last != 0;
 }
 
 void VulkanCommandProcessor::InitializeTrace() {
@@ -3019,6 +4018,21 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
       XELOGE("Failed to begin a Vulkan command buffer");
       return false;
     }
+    // XeniaDestiny: reset the viz query slots this submission uses, before
+    // its commands (outside any render pass).
+    if (xdr_viz_query_pool_ != VK_NULL_HANDLE &&
+        xdr_viz_slot_reset_ < xdr_viz_slot_alloc_) {
+      uint32_t first = uint32_t(xdr_viz_slot_reset_ % kXdrVizQuerySlots);
+      uint32_t count = uint32_t(xdr_viz_slot_alloc_ - xdr_viz_slot_reset_);
+      uint32_t first_part = std::min(count, kXdrVizQuerySlots - first);
+      dfn.vkCmdResetQueryPool(command_buffer.buffer, xdr_viz_query_pool_,
+                              first, first_part);
+      if (count > first_part) {
+        dfn.vkCmdResetQueryPool(command_buffer.buffer, xdr_viz_query_pool_, 0,
+                                count - first_part);
+      }
+      xdr_viz_slot_reset_ = xdr_viz_slot_alloc_;
+    }
     deferred_command_buffer_.Execute(command_buffer.buffer);
     if (dfn.vkEndCommandBuffer(command_buffer.buffer) != VK_SUCCESS) {
       XELOGE("Failed to end a Vulkan command buffer");
@@ -3377,6 +4391,37 @@ void VulkanCommandProcessor::UpdateDynamicState(
   // VK_EXT_extended_dynamic_state2.
 }
 
+// XeniaDestiny: host render target path - which targets get their shader
+// output clamped to the guest format's range (env XDR_RT_CLAMP mask: bit 0 =
+// 16_16 / 16_16_16_16 stored as float16 (-32...32), bit 1 = 7e3 stored as
+// float16 (0...31.875, alpha 0...1)).
+static uint32_t XdrRtClampMask() {
+  static const uint32_t mask = [] {
+    const char* e = std::getenv("XDR_RT_CLAMP");
+    uint32_t m = e && e[0] ? uint32_t(std::strtoul(e, nullptr, 0)) & 3 : 0;
+    XELOGI("XDR: host render target output clamp mask {} (XDR_RT_CLAMP; bit 0 "
+           "= float16-stored 16-bit fixed, bit 1 = 7e3)",
+           m);
+    return m;
+  }();
+  return mask;
+}
+
+bool VulkanCommandProcessor::XdrRtClampTarget(
+    xenos::ColorRenderTargetFormat format) const {
+  uint32_t mask = XdrRtClampMask();
+  if (!mask || render_target_cache_->GetPath() !=
+                   RenderTargetCache::Path::kHostRenderTargets) {
+    return false;
+  }
+  if (format == xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT ||
+      format ==
+          xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16) {
+    return (mask & 2) != 0;
+  }
+  return (mask & 1) != 0 && render_target_cache_->IsColorFixed16AsFloat(format);
+}
+
 void VulkanCommandProcessor::UpdateSystemConstantValues(
     bool primitive_polygonal,
     const PrimitiveProcessor::ProcessingResult& primitive_processing_result,
@@ -3420,7 +4465,8 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
     auto color_info = regs.Get<reg::RB_COLOR_INFO>(
         reg::RB_COLOR_INFO::rt_register_indices[i]);
     color_infos[i] = color_info;
-    if (edram_fragment_shader_interlock) {
+    if (edram_fragment_shader_interlock ||
+        XdrRtClampTarget(color_info.color_format)) {  // XeniaDestiny
       RenderTargetCache::GetPSIColorFormatInfo(
           color_info.color_format, (normalized_color_mask >> (i * 4)) & 0b1111,
           rt_clamp[i][0], rt_clamp[i][1], rt_clamp[i][2], rt_clamp[i][3],
@@ -3506,6 +4552,11 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
           xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA) {
         flags |= SpirvShaderTranslator::kSysFlag_ConvertColor0ToGamma << i;
       }
+      // XeniaDestiny: saturate the output to the guest range for targets
+      // whose host format does not (edram_rt_clamp, filled below).
+      if (XdrRtClampTarget(color_infos[i].color_format)) {
+        flags |= SpirvShaderTranslator::kSysFlag_ClampColor0ToFixed16 << i;
+      }
     }
   }
   if (edram_fragment_shader_interlock && depth_stencil_enabled) {
@@ -3554,6 +4605,27 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
   // Vertex index offset.
   dirty |= system_constants_.vertex_base_index != vgt_indx_offset;
   system_constants_.vertex_base_index = vgt_indx_offset;
+
+  // XeniaDestiny: vertex index clamp range (XDR_VTX_CLAMP, used by the
+  // translated vertex shader as in the DXBC translator).
+  {
+    uint32_t vgt_min_vtx_indx = regs.Get<reg::VGT_MIN_VTX_INDX>().min_indx;
+    uint32_t vgt_max_vtx_indx = regs.Get<reg::VGT_MAX_VTX_INDX>().max_indx;
+    dirty |= system_constants_.vertex_index_min != vgt_min_vtx_indx;
+    dirty |= system_constants_.vertex_index_max != vgt_max_vtx_indx;
+    system_constants_.vertex_index_min = vgt_min_vtx_indx;
+    system_constants_.vertex_index_max = vgt_max_vtx_indx;
+    const XdrGpuState& xg = XdrGpu();
+    uint32_t xdr_controls =
+        (xg.ps_depth ? SpirvShaderTranslator::kXdrControlPsDepth : 0) |
+        (xg.vtx_clamp ? SpirvShaderTranslator::kXdrControlVtxClamp : 0) |
+        (xg.vtx_kill ? SpirvShaderTranslator::kXdrControlVtxKill : 0) |
+        (regs.Get<reg::PA_CL_CLIP_CNTL>().vtx_kill_or
+             ? SpirvShaderTranslator::kXdrControlVtxKillOr
+             : 0);
+    dirty |= system_constants_.xdr_controls != xdr_controls;
+    system_constants_.xdr_controls = xdr_controls;
+  }
 
   // Conversion to host normalized device coordinates.
   for (uint32_t i = 0; i < 3; ++i) {
@@ -3677,8 +4749,11 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
     reg::RB_COLOR_INFO color_info = color_infos[i];
     // Exponent bias is in bits 20:25 of RB_COLOR_INFO.
     int32_t color_exp_bias = color_info.color_exp_bias;
+    // XeniaDestiny: no remap when the target is stored as float16.
     if (render_target_cache_->GetPath() ==
             RenderTargetCache::Path::kHostRenderTargets &&
+        !render_target_cache_->IsColorFixed16AsFloat(
+            color_info.color_format) &&
         (color_info.color_format == xenos::ColorRenderTargetFormat::k_16_16 &&
              !render_target_cache_->IsFixedRG16TruncatedToMinus1To1() ||
          color_info.color_format ==
@@ -3693,6 +4768,14 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
         UINT32_C(0x3F800000) + (color_exp_bias << 23);
     dirty |= system_constants_.color_exp_bias[i] != color_exp_bias_scale;
     system_constants_.color_exp_bias[i] = color_exp_bias_scale;
+    // XeniaDestiny: output clamp range on the host render target path.
+    if (!edram_fragment_shader_interlock &&
+        XdrRtClampTarget(color_info.color_format)) {
+      dirty |= std::memcmp(system_constants_.edram_rt_clamp[i], rt_clamp[i],
+                           4 * sizeof(float)) != 0;
+      std::memcpy(system_constants_.edram_rt_clamp[i], rt_clamp[i],
+                  4 * sizeof(float));
+    }
     if (edram_fragment_shader_interlock) {
       dirty |=
           system_constants_.edram_rt_keep_mask[i][0] != rt_keep_masks[i][0];

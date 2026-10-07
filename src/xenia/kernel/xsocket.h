@@ -144,6 +144,12 @@ class XSocket : public XObject {
 
   bool broadcast_socket_ = false;
 
+  // XeniaDestiny: remote end for the netlog and the ServerRE funnel (host order).
+  uint32_t remote_ip_ = 0;
+  uint16_t remote_port_ = 0;
+  bool udp_funnel_peer_ = false;  // connected UDP socket whose peer is funnelled
+  bool nonblocking_ = false;
+
   std::unique_ptr<xe::threading::Event> event_;
   std::mutex incoming_packet_mutex_;
   std::queue<uint8_t*> incoming_packets_;

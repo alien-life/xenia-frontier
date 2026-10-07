@@ -12,6 +12,7 @@
 #include "xenia/apu/apu_flags.h"
 #include "xenia/apu/audio_driver.h"
 #include "xenia/apu/xma_decoder.h"
+#include "xenia/apu/xdr_audio_diag.h"  // XeniaDestiny: audio diagnostic
 #include "xenia/base/assert.h"
 #include "xenia/base/byte_stream.h"
 #include "xenia/base/logging.h"
@@ -124,6 +125,9 @@ void AudioSystem::WorkerThreadMain() {
 
       if (client_callback) {
         SCOPE_profile_cpu_i("apu", "xe::apu::AudioSystem->client_callback");
+        if (xdr_audio::On()) {  // XeniaDestiny: audio diagnostic
+          xdr_audio::S().callbacks++;
+        }
         uint64_t args[] = {client_callback_arg};
         processor_->Execute(worker_thread_->thread_state(), client_callback,
                             args, xe::countof(args));
@@ -136,6 +140,7 @@ void AudioSystem::WorkerThreadMain() {
       break;
     }
 
+    xdr_audio::Report();  // XeniaDestiny: audio diagnostic
     if (!pumped) {
       SCOPE_profile_cpu_i("apu", "Sleep");
       xe::threading::Sleep(std::chrono::milliseconds(500));
@@ -190,6 +195,11 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg,
   xe::store_and_swap<uint32_t>(memory()->TranslateVirtual(ptr), callback_arg);
 
   clients_[index] = {driver, callback, callback_arg, ptr, true};
+  if (xdr_audio::On()) {  // XeniaDestiny: audio diagnostic
+    xdr_audio::S().registers++;
+    XELOGI("XDR: audio RegisterClient index {} callback {:08X} arg {:08X} wrapped {:08X}", index, callback,
+           callback_arg, ptr);
+  }
 
   if (out_index) {
     *out_index = index;
@@ -204,6 +214,9 @@ void AudioSystem::SubmitFrame(size_t index, uint32_t samples_ptr) {
   auto global_lock = global_critical_region_.Acquire();
   assert_true(index < kMaximumClientCount);
   assert_true(clients_[index].driver != NULL);
+  if (xdr_audio::On()) {  // XeniaDestiny: audio diagnostic
+    xdr_audio::OnSubmit(memory()->TranslateVirtual<const float*>(samples_ptr));
+  }
   (clients_[index].driver)->SubmitFrame(samples_ptr);
 }
 

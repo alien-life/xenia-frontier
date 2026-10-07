@@ -98,6 +98,18 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
                                  args.index_type);
       } break;
 
+      // XeniaDestiny
+      case Command::kVkBeginQuery: {
+        auto& args = *reinterpret_cast<const ArgsVkQuery*>(stream);
+        dfn.vkCmdBeginQuery(command_buffer, args.query_pool, args.query,
+                            args.flags);
+      } break;
+
+      case Command::kVkEndQuery: {
+        auto& args = *reinterpret_cast<const ArgsVkQuery*>(stream);
+        dfn.vkCmdEndQuery(command_buffer, args.query_pool, args.query);
+      } break;
+
       case Command::kVkBindPipeline: {
         auto& args = *reinterpret_cast<const ArgsVkBindPipeline*>(stream);
         dfn.vkCmdBindPipeline(command_buffer, args.pipeline_bind_point,

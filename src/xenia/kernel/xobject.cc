@@ -9,6 +9,8 @@
 
 #include "xenia/kernel/xobject.h"
 
+#include <chrono>
+#include <utility>
 #include <vector>
 
 #include "xenia/base/byte_stream.h"
@@ -191,6 +193,55 @@ uint32_t XObject::TimeoutTicksToMs(int64_t timeout_ticks) {
   }
 }
 
+#if !XE_PLATFORM_WIN32
+// XeniaDestiny (Linux APCs): posix waits cannot be interrupted by APCs, so an
+// alertable wait delivers already-pending APCs first (returning
+// X_STATUS_USER_APC, as on the console) and otherwise waits in short slices,
+// re-checking for APCs queued meanwhile by this or another thread.
+static bool XdrDeliverPendingApcs() {
+  auto thread = XThread::GetCurrentThreadOrNull();
+  if (thread && thread->HasPendingApcs()) {
+    thread->CheckApcs();
+    return true;
+  }
+  return false;
+}
+static bool XdrIsTimeout(xe::threading::WaitResult r) {
+  return r == xe::threading::WaitResult::kTimeout;
+}
+static bool XdrIsTimeout(
+    const std::pair<xe::threading::WaitResult, size_t>& r) {
+  return r.first == xe::threading::WaitResult::kTimeout;
+}
+template <typename Fn>
+static auto XdrSlicedAlertableWait(Fn&& wait_once,
+                                   std::chrono::milliseconds timeout,
+                                   bool* apc_delivered)
+    -> decltype(wait_once(timeout)) {
+  using std::chrono::milliseconds;
+  using std::chrono::steady_clock;
+  *apc_delivered = false;
+  bool infinite = timeout == milliseconds::max();
+  auto deadline = steady_clock::now() + (infinite ? milliseconds(0) : timeout);
+  while (true) {
+    if (XdrDeliverPendingApcs()) {
+      *apc_delivered = true;
+      return decltype(wait_once(timeout)){};
+    }
+    milliseconds slice(2);
+    if (!infinite) {
+      auto remaining = std::chrono::duration_cast<milliseconds>(
+          deadline - steady_clock::now());
+      if (remaining < milliseconds(0)) remaining = milliseconds(0);
+      if (remaining < slice) slice = remaining;
+    }
+    auto result = wait_once(slice);
+    if (!XdrIsTimeout(result)) return result;
+    if (!infinite && steady_clock::now() >= deadline) return result;
+  }
+}
+#endif
+
 X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode,
                        uint32_t alertable, uint64_t* opt_timeout) {
   auto wait_handle = GetWaitHandle();
@@ -204,6 +255,28 @@ X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode,
                         TimeoutTicksToMs(*opt_timeout)))
                   : std::chrono::milliseconds::max();
 
+#if !XE_PLATFORM_WIN32
+  // XeniaDestiny (Linux APCs)
+  if (alertable) {
+    bool apc = false;
+    auto result = XdrSlicedAlertableWait(
+        [&](std::chrono::milliseconds t) {
+          return xe::threading::Wait(wait_handle, false, t);
+        },
+        timeout_ms, &apc);
+    if (apc) return X_STATUS_USER_APC;
+    switch (result) {
+      case xe::threading::WaitResult::kSuccess:
+        WaitCallback();
+        return X_STATUS_SUCCESS;
+      case xe::threading::WaitResult::kTimeout:
+        xe::threading::MaybeYield();
+        return X_STATUS_TIMEOUT;
+      default:
+        return X_STATUS_ABANDONED_WAIT_0;
+    }
+  }
+#endif
   auto result =
       xe::threading::Wait(wait_handle, alertable ? true : false, timeout_ms);
   switch (result) {
@@ -231,6 +304,12 @@ X_STATUS XObject::SignalAndWait(XObject* signal_object, XObject* wait_object,
                         TimeoutTicksToMs(*opt_timeout)))
                   : std::chrono::milliseconds::max();
 
+#if !XE_PLATFORM_WIN32
+  // XeniaDestiny (Linux APCs): deliver already-pending APCs first.
+  if (alertable && XdrDeliverPendingApcs()) {
+    return X_STATUS_USER_APC;
+  }
+#endif
   auto result = xe::threading::SignalAndWait(
       signal_object->GetWaitHandle(), wait_object->GetWaitHandle(),
       alertable ? true : false, timeout_ms);
@@ -266,6 +345,53 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects,
                         TimeoutTicksToMs(*opt_timeout)))
                   : std::chrono::milliseconds::max();
 
+#if !XE_PLATFORM_WIN32
+  // XeniaDestiny (Linux APCs)
+  if (alertable) {
+    bool apc = false;
+    if (wait_type) {
+      auto result = XdrSlicedAlertableWait(
+          [&](std::chrono::milliseconds t) {
+            auto handles = wait_handles;
+            return xe::threading::WaitAny(std::move(handles), false, t);
+          },
+          timeout_ms, &apc);
+      if (apc) return X_STATUS_USER_APC;
+      switch (result.first) {
+        case xe::threading::WaitResult::kSuccess:
+          objects[result.second]->WaitCallback();
+          return X_STATUS(result.second);
+        case xe::threading::WaitResult::kTimeout:
+          xe::threading::MaybeYield();
+          return X_STATUS_TIMEOUT;
+        case xe::threading::WaitResult::kFailed:
+          return X_STATUS_UNSUCCESSFUL;
+        default:
+          return X_STATUS(X_STATUS_ABANDONED_WAIT_0 + result.second);
+      }
+    } else {
+      auto result = XdrSlicedAlertableWait(
+          [&](std::chrono::milliseconds t) {
+            auto handles = wait_handles;
+            return xe::threading::WaitAll(std::move(handles), false, t);
+          },
+          timeout_ms, &apc);
+      if (apc) return X_STATUS_USER_APC;
+      switch (result) {
+        case xe::threading::WaitResult::kSuccess:
+          for (uint32_t i = 0; i < count; i++) {
+            objects[i]->WaitCallback();
+          }
+          return X_STATUS_SUCCESS;
+        case xe::threading::WaitResult::kTimeout:
+          xe::threading::MaybeYield();
+          return X_STATUS_TIMEOUT;
+        default:
+          return X_STATUS_ABANDONED_WAIT_0;
+      }
+    }
+  }
+#endif
   if (wait_type) {
     auto result = xe::threading::WaitAny(std::move(wait_handles),
                                          alertable ? true : false, timeout_ms);

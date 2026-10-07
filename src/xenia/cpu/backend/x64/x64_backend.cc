@@ -434,6 +434,28 @@ HostToGuestThunk X64ThunkEmitter::EmitHostToGuestThunk() {
 
   code_offsets.prolog = getSize();
 
+#if XE_PLATFORM_LINUX
+  // XeniaDestiny (Linux SysV): rdi = target, rsi = arg0 (context), rdx = arg1
+  // (guest return address). No home space above the return address on SysV.
+  sub(rsp, stack_size);
+
+  code_offsets.prolog_stack_alloc = getSize();
+  code_offsets.body = getSize();
+
+  EmitSaveNonvolatileRegs();
+
+  mov(rax, rdi);
+  // rsi already holds the context.
+  mov(rcx, rdx);  // return address
+  call(rax);
+
+  EmitLoadNonvolatileRegs();
+
+  code_offsets.epilog = getSize();
+
+  add(rsp, stack_size);
+  ret();
+#else
   // rsp + 0 = return address
   mov(qword[rsp + 8 * 3], r8);
   mov(qword[rsp + 8 * 2], rdx);
@@ -460,6 +482,7 @@ HostToGuestThunk X64ThunkEmitter::EmitHostToGuestThunk() {
   mov(rdx, qword[rsp + 8 * 2]);
   mov(r8, qword[rsp + 8 * 3]);
   ret();
+#endif
 
   code_offsets.tail = getSize();
 
@@ -505,9 +528,20 @@ GuestToHostThunk X64ThunkEmitter::EmitGuestToHostThunk() {
   // Save off volatile registers.
   EmitSaveVolatileRegs();
 
+#if XE_PLATFORM_LINUX
+  // XeniaDestiny (Linux SysV): host function(context, arg0, arg1, arg2) takes
+  // rdi, rsi, rdx, rcx. rsi/rdi (context / membase) were saved above.
+  mov(rax, rcx);              // function
+  mov(rdi, GetContextReg());  // context
+  mov(rsi, rdx);              // arg0
+  mov(rdx, r8);               // arg1
+  mov(rcx, r9);               // arg2
+  call(rax);
+#else
   mov(rax, rcx);              // function
   mov(rcx, GetContextReg());  // context
   call(rax);
+#endif
 
   EmitLoadVolatileRegs();
 
@@ -561,8 +595,14 @@ ResolveFunctionThunk X64ThunkEmitter::EmitResolveFunctionThunk() {
   // Save volatile registers
   EmitSaveVolatileRegs();
 
+#if XE_PLATFORM_LINUX
+  // XeniaDestiny (Linux SysV): ResolveFunction(rdi = context, rsi = target).
+  mov(rdi, rsi);  // context
+  mov(rsi, rbx);
+#else
   mov(rcx, rsi);  // context
   mov(rdx, rbx);
+#endif
   mov(rax, reinterpret_cast<uint64_t>(&ResolveFunction));
   call(rax);
 
@@ -610,6 +650,13 @@ void X64ThunkEmitter::EmitSaveVolatileRegs() {
   vmovaps(qword[rsp + offsetof(StackLayout::Thunk, xmm[3])], xmm3);
   vmovaps(qword[rsp + offsetof(StackLayout::Thunk, xmm[4])], xmm4);
   vmovaps(qword[rsp + offsetof(StackLayout::Thunk, xmm[5])], xmm5);
+#if XE_PLATFORM_LINUX
+  // XeniaDestiny (Linux SysV): xmm6-15 are volatile here but hold JIT values.
+  for (int i = 6; i < 16; ++i) {
+    vmovaps(qword[rsp + offsetof(StackLayout::Thunk, xmm) + i * sizeof(vec128_t)],
+            Xbyak::Xmm(i));
+  }
+#endif
 }
 
 void X64ThunkEmitter::EmitLoadVolatileRegs() {
@@ -631,6 +678,12 @@ void X64ThunkEmitter::EmitLoadVolatileRegs() {
   vmovaps(xmm3, qword[rsp + offsetof(StackLayout::Thunk, xmm[3])]);
   vmovaps(xmm4, qword[rsp + offsetof(StackLayout::Thunk, xmm[4])]);
   vmovaps(xmm5, qword[rsp + offsetof(StackLayout::Thunk, xmm[5])]);
+#if XE_PLATFORM_LINUX
+  for (int i = 6; i < 16; ++i) {
+    vmovaps(Xbyak::Xmm(i),
+            qword[rsp + offsetof(StackLayout::Thunk, xmm) + i * sizeof(vec128_t)]);
+  }
+#endif
 }
 
 void X64ThunkEmitter::EmitSaveNonvolatileRegs() {

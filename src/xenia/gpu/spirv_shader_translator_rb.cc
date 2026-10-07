@@ -442,6 +442,60 @@ void SpirvShaderTranslator::CompleteFragmentShaderInMain() {
 
   bool fsi_pixel_potentially_killed = false;
 
+  // XeniaDestiny: store the guest oDepth to gl_FragDepth (host render target
+  // path), as the DXBC translator does in CompletePixelShader_DSV_DepthTo24Bit:
+  // clamped to 0...1 with NaN dropped, and for a float24 (D24FS8) depth buffer
+  // remapped from the guest 0...1 to the host 0...0.5 (the viewport and the
+  // ownership transfer / dump shaders use that remapping; viewport scaling
+  // doesn't apply to a shader-written depth).
+  if (output_fragment_depth_ != spv::NoResult) {
+    assert_true(var_main_fragment_depth_ != spv::NoResult);
+    spv::Id fragment_depth = builder_->createTriBuiltinCall(
+        type_float_, ext_inst_glsl_std_450_, GLSLstd450NClamp,
+        builder_->createLoad(var_main_fragment_depth_, spv::NoPrecision),
+        const_float_0_, const_float_1_);
+    spv::Id depth_is_float24 = builder_->createBinOp(
+        spv::OpINotEqual, type_bool_,
+        builder_->createBinOp(spv::OpBitwiseAnd, type_uint_,
+                              main_system_constant_flags_,
+                              builder_->makeUintConstant(kSysFlag_DepthFloat24)),
+        const_uint_0_);
+    fragment_depth = builder_->createTriOp(
+        spv::OpSelect, type_float_, depth_is_float24,
+        builder_->createNoContractionBinOp(spv::OpFMul, type_float_,
+                                           fragment_depth,
+                                           builder_->makeFloatConstant(0.5f)),
+        fragment_depth);
+    // Live switch (XdrGpuState::ps_depth): off writes the rasterized depth,
+    // the result upstream had with oDepth dropped.
+    assert_true(input_fragment_coordinates_ != spv::NoResult);
+    id_vector_temp_.clear();
+    id_vector_temp_.push_back(builder_->makeIntConstant(2));
+    spv::Id rasterized_depth = builder_->createLoad(
+        builder_->createAccessChain(spv::StorageClassInput,
+                                    input_fragment_coordinates_,
+                                    id_vector_temp_),
+        spv::NoPrecision);
+    id_vector_temp_.clear();
+    id_vector_temp_.push_back(
+        builder_->makeIntConstant(kSystemConstantXdrControls));
+    spv::Id ps_depth_on = builder_->createBinOp(
+        spv::OpINotEqual, type_bool_,
+        builder_->createBinOp(
+            spv::OpBitwiseAnd, type_uint_,
+            builder_->createLoad(
+                builder_->createAccessChain(spv::StorageClassUniform,
+                                            uniform_system_constants_,
+                                            id_vector_temp_),
+                spv::NoPrecision),
+            builder_->makeUintConstant(kXdrControlPsDepth)),
+        const_uint_0_);
+    fragment_depth = builder_->createTriOp(spv::OpSelect, type_float_,
+                                           ps_depth_on, fragment_depth,
+                                           rasterized_depth);
+    builder_->createStore(fragment_depth, output_fragment_depth_);
+  }
+
   if (current_shader().kills_pixels()) {
     if (edram_fragment_shader_interlock_) {
       fsi_pixel_potentially_killed = true;
@@ -1285,6 +1339,65 @@ void SpirvShaderTranslator::CompleteFragmentShaderInMain() {
           color = color_rgba_shuffle_op->getResultId();
           builder_->getBuildPoint()->addInstruction(
               std::move(color_rgba_shuffle_op));
+        }
+
+        // XeniaDestiny: saturate to the guest format's range (edram_rt_clamp)
+        // for float16-stored 16-bit fixed and 7e3 targets.
+        {
+          spv::Id is_clamp = builder_->createBinOp(
+              spv::OpINotEqual, type_bool_,
+              builder_->createBinOp(
+                  spv::OpBitwiseAnd, type_uint_, main_system_constant_flags_,
+                  builder_->makeUintConstant(kSysFlag_ClampColor0ToFixed16
+                                             << color_target_index)),
+              const_uint_0_);
+          SpirvBuilder::IfBuilder if_clamp(
+              is_clamp, spv::SelectionControlDontFlattenMask, *builder_);
+          id_vector_temp_.clear();
+          id_vector_temp_.push_back(
+              builder_->makeIntConstant(kSystemConstantEdramRTClamp));
+          id_vector_temp_.push_back(
+              builder_->makeIntConstant(int32_t(color_target_index)));
+          spv::Id rt_clamp = builder_->createLoad(
+              builder_->createAccessChain(spv::StorageClassUniform,
+                                          uniform_system_constants_,
+                                          id_vector_temp_),
+              spv::NoPrecision);
+          // (min rgb, min alpha, max rgb, max alpha) -> float4 min / max.
+          spv::Id clamp_min, clamp_max;
+          {
+            std::unique_ptr<spv::Instruction> shuffle =
+                std::make_unique<spv::Instruction>(builder_->getUniqueId(),
+                                                   type_float4_,
+                                                   spv::OpVectorShuffle);
+            shuffle->addIdOperand(rt_clamp);
+            shuffle->addIdOperand(rt_clamp);
+            shuffle->addImmediateOperand(0);
+            shuffle->addImmediateOperand(0);
+            shuffle->addImmediateOperand(0);
+            shuffle->addImmediateOperand(1);
+            clamp_min = shuffle->getResultId();
+            builder_->getBuildPoint()->addInstruction(std::move(shuffle));
+          }
+          {
+            std::unique_ptr<spv::Instruction> shuffle =
+                std::make_unique<spv::Instruction>(builder_->getUniqueId(),
+                                                   type_float4_,
+                                                   spv::OpVectorShuffle);
+            shuffle->addIdOperand(rt_clamp);
+            shuffle->addIdOperand(rt_clamp);
+            shuffle->addImmediateOperand(2);
+            shuffle->addImmediateOperand(2);
+            shuffle->addImmediateOperand(2);
+            shuffle->addImmediateOperand(3);
+            clamp_max = shuffle->getResultId();
+            builder_->getBuildPoint()->addInstruction(std::move(shuffle));
+          }
+          spv::Id color_clamped = builder_->createTriBuiltinCall(
+              type_float4_, ext_inst_glsl_std_450_, GLSLstd450NClamp, color,
+              clamp_min, clamp_max);
+          if_clamp.makeEndIf();
+          color = if_clamp.createMergePhi(color_clamped, color);
         }
 
         builder_->createStore(color, color_variable);

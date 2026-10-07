@@ -190,6 +190,14 @@ void XCustomRegisterDynamicActions_entry() {
 }
 DECLARE_XAM_EXPORT1(XCustomRegisterDynamicActions, kNone, kStub);
 
+// XeniaDestiny: Destiny calls this every frame; as an undefined extern it
+// logged an error line per call and left its first argument in r3.
+dword_result_t XCustomSetDynamicActions_entry(dword_t r3, dword_t r4,
+                                              dword_t r5, dword_t r6) {
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XAM_EXPORT2(XCustomSetDynamicActions, kNone, kStub, kHighFrequency);
+
 dword_result_t XGetAVPack_entry() {
   // DWORD
   // Not sure what the values are for this, but 6 is VGA.

@@ -72,6 +72,17 @@ DECLARE_XAM_EXPORT2(XamTaskSchedule, kNone, kImplemented, kSketchy);
 dword_result_t XamTaskShouldExit_entry(dword_t r3) { return 0; }
 DECLARE_XAM_EXPORT2(XamTaskShouldExit, kNone, kStub, kSketchy);
 
+// XeniaDestiny: XamTaskCloseHandle (after xenia-canary). XamTaskSchedule above
+// hands out the dummy handle 12345; anything else is closed like NtClose.
+dword_result_t XamTaskCloseHandle_entry(dword_t handle) {
+  if (handle == 12345) {
+    return 1;
+  }
+  X_STATUS status = kernel_state()->object_table()->ReleaseHandle(handle);
+  return XSUCCEEDED(status) ? 1 : 0;
+}
+DECLARE_XAM_EXPORT1(XamTaskCloseHandle, kNone, kImplemented);
+
 }  // namespace xam
 }  // namespace kernel
 }  // namespace xe

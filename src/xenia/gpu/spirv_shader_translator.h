@@ -126,6 +126,15 @@ class SpirvShaderTranslator : public ShaderTranslator {
     // taking into account the potential relation with occlusion queries (but
     // should be safe at least temporarily).
     kSysFlag_FSIDepthStencilEarlyWrite_Shift,
+    // XeniaDestiny: host render target path only - clamp color output N to
+    // the guest format's range in edram_rt_clamp[N] (filled for these targets
+    // on that path too): -32...32 for 16_16 / 16_16_16_16 stored as float16,
+    // 0...31.875 (alpha 0...1) for 7e3 stored as float16 - the hardware
+    // saturates the conversion, the float16 host formats do not.
+    kSysFlag_ClampColor0ToFixed16_Shift,
+    kSysFlag_ClampColor1ToFixed16_Shift,
+    kSysFlag_ClampColor2ToFixed16_Shift,
+    kSysFlag_ClampColor3ToFixed16_Shift,
 
     kSysFlag_Count,
 
@@ -166,6 +175,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
     kSysFlag_FSIStencilTest = 1u << kSysFlag_FSIStencilTest_Shift,
     kSysFlag_FSIDepthStencilEarlyWrite =
         1u << kSysFlag_FSIDepthStencilEarlyWrite_Shift,
+    kSysFlag_ClampColor0ToFixed16 = 1u << kSysFlag_ClampColor0ToFixed16_Shift,
   };
   static_assert(kSysFlag_Count <= 32, "Too many flags in the system constants");
 
@@ -252,6 +262,16 @@ class SpirvShaderTranslator : public ShaderTranslator {
 
     // The constant blend factor for the respective modes.
     float edram_blend_constant[4];
+
+    // XeniaDestiny: VGT_MIN_VTX_INDX / VGT_MAX_VTX_INDX - the guest clamps the
+    // vertex index (after VGT_INDX_OFFSET, low 24 bits) to this range, as the
+    // DXBC translator does (RemapAndConvertVertexIndices).
+    uint32_t vertex_index_min;
+    uint32_t vertex_index_max;
+    // XeniaDestiny: live switches of the local translator changes
+    // (kXdrControl*, from XdrGpuState ps_depth / vtx_clamp).
+    uint32_t xdr_controls;
+    uint32_t padding_xdr_controls;
   };
 
   enum ConstantBuffer : uint32_t {
@@ -399,6 +419,26 @@ class SpirvShaderTranslator : public ShaderTranslator {
                               uint32_t f10_shift, bool result_as_uint,
                               spv::Id ext_inst_glsl_std_450);
   // Converts the depth value externally clamped to the representable [0, 2)
+  // XeniaDestiny: bits of SystemConstants::xdr_controls.
+  // kXdrControlPsDepth: pixel shader oDepth goes to gl_FragDepth on the host
+  // render target path (otherwise gl_FragCoord.z, which is what upstream wrote
+  // as it dropped oDepth - depth-writing passes such as a depth downsample
+  // wrote the quad's interpolated Z instead of the scene depth).
+  // kXdrControlVtxClamp: vertex index & 0xFFFFFF, clamped to
+  // VGT_MIN/MAX_VTX_INDX, like the DXBC translator and the guest GPU.
+  // kXdrControlVtxKill: the vertex kill export (oPts.z) kills the primitive
+  // as on the guest (upstream SPIR-V ignored it and drew the vertex wherever
+  // the shader left its position); kXdrControlVtxKillOr mirrors
+  // PA_CL_CLIP_CNTL.vtx_kill_or (any killed vertex kills the primitive - W of
+  // the position becomes NaN - instead of all of them - CullDistance), as in
+  // the DXBC translator.
+  enum : uint32_t {
+    kXdrControlPsDepth = 1u << 0,
+    kXdrControlVtxClamp = 1u << 1,
+    kXdrControlVtxKill = 1u << 2,
+    kXdrControlVtxKillOr = 1u << 3,
+  };
+
   // range to 20e4 floating point, with zeros in bits 24:31, rounding to the
   // nearest even or towards zero. If remap_from_0_to_0_5 is true, it's assumed
   // that 0...1 is pre-remapped to 0...0.5 in the input.
@@ -833,6 +873,10 @@ class SpirvShaderTranslator : public ShaderTranslator {
     kSystemConstantEdramRTKeepMask,
     kSystemConstantEdramRTClamp,
     kSystemConstantEdramBlendConstant,
+    // XeniaDestiny: vertex index clamp, live switches.
+    kSystemConstantVertexIndexMin,
+    kSystemConstantVertexIndexMax,
+    kSystemConstantXdrControls,
   };
   spv::Id uniform_system_constants_;
   spv::Id uniform_float_constants_;
@@ -881,9 +925,13 @@ class SpirvShaderTranslator : public ShaderTranslator {
 
   enum OutputPerVertexMember : unsigned int {
     kOutputPerVertexMemberPosition,
+    // XeniaDestiny: only when output_per_vertex_has_cull_distance_.
+    kOutputPerVertexMemberCullDistance,
     kOutputPerVertexMemberCount,
   };
   spv::Id output_per_vertex_;
+  // XeniaDestiny: gl_CullDistance[1] in gl_PerVertex for the vertex kill.
+  bool output_per_vertex_has_cull_distance_;
 
   // With fragment shader interlock, variables in the main function.
   // Otherwise, framebuffer color attachment outputs.
@@ -932,6 +980,11 @@ class SpirvShaderTranslator : public ShaderTranslator {
   spv::Id var_main_point_size_edge_flag_kill_vertex_;
   // PS, only when needed - bool.
   spv::Id var_main_kill_pixel_;
+  // XeniaDestiny: PS depth export (oDepth) on the host render target path -
+  // the guest value (float, zero-initialized) and the gl_FragDepth output
+  // (kXdrControlPsDepth off: gl_FragCoord.z, the upstream result).
+  spv::Id var_main_fragment_depth_;
+  spv::Id output_fragment_depth_;
   // PS, only when writing to color render targets with fragment shader
   // interlock - uint.
   // Whether color buffers have been written to, if not written on the taken

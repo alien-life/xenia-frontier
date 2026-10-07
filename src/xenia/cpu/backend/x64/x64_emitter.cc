@@ -28,6 +28,7 @@
 #include "xenia/cpu/backend/x64/x64_code_cache.h"
 #include "xenia/cpu/backend/x64/x64_function.h"
 #include "xenia/cpu/backend/x64/x64_sequences.h"
+#include "xenia/cpu/xdr_trace.h"  // XeniaDestiny
 #include "xenia/cpu/backend/x64/x64_stack_layout.h"
 #include "xenia/cpu/cpu_flags.h"
 #include "xenia/cpu/function.h"
@@ -105,6 +106,9 @@ X64Emitter::X64Emitter(X64Backend* backend, XbyakAllocator* allocator)
 
 X64Emitter::~X64Emitter() = default;
 
+// XeniaDestiny: guest entry of the function being emitted (for xdr_trace).
+static thread_local uint32_t g_xdr_emit_address = 0;
+
 bool X64Emitter::Emit(GuestFunction* function, HIRBuilder* builder,
                       uint32_t debug_info_flags, FunctionDebugInfo* debug_info,
                       void** out_code_address, size_t* out_code_size,
@@ -115,6 +119,7 @@ bool X64Emitter::Emit(GuestFunction* function, HIRBuilder* builder,
   debug_info_ = debug_info;
   debug_info_flags_ = debug_info_flags;
   trace_data_ = &function->trace_data();
+  g_xdr_emit_address = function->address();
   source_map_arena_.Reset();
 
   // Fill the generator with code.
@@ -240,6 +245,11 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
     EmitGetCurrentThreadId();
     lock();
     bts(qword[low_address(&trace_header->function_thread_use)], rax);
+  }
+
+  // XeniaDestiny: XDR_TRACE_ADDRS entry hook (nothing is emitted unless listed).
+  if (g_xdr_emit_address && xe::cpu::xdr_trace::IsTraced(g_xdr_emit_address)) {
+    CallNative(xe::cpu::xdr_trace::Hook, uint64_t(g_xdr_emit_address));
   }
 
   // Load membase.
@@ -471,9 +481,14 @@ void X64Emitter::CallIndirect(const hir::Instr* instr,
     // Old-style resolve.
     // Not too important because indirection table is almost always available.
     mov(edx, reg.cvt32());
+#if XE_PLATFORM_LINUX
+    // XeniaDestiny (Linux SysV): through the guest-to-host thunk (SysV mapping).
+    CallNativeSafe(reinterpret_cast<void*>(ResolveFunction));
+#else
     mov(rax, reinterpret_cast<uint64_t>(ResolveFunction));
     mov(rcx, GetContextReg());
     call(rax);
+#endif
   }
 
   // Actually jump/call to rax.

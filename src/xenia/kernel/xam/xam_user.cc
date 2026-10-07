@@ -16,6 +16,7 @@
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xam/user_profile.h"
 #include "xenia/kernel/xam/xam_private.h"
+#include "xenia/kernel/xam/xdr_net.h"  // XeniaDestiny
 #include "xenia/kernel/xenumerator.h"
 #include "xenia/kernel/xthread.h"
 #include "xenia/xbox.h"
@@ -96,6 +97,9 @@ X_HRESULT_result_t XamUserGetSigninInfo_entry(
   const auto& user_profile = kernel_state()->user_profile();
   info->xuid = user_profile->xuid();
   info->signin_state = user_profile->signin_state();
+  if (xdr::Config().live) {
+    info->unk08 = 1;  // XeniaDestiny: XUSER_INFO_FLAG_LIVE_ENABLED
+  }
   xe::string_util::copy_truncating(info->name, user_profile->name(),
                                    xe::countof(info->name));
   return X_E_SUCCESS;
@@ -409,10 +413,23 @@ dword_result_t XamUserCheckPrivilege_entry(dword_t user_index, dword_t mask,
   }
 
   // If we deny everything, games should hopefully not try to do stuff.
-  *out_value = 0;
+  // XeniaDestiny: signed in to Live (XDR_LIVE=1) -> every privilege granted.
+  *out_value = xdr::Config().live ? 1 : 0;
   return X_ERROR_SUCCESS;
 }
 DECLARE_XAM_EXPORT1(XamUserCheckPrivilege, kUserProfiles, kStub);
+
+// XeniaDestiny: membership tier (6 = Gold) and online country (103 = US) of a
+// XUID, as Destiny's Live user record builder reads them (0x82C78B0C/B3C).
+dword_result_t XamUserGetMembershipTierFromXUID_entry(qword_t xuid) {
+  return xdr::Config().live ? 6 : 0;
+}
+DECLARE_XAM_EXPORT1(XamUserGetMembershipTierFromXUID, kUserProfiles, kStub);
+
+dword_result_t XamUserGetOnlineCountryFromXUID_entry(qword_t xuid) {
+  return 103;
+}
+DECLARE_XAM_EXPORT1(XamUserGetOnlineCountryFromXUID, kUserProfiles, kStub);
 
 dword_result_t XamUserContentRestrictionGetFlags_entry(dword_t user_index,
                                                        lpdword_t out_flags) {

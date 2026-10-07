@@ -7,6 +7,7 @@
  ******************************************************************************
  */
 
+#include <atomic>  // XeniaDestiny
 #include <cstring>
 
 #include "xenia/base/assert.h"
@@ -559,6 +560,12 @@ dword_result_t MmGetPhysicalAddress_entry(dword_t base_address) {
   uint32_t physical_address = kernel_memory()->GetPhysicalAddress(base_address);
   assert_true(physical_address != UINT32_MAX);
   if (physical_address == UINT32_MAX) {
+    // XeniaDestiny: diagnostics, capped.
+    static std::atomic<uint32_t> xdr_n{0};
+    if (xdr_n.fetch_add(1) < 60) {
+      XELOGW("XDR: MmGetPhysicalAddress({:08X}) not in a physical heap -> 0",
+             uint32_t(base_address));
+    }
     physical_address = 0;
   }
   return physical_address;

@@ -226,7 +226,8 @@ class UserProfile {
 
   uint64_t xuid() const { return xuid_; }
   std::string name() const { return name_; }
-  uint32_t signin_state() const { return 1; }
+  // XeniaDestiny: 2 (signed in to Live) under XDR_LIVE=1, else 1 (local).
+  uint32_t signin_state() const;
   uint32_t type() const { return 1 | 2; /* local | online profile? */ }
 
   void AddSetting(std::unique_ptr<Setting> setting);

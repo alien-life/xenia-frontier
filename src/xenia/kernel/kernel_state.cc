@@ -10,6 +10,8 @@
 #include "xenia/kernel/kernel_state.h"
 
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "third_party/fmt/include/fmt/format.h"
 #include "xenia/base/assert.h"
@@ -21,6 +23,7 @@
 #include "xenia/kernel/user_module.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xam/xam_module.h"
+#include "xenia/kernel/xam/xdr_net.h"  // XeniaDestiny
 #include "xenia/kernel/xboxkrnl/xboxkrnl_module.h"
 #include "xenia/kernel/xevent.h"
 #include "xenia/kernel/xmodule.h"
@@ -269,6 +272,37 @@ object_ref<XThread> KernelState::LaunchModule(object_ref<UserModule> module) {
 
   SetExecutableModule(module);
   XELOGI("KernelState: Launching module...");
+  // XeniaDestiny: XDR_POKE guest writes (checked against the original value).
+  // A poke may hit a XEX code page, which XexModule::Load has just made read-only on the host
+  // (XEX_SECTION_CODE -> kMemoryProtectRead), so the write would fault: such a page is made
+  // writable for the poke and its protection is restored after all pokes. No guest code has
+  // been translated yet, so the JIT compiles the poked words.
+  struct PokeCtx {
+    Memory* memory;
+    std::vector<std::pair<uint32_t, uint32_t>> restore;  // (address, old protect)
+  } poke_ctx{memory_, {}};
+  xam::xdr::ApplyPokes(
+      [](void* ctx, uint32_t addr) -> uint8_t* {
+        auto* pc = static_cast<PokeCtx*>(ctx);
+        if (auto* heap = pc->memory->LookupHeap(addr)) {
+          uint32_t protect = 0;
+          if (heap->QueryProtect(addr, &protect) && protect &&
+              !(protect & kMemoryProtectWrite)) {
+            if (heap->Protect(addr, 4, protect | kMemoryProtectWrite)) {
+              pc->restore.emplace_back(addr, protect);
+              XELOGI("XDR: poke {:08X}: read-only page made writable", addr);
+            }
+          }
+        }
+        return pc->memory->TranslateVirtual<uint8_t*>(addr);
+      },
+      &poke_ctx);
+  for (auto it = poke_ctx.restore.rbegin(); it != poke_ctx.restore.rend();
+       ++it) {
+    if (auto* heap = memory_->LookupHeap(it->first)) {
+      heap->Protect(it->first, 4, it->second);
+    }
+  }
 
   // Create a thread to run in.
   // We start suspended so we can run the debugger prep.

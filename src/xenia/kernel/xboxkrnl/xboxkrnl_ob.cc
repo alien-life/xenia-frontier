@@ -148,6 +148,20 @@ dword_result_t ObDereferenceObject_entry(dword_t native_ptr) {
 }
 DECLARE_XBOXKRNL_EXPORT1(ObDereferenceObject, kNone, kImplemented);
 
+// XeniaDestiny: ObReferenceObject (after xenia-canary) - the counterpart of
+// ObDereferenceObject above. Undefined, it left the refcount unchanged.
+void ObReferenceObject_entry(dword_t native_ptr) {
+  if (!native_ptr || native_ptr == 0xDEADF00D) {
+    return;
+  }
+  auto object = XObject::GetNativeObject<XObject>(
+      kernel_state(), kernel_memory()->TranslateVirtual(native_ptr));
+  if (object) {
+    object->RetainHandle();
+  }
+}
+DECLARE_XBOXKRNL_EXPORT1(ObReferenceObject, kNone, kImplemented);
+
 dword_result_t ObCreateSymbolicLink_entry(pointer_t<X_ANSI_STRING> path_ptr,
                                           pointer_t<X_ANSI_STRING> target_ptr) {
   auto path = xe::utf8::canonicalize_guest_path(

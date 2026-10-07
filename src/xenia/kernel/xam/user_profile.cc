@@ -14,10 +14,15 @@
 #include "third_party/fmt/include/fmt/format.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/shim_utils.h"
+#include "xenia/kernel/xam/xdr_net.h"  // XeniaDestiny
 
 namespace xe {
 namespace kernel {
 namespace xam {
+
+uint32_t UserProfile::signin_state() const {
+  return xdr::Config().live ? 2 : 1;  // XeniaDestiny
+}
 
 UserProfile::UserProfile() {
   // 58410A1F checks the user XUID against a mask of 0x00C0000000000000 (3<<54),
@@ -25,6 +30,15 @@ UserProfile::UserProfile() {
   // "You do not have permissions to perform this operation."
   xuid_ = 0xB13EBABEBABEBABE;
   name_ = "User";
+  // XeniaDestiny: XDR_LIVE=1 gives user 0 an online-form XUID (0x0009...) and
+  // the XDR_GAMERTAG name; Destiny keys its online user record on them.
+  if (xdr::Config().live) {
+    xuid_ = 0x0009000000D35771ull;
+    name_ = xdr::Config().gamertag;
+  }
+  if (xdr::Config().xuid_set) {  // XeniaDestiny (PLAN_MP360 G1)
+    xuid_ = xdr::Config().xuid;
+  }
 
   // https://cs.rin.ru/forum/viewtopic.php?f=38&t=60668&hilit=gfwl+live&start=195
   // https://github.com/arkem/py360/blob/master/py360/constants.py

@@ -13,6 +13,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>  // XeniaDestiny: getenv
 #include <cstring>
 #include <memory>
 #include <tuple>
@@ -1573,6 +1574,87 @@ VkFormat VulkanRenderTargetCache::GetDepthVulkanFormat(
   return VK_FORMAT_D32_SFLOAT_S8_UINT;
 }
 
+// XeniaDestiny: see IsColorFixed16AsFloat in the header.
+static uint32_t XdrRt16FloatMask() {
+  static const uint32_t mask = [] {
+    const char* e = std::getenv("XDR_RT16_FLOAT");
+    uint32_t m = e && e[0] ? uint32_t(std::strtoul(e, nullptr, 0)) & 3 : 3;
+    XELOGI("XDR: 16_16 / 16_16_16_16 render targets as float16: mask {} "
+           "(XDR_RT16_FLOAT; bit 0 = 16_16_16_16, bit 1 = 16_16)",
+           m);
+    return m;
+  }();
+  return mask;
+}
+
+bool VulkanRenderTargetCache::IsColorFixed16AsFloat(
+    xenos::ColorRenderTargetFormat format) const {
+  if (GetPath() != Path::kHostRenderTargets) {
+    return false;
+  }
+  switch (format) {
+    case xenos::ColorRenderTargetFormat::k_16_16_16_16:
+      return (XdrRt16FloatMask() & 1) != 0;
+    case xenos::ColorRenderTargetFormat::k_16_16:
+      return (XdrRt16FloatMask() & 2) != 0;
+    default:
+      return false;
+  }
+}
+
+// XeniaDestiny: guest fixed-point 16-bit component (-32...32, SNORM-like bits,
+// 0x7FFF = 32, 0x8001 / 0x8000 = -32) <-> float, for float16-stored targets.
+static spv::Id XdrFloatToFixed16Bits(SpirvBuilder& builder, spv::Id value,
+                                     spv::Id ext_inst_glsl_std_450) {
+  spv::Id type_float = builder.makeFloatType(32);
+  spv::Id type_int = builder.makeIntType(32);
+  spv::Id type_uint = builder.makeUintType(32);
+  spv::Id normalized = builder.createTriBuiltinCall(
+      type_float, ext_inst_glsl_std_450, GLSLstd450NClamp,
+      builder.createBinOp(spv::OpFMul, type_float, value,
+                          builder.makeFloatConstant(1.0f / 32.0f)),
+      builder.makeFloatConstant(-1.0f), builder.makeFloatConstant(1.0f));
+  // NaN -> 0 as in SNORM conversion.
+  normalized = builder.createTriOp(
+      spv::OpSelect, type_float,
+      builder.createUnaryOp(spv::OpIsNan, builder.makeBoolType(), value),
+      builder.makeFloatConstant(0.0f), normalized);
+  spv::Id integer = builder.createUnaryOp(
+      spv::OpConvertFToS, type_int,
+      builder.createUnaryBuiltinCall(
+          type_float, ext_inst_glsl_std_450, GLSLstd450RoundEven,
+          builder.createBinOp(spv::OpFMul, type_float, normalized,
+                              builder.makeFloatConstant(32767.0f))));
+  return builder.createBinOp(
+      spv::OpBitwiseAnd, type_uint,
+      builder.createUnaryOp(spv::OpBitcast, type_uint, integer),
+      builder.makeUintConstant(0xFFFF));
+}
+
+static spv::Id XdrFixed16BitsToFloat(SpirvBuilder& builder, spv::Id bits,
+                                     spv::Id ext_inst_glsl_std_450) {
+  spv::Id type_float = builder.makeFloatType(32);
+  spv::Id type_int = builder.makeIntType(32);
+  spv::Id integer = builder.createTriOp(
+      spv::OpBitFieldSExtract, type_int,
+      builder.createUnaryOp(spv::OpBitcast, type_int, bits),
+      builder.makeUintConstant(0), builder.makeUintConstant(16));
+  spv::Id normalized = builder.createBinBuiltinCall(
+      type_float, ext_inst_glsl_std_450, GLSLstd450FMax,
+      builder.createBinOp(
+          spv::OpFMul, type_float,
+          builder.createUnaryOp(spv::OpConvertSToF, type_float, integer),
+          builder.makeFloatConstant(1.0f / 32767.0f)),
+      builder.makeFloatConstant(-1.0f));
+  return builder.createBinOp(spv::OpFMul, type_float, normalized,
+                             builder.makeFloatConstant(32.0f));
+}
+
+static float XdrFixed16BitsToFloat(uint32_t bits) {
+  int32_t integer = int32_t(int16_t(uint16_t(bits & 0xFFFF)));
+  return std::max(float(integer) * (1.0f / 32767.0f), -1.0f) * 32.0f;
+}
+
 VkFormat VulkanRenderTargetCache::GetColorVulkanFormat(
     xenos::ColorRenderTargetFormat format) const {
   switch (format) {
@@ -1591,11 +1673,19 @@ VkFormat VulkanRenderTargetCache::GetColorVulkanFormat(
       // TODO(Triang3l): Fallback to float16 (disregarding clearing correctness
       // likely) - possibly on render target gathering, treating them entirely
       // as float16.
+      // XeniaDestiny: float16 storage (IsColorFixed16AsFloat).
+      if (IsColorFixed16AsFloat(format)) {
+        return VK_FORMAT_R16G16_SFLOAT;
+      }
       return VK_FORMAT_R16G16_SNORM;
     case xenos::ColorRenderTargetFormat::k_16_16_16_16:
       // TODO(Triang3l): Fallback to float16 (disregarding clearing correctness
       // likely) - possibly on render target gathering, treating them entirely
       // as float16.
+      // XeniaDestiny: float16 storage (IsColorFixed16AsFloat).
+      if (IsColorFixed16AsFloat(format)) {
+        return VK_FORMAT_R16G16B16A16_SFLOAT;
+      }
       return VK_FORMAT_R16G16B16A16_SNORM;
     case xenos::ColorRenderTargetFormat::k_16_16_FLOAT:
       return VK_FORMAT_R16G16_SFLOAT;
@@ -1619,6 +1709,14 @@ VkFormat VulkanRenderTargetCache::GetColorOwnershipTransferVulkanFormat(
   // Floating-point numbers have NaNs that need to be propagated without
   // modifications to the bit representation, and SNORM has two representations
   // of -1.
+  // XeniaDestiny: float16-stored fixed-point formats are transferred as float
+  // and converted to / from the guest bits in the shaders.
+  if (IsColorFixed16AsFloat(format)) {
+    if (is_integer_out) {
+      *is_integer_out = false;
+    }
+    return GetColorVulkanFormat(format);
+  }
   switch (format) {
     case xenos::ColorRenderTargetFormat::k_16_16:
     case xenos::ColorRenderTargetFormat::k_16_16_FLOAT:
@@ -2172,6 +2270,7 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(
   uint32_t source_color_texture_component_mask;
   bool source_color_is_uint;
   spv::Id source_color_component_type;
+  bool source_color_fixed16_as_float = false;  // XeniaDestiny
   if (source_is_color) {
     assert_zero(pipeline_layout_info.used_descriptor_sets &
                 kTransferUsedDescriptorSetDepthStencilTexturesBit);
@@ -2196,6 +2295,10 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(
     GetColorOwnershipTransferVulkanFormat(source_color_format,
                                           &source_color_is_uint);
     source_color_component_type = source_color_is_uint ? type_uint : type_float;
+    // XeniaDestiny: float16-stored fixed-point source - loaded as float, then
+    // converted to the guest bits, after which it's handled like the uint
+    // ownership transfer representation.
+    source_color_fixed16_as_float = IsColorFixed16AsFloat(source_color_format);
   } else {
     source_is_64bpp = false;
     source_color_format_component_count = 0;
@@ -2217,12 +2320,34 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(
   spv::Id output_fragment_data = spv::NoResult;
   spv::Id output_fragment_depth = spv::NoResult;
   spv::Id output_fragment_stencil_ref = spv::NoResult;
+  // XeniaDestiny: for a float16-stored fixed-point destination, the code below
+  // writes the guest bits (as for the uint representation) to a private
+  // variable, converted to float into the real output at the end.
+  spv::Id xdr_output_fixed16_as_float = spv::NoResult;
   switch (mode.output) {
     case TransferOutput::kColor:
       GetColorOwnershipTransferVulkanFormat(dest_color_format,
                                             &dest_color_is_uint);
       dest_color_component_count =
           xenos::GetColorRenderTargetFormatComponentCount(dest_color_format);
+      if (IsColorFixed16AsFloat(dest_color_format)) {
+        xdr_output_fixed16_as_float = builder.createVariable(
+            spv::NoPrecision, spv::StorageClassOutput,
+            builder.makeVectorType(type_float, dest_color_component_count),
+            "xe_transfer_fragment_data");
+        builder.addDecoration(xdr_output_fixed16_as_float,
+                              spv::DecorationLocation,
+                              key.dest_color_rt_index);
+        main_interface.push_back(xdr_output_fixed16_as_float);
+        dest_color_is_uint = true;
+        type_fragment_data_component = type_uint;
+        type_fragment_data = builder.makeVectorType(
+            type_fragment_data_component, dest_color_component_count);
+        output_fragment_data = builder.createVariable(
+            spv::NoPrecision, spv::StorageClassPrivate, type_fragment_data,
+            "xdr_transfer_fragment_bits");
+        break;
+      }
       type_fragment_data_component =
           dest_color_is_uint ? type_uint : type_float;
       type_fragment_data =
@@ -3005,7 +3130,18 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(
             builder.createCompositeExtract(source_color_vec4,
                                            source_color_component_type,
                                            source_color_component_index);
+        if (source_color_fixed16_as_float) {
+          // XeniaDestiny: float16 storage -> guest fixed-point bits.
+          source_color[i][source_color_component_index] =
+              XdrFloatToFixed16Bits(
+                  builder, source_color[i][source_color_component_index],
+                  ext_inst_glsl_std_450);
+        }
       }
+    }
+    if (source_color_fixed16_as_float) {
+      source_color_component_type = type_uint;
+      source_color_is_uint = true;
     }
   }
   spv::Id source_depth_float[2] = {};
@@ -4137,6 +4273,22 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(
         }
       } break;
     }
+  }
+
+  // XeniaDestiny: guest fixed-point bits -> float16-stored destination.
+  if (xdr_output_fixed16_as_float != spv::NoResult) {
+    spv::Id bits = builder.createLoad(output_fragment_data, spv::NoPrecision);
+    id_vector_temp.clear();
+    for (uint32_t i = 0; i < dest_color_component_count; ++i) {
+      id_vector_temp.push_back(XdrFixed16BitsToFloat(
+          builder, builder.createCompositeExtract(bits, type_uint, i),
+          ext_inst_glsl_std_450));
+    }
+    builder.createStore(
+        builder.createCompositeConstruct(
+            builder.makeVectorType(type_float, dest_color_component_count),
+            id_vector_temp),
+        xdr_output_fixed16_as_float);
   }
 
   // End the main function and make it the entry point.
@@ -5333,6 +5485,14 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
           } break;
           case xenos::ColorRenderTargetFormat::k_16_16:
           case xenos::ColorRenderTargetFormat::k_16_16_FLOAT: {
+            // XeniaDestiny: float16-stored fixed-point - float clear value.
+            if (IsColorFixed16AsFloat(dest_rt_key.GetColorFormat())) {
+              for (uint32_t j = 0; j < 2; ++j) {
+                resolve_clear_attachment.clearValue.color.float32[j] =
+                    XdrFixed16BitsToFloat(uint32_t(clear_value >> (j * 16)));
+              }
+              break;
+            }
             // Using uint for transfers and clears of both. Disregarding the
             // current -32...32 vs. -1...1 settings for consistency with color
             // clear via depth aliasing.
@@ -5345,6 +5505,14 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
           } break;
           case xenos::ColorRenderTargetFormat::k_16_16_16_16:
           case xenos::ColorRenderTargetFormat::k_16_16_16_16_FLOAT: {
+            // XeniaDestiny: float16-stored fixed-point - float clear value.
+            if (IsColorFixed16AsFloat(dest_rt_key.GetColorFormat())) {
+              for (uint32_t j = 0; j < 4; ++j) {
+                resolve_clear_attachment.clearValue.color.float32[j] =
+                    XdrFixed16BitsToFloat(uint32_t(clear_value >> (j * 16)));
+              }
+              break;
+            }
             // Using uint for transfers and clears of both. Disregarding the
             // current -32...32 vs. -1...1 settings for consistency with color
             // clear via depth aliasing.
@@ -5819,11 +5987,24 @@ VkPipeline VulkanRenderTargetCache::GetDumpPipeline(DumpPipelineKey key) {
         // portability subset device or a 64bpp format where that wouldn't help
         // anyway).
         spv::Id component_offset_width = builder.makeUintConstant(16);
+        // XeniaDestiny: float16-stored fixed-point - convert to the guest bits.
+        bool xdr_fixed16_as_float = IsColorFixed16AsFloat(key.GetColorFormat());
         for (uint32_t i = 0; i <= uint32_t(format_is_64bpp); ++i) {
+          spv::Id components[2];
+          for (uint32_t j = 0; j < 2; ++j) {
+            if (xdr_fixed16_as_float) {
+              components[j] = XdrFloatToFixed16Bits(
+                  builder,
+                  builder.createCompositeExtract(source_vec4, type_float,
+                                                 2 * i + j),
+                  ext_inst_glsl_std_450);
+            } else {
+              components[j] = builder.createCompositeExtract(source_vec4,
+                                                             type_uint, 2 * i + j);
+            }
+          }
           packed[i] = builder.createQuadOp(
-              spv::OpBitFieldInsert, type_uint,
-              builder.createCompositeExtract(source_vec4, type_uint, 2 * i),
-              builder.createCompositeExtract(source_vec4, type_uint, 2 * i + 1),
+              spv::OpBitFieldInsert, type_uint, components[0], components[1],
               component_offset_width, component_offset_width);
         }
       } break;

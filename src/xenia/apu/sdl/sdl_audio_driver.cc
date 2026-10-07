@@ -14,6 +14,7 @@
 
 #include "xenia/apu/apu_flags.h"
 #include "xenia/apu/conversion.h"
+#include "xenia/apu/xdr_audio_diag.h"  // XeniaDestiny: audio diagnostic
 #include "xenia/base/assert.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/profiling.h"
@@ -80,6 +81,10 @@ bool SDLAudioDriver::Initialize() {
     return false;
   }
   sdl_device_channels_ = obtained_spec.channels;
+  // XeniaDestiny: which SDL driver and format the frames go to (always logged; once per client).
+  XELOGI("XDR: audio SDL driver {} device {} freq {} format {:04X} channels {} samples {}",
+         SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "(none)", sdl_device_id_, obtained_spec.freq,
+         obtained_spec.format, obtained_spec.channels, obtained_spec.samples);
 
   SDL_PauseAudioDevice(sdl_device_id_, 0);
 
@@ -138,7 +143,13 @@ void SDLAudioDriver::SDLCallback(void* userdata, Uint8* stream, int len) {
               sizeof(float) * channel_samples_ * driver->sdl_device_channels_);
 
   std::unique_lock<std::mutex> guard(driver->frames_mutex_);
+  if (xdr_audio::On()) {  // XeniaDestiny: audio diagnostic
+    xdr_audio::S().sdl_cb++;
+  }
   if (driver->frames_queued_.empty()) {
+    if (xdr_audio::On()) {  // XeniaDestiny: audio diagnostic
+      xdr_audio::S().sdl_empty++;
+    }
     std::memset(stream, 0, len);
   } else {
     auto buffer = driver->frames_queued_.front();
@@ -161,6 +172,14 @@ void SDLAudioDriver::SDLCallback(void* userdata, Uint8* stream, int len) {
       }
     }
     driver->frames_unused_.push(buffer);
+    if (xdr_audio::On()) {  // XeniaDestiny: audio diagnostic (what SDL gets, host floats)
+      uint64_t nz = 0;
+      xdr_audio::MaxBits(xdr_audio::S().sdl_peak_bits,
+                         xdr_audio::PeakBits(reinterpret_cast<const float*>(stream), len / sizeof(float), false, &nz));
+      if (nz) {
+        xdr_audio::S().sdl_nz++;
+      }
+    }
 
     auto ret = driver->semaphore_->Release(1, nullptr);
     assert_true(ret);

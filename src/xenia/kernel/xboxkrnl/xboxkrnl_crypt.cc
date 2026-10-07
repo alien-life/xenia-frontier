@@ -8,6 +8,7 @@
 */
 
 #include <algorithm>
+#include <cstring>  // XeniaDestiny
 
 #include "xenia/base/logging.h"
 #include "xenia/base/platform.h"
@@ -685,6 +686,23 @@ dword_result_t XeKeysHmacShaUsingKey_entry(lpvoid_t obscured_key,
   return X_STATUS_SUCCESS;
 }
 DECLARE_XBOXKRNL_EXPORT1(XeKeysHmacShaUsingKey, kNone, kImplemented);
+
+// XeniaDestiny: XeKeysConsolePrivateKeySign (after xenia-canary, kSketchy).
+// There is no console key, so the output console certificate (0x1A8 bytes) is
+// zeroed with a retail console type and TRUE is returned. Undefined, the call
+// "returned" its first argument and left the output untouched.
+dword_result_t XeKeysConsolePrivateKeySign_entry(lpvoid_t hash,
+                                                 lpvoid_t output) {
+  if (!hash || !output) {
+    return 0;
+  }
+  uint8_t* out = output.as<uint8_t*>();
+  std::memset(out, 0, 0x1A8);
+  xe::store_and_swap<uint16_t>(out + 0x00, 0x1A8);  // cert_size
+  xe::store_and_swap<uint32_t>(out + 0x18, 2);      // console_type: retail
+  return 1;
+}
+DECLARE_XBOXKRNL_EXPORT1(XeKeysConsolePrivateKeySign, kNone, kSketchy);
 
 }  // namespace xboxkrnl
 }  // namespace kernel

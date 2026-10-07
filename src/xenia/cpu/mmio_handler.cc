@@ -435,10 +435,15 @@ bool MMIOHandler::ExceptionCallback(Exception* ex) {
     // clears the watch we just hit).
     // Do this under the lock so we don't introduce another race condition.
     auto lock = global_critical_region_.Acquire();
-    memory::PageAccess cur_access;
+    // XeniaDestiny: QueryProtect is a stub returning false on posix and
+    // cur_access was left uninitialised (undefined behaviour; the compiler
+    // dropped the check). Only use the result when the query succeeded; on
+    // posix the re-check is done by the access violation callback from the
+    // heap state instead (PhysicalHeap::XdrRetryStaleWriteFault).
+    memory::PageAccess cur_access = memory::PageAccess::kNoAccess;
     size_t page_length = memory::page_size();
-    memory::QueryProtect(fault_host_address, page_length, cur_access);
-    if (cur_access != memory::PageAccess::kNoAccess &&
+    if (memory::QueryProtect(fault_host_address, page_length, cur_access) &&
+        cur_access != memory::PageAccess::kNoAccess &&
         (!is_write || cur_access != memory::PageAccess::kReadOnly)) {
       // Another thread has cleared this watch. Abort.
       return true;

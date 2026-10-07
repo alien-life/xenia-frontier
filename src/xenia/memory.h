@@ -263,6 +263,12 @@ class PhysicalHeap : public BaseHeap {
 
   uint32_t GetPhysicalAddress(uint32_t address) const;
 
+  // XeniaDestiny: write-watch race handling (memory.cc).
+  bool XdrRetryStaleWriteFault(uint32_t virtual_address);
+  // XeniaDestiny: crash-dump diagnostics; reads the state without locking.
+  void XdrDescribePage(uint32_t virtual_address, uint32_t* current_protect,
+                       uint32_t* state, bool* watched) const;
+
  protected:
   VirtualHeap* parent_heap_;
 

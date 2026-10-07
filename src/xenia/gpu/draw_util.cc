@@ -1182,6 +1182,28 @@ bool GetResolveInfo(const RegisterFile& regs, const Memory& memory,
                      xenos::ColorRenderTargetFormat(color_edram_info.format)),
       dest_format_info.name, rb_copy_dest_base, copy_dest_extent_start,
       copy_dest_extent_end);
+  {
+    // XeniaDestiny: diagnostics (black-screen investigation) - resolves 2000
+    // to 2059 at info level.
+    static uint32_t xdr_n = 0;
+    ++xdr_n;
+    if (xdr_n >= 2000 && xdr_n < 2060) {
+      XELOGI(
+          "XDR: resolve #{} {},{}..{},{} {} -> {} at {:08X} ctl {:08X} "
+          "destinfo {:08X} pitch {:08X} surf {:08X} srcbase {:X} exp {} "
+          "range {:08X}-{:08X}",
+          xdr_n, x0, y0, x1, y1,
+          is_depth ? "depth"
+                   : xenos::GetColorRenderTargetFormatName(
+                         xenos::ColorRenderTargetFormat(
+                             color_edram_info.format)),
+          dest_format_info.name, rb_copy_dest_base,
+          regs[XE_GPU_REG_RB_COPY_CONTROL], regs[XE_GPU_REG_RB_COPY_DEST_INFO],
+          regs[XE_GPU_REG_RB_COPY_DEST_PITCH], regs[XE_GPU_REG_RB_SURFACE_INFO],
+          uint32_t(color_edram_info.base_tiles), exp_bias,
+          copy_dest_extent_start, copy_dest_extent_end);
+    }
+  }
 
   return true;
 }

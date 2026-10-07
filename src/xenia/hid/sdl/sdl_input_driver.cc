@@ -222,12 +222,28 @@ X_RESULT SDLInputDriver::SetState(uint32_t user_index,
   }
 
 #if SDL_VERSION_ATLEAST(2, 0, 9)
-  if (SDL_GameControllerRumble(controller->sdl, vibration->left_motor_speed,
-                               vibration->right_motor_speed, 0)) {
-    return X_ERROR_FUNCTION_FAILED;
-  } else {
-    return X_ERROR_SUCCESS;
-  }
+  // XeniaDestiny: rumble on the UI thread, outside controllers_mutex_. Calling
+  // SDL_GameControllerRumble here (guest thread, mutex held) deadlocks against
+  // SDL_PumpEvents on the UI thread, which holds SDL's joystick lock while the
+  // event watch waits for controllers_mutex_. With a real pad (stick events)
+  // that froze Destiny's main loop ("hitch detected: mainloop").
+  const uint16_t left = vibration->left_motor_speed;
+  const uint16_t right = vibration->right_motor_speed;
+  guard.unlock();
+  window()->app_context().CallInUIThread([this, user_index, left, right]() {
+    SDL_GameController* sdl = nullptr;
+    {
+      std::unique_lock<std::mutex> ui_guard(controllers_mutex_);
+      auto c = GetControllerState(user_index);
+      if (c) {
+        sdl = c->sdl;
+      }
+    }
+    if (sdl) {
+      SDL_GameControllerRumble(sdl, left, right, 0);
+    }
+  });
+  return X_ERROR_SUCCESS;
 #else
   return X_ERROR_SUCCESS;
 #endif

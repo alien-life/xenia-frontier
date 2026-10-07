@@ -8,7 +8,9 @@
  */
 
 #include "xenia/kernel/xthread.h"
+#include "xenia/xdr_xcall.h"  // XeniaDestiny
 
+#include <algorithm>  // XeniaDestiny (Linux APCs)
 #include <cstring>
 
 #include "third_party/fmt/include/fmt/format.h"
@@ -119,6 +121,15 @@ XThread* XThread::GetCurrentThread() {
   return thread;
 }
 
+// XeniaDestiny (Linux APCs)
+XThread* XThread::GetCurrentThreadOrNull() { return current_xthread_tls_; }
+
+// XeniaDestiny (Linux APCs): unlocked hint, DeliverAPCs re-checks under lock.
+bool XThread::HasPendingApcs() {
+  return apc_list_.HasPending() &&
+         guest_object<X_KTHREAD>()->apc_disable_count == 0;
+}
+
 uint32_t XThread::GetCurrentThreadHandle() {
   XThread* thread = XThread::GetCurrentThread();
   return thread->handle();
@@ -146,7 +157,9 @@ void XThread::set_last_error(uint32_t error_code) {
 }
 
 void XThread::set_name(const std::string_view name) {
-  thread_name_ = fmt::format("{} ({:08X})", name, handle());
+  std::string new_name = fmt::format("{} ({:08X})", name, handle());
+  thread_name_ = new_name;
+  xdr_xcall::NoteThreadName(handle(), new_name);  // XeniaDestiny: xcall safe-point thread verdict
 
   if (thread_) {
     // May be getting set before the thread is created.
@@ -587,9 +600,18 @@ void XThread::LockApc() { global_critical_region_.mutex().lock(); }
 void XThread::UnlockApc(bool queue_delivery) {
   bool needs_apc = apc_list_.HasPending();
   global_critical_region_.mutex().unlock();
+#if XE_PLATFORM_WIN32
   if (needs_apc && queue_delivery) {
     thread_->QueueUserCallback([this]() { DeliverAPCs(); });
   }
+#else
+  // XeniaDestiny (Linux APCs): the posix signal-based user callback drops the
+  // APC unless the target is inside an alertable wait at that instant, and
+  // runs guest code inside a signal handler. Pending APCs are delivered by
+  // the alertable waits in xobject.cc / Delay instead.
+  (void)needs_apc;
+  (void)queue_delivery;
+#endif
 }
 
 void XThread::EnqueueApc(uint32_t normal_routine, uint32_t normal_context,
@@ -834,6 +856,26 @@ X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable,
     timeout_ms = 0;
   }
   timeout_ms = Clock::ScaleGuestDurationMillis(timeout_ms);
+#if !XE_PLATFORM_WIN32
+  // XeniaDestiny (Linux APCs): sleep in slices and deliver pending APCs.
+  if (alertable) {
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(timeout_ms);
+    while (true) {
+      if (HasPendingApcs()) {
+        DeliverAPCs();
+        return X_STATUS_USER_APC;
+      }
+      auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) {
+        return X_STATUS_SUCCESS;
+      }
+      auto remaining =
+          std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+      xe::threading::Sleep(std::min(remaining, std::chrono::milliseconds(2)));
+    }
+  }
+#endif
   if (alertable) {
     auto result =
         xe::threading::AlertableSleep(std::chrono::milliseconds(timeout_ms));

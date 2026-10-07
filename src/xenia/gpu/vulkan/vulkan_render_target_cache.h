@@ -140,15 +140,27 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   // Persistent data doesn't depend on this, so can be overriden by per-game
   // configuration.
   bool IsFixedRG16TruncatedToMinus1To1() const {
-    // TODO(Triang3l): Not float16 condition.
+    // XeniaDestiny: not when stored as float16 (IsColorFixed16AsFloat).
     return GetPath() == Path::kHostRenderTargets &&
-           !cvars::snorm16_render_target_full_range;
+           !cvars::snorm16_render_target_full_range &&
+           !IsColorFixed16AsFloat(xenos::ColorRenderTargetFormat::k_16_16);
   }
   bool IsFixedRGBA16TruncatedToMinus1To1() const {
-    // TODO(Triang3l): Not float16 condition.
+    // XeniaDestiny: not when stored as float16 (IsColorFixed16AsFloat).
     return GetPath() == Path::kHostRenderTargets &&
-           !cvars::snorm16_render_target_full_range;
+           !cvars::snorm16_render_target_full_range &&
+           !IsColorFixed16AsFloat(
+               xenos::ColorRenderTargetFormat::k_16_16_16_16);
   }
+
+  // XeniaDestiny: on the host render target path, store the guest fixed-point
+  // k_16_16 / k_16_16_16_16 formats (-32...32) as R16G16[B16A16]_SFLOAT
+  // instead of SNORM with the output divided by 32, which broke blending with
+  // color / alpha factors (Destiny's HDR targets: haze and dark scene). The
+  // EDRAM (ownership transfer, dump, clear) representation stays the guest
+  // fixed-point bits; shaders convert. Env XDR_RT16_FLOAT: bit 0 =
+  // k_16_16_16_16, bit 1 = k_16_16; default 3, 0 = upstream SNORM.
+  bool IsColorFixed16AsFloat(xenos::ColorRenderTargetFormat format) const;
 
   bool depth_unorm24_vulkan_format_supported() const {
     return depth_unorm24_vulkan_format_supported_;

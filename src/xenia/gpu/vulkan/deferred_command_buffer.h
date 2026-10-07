@@ -265,6 +265,23 @@ class DeferredCommandBuffer {
 
   void CmdVkEndRenderPass() { WriteCommand(Command::kVkEndRenderPass, 0); }
 
+  // XeniaDestiny: occlusion queries for Xenos viz queries.
+  void CmdVkBeginQuery(VkQueryPool query_pool, uint32_t query,
+                       VkQueryControlFlags flags) {
+    auto& args = *reinterpret_cast<ArgsVkQuery*>(
+        WriteCommand(Command::kVkBeginQuery, sizeof(ArgsVkQuery)));
+    args.query_pool = query_pool;
+    args.query = query;
+    args.flags = flags;
+  }
+  void CmdVkEndQuery(VkQueryPool query_pool, uint32_t query) {
+    auto& args = *reinterpret_cast<ArgsVkQuery*>(
+        WriteCommand(Command::kVkEndQuery, sizeof(ArgsVkQuery)));
+    args.query_pool = query_pool;
+    args.query = query;
+    args.flags = 0;
+  }
+
   // pNext of all barriers must be null.
   void CmdVkPipelineBarrier(VkPipelineStageFlags src_stage_mask,
                             VkPipelineStageFlags dst_stage_mask,
@@ -360,6 +377,7 @@ class DeferredCommandBuffer {
 
  private:
   enum class Command {
+    kVkBeginQuery,  // XeniaDestiny
     kVkBeginRenderPass,
     kVkBindDescriptorSets,
     kVkBindIndexBuffer,
@@ -372,6 +390,7 @@ class DeferredCommandBuffer {
     kVkDispatch,
     kVkDraw,
     kVkDrawIndexed,
+    kVkEndQuery,  // XeniaDestiny
     kVkEndRenderPass,
     kVkPipelineBarrier,
     kVkPushConstants,
@@ -415,6 +434,13 @@ class DeferredCommandBuffer {
     VkBuffer buffer;
     VkDeviceSize offset;
     VkIndexType index_type;
+  };
+
+  // XeniaDestiny
+  struct ArgsVkQuery {
+    VkQueryPool query_pool;
+    uint32_t query;
+    VkQueryControlFlags flags;
   };
 
   struct ArgsVkBindPipeline {

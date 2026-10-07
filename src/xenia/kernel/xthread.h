@@ -203,6 +203,10 @@ class XThread : public XObject, public cpu::Thread {
   void LowerIrql(uint32_t new_irql);
 
   void CheckApcs();
+  // XeniaDestiny (Linux APCs): posix has no alertable host waits, so alertable
+  // guest waits poll for pending APCs (see xobject.cc).
+  bool HasPendingApcs();
+  static XThread* GetCurrentThreadOrNull();
   void LockApc();
   void UnlockApc(bool queue_delivery);
   util::NativeList* apc_list() { return &apc_list_; }
