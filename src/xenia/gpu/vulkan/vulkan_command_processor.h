@@ -444,7 +444,9 @@ class VulkanCommandProcessor : public CommandProcessor {
 
   void UpdateDynamicState(const draw_util::ViewportInfo& viewport_info,
                           bool primitive_polygonal,
-                          reg::RB_DEPTHCONTROL normalized_depth_control);
+                          reg::RB_DEPTHCONTROL normalized_depth_control,
+                          uint32_t draw_resolution_scale_x,
+                          uint32_t draw_resolution_scale_y);
   // XeniaDestiny: output clamp on the host render target path (XDR_RT_CLAMP).
   bool XdrRtClampTarget(xenos::ColorRenderTargetFormat format) const;
   void UpdateSystemConstantValues(
