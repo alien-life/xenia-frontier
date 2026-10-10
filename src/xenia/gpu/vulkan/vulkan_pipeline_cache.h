@@ -10,15 +10,21 @@
 #ifndef XENIA_GPU_VULKAN_VULKAN_PIPELINE_STATE_CACHE_H_
 #define XENIA_GPU_VULKAN_VULKAN_PIPELINE_STATE_CACHE_H_
 
+#include <condition_variable>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
+#include <deque>
+#include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <utility>
 
 #include "xenia/base/hash.h"
 #include "xenia/base/platform.h"
+#include "xenia/base/threading.h"
 #include "xenia/base/xxhash.h"
 #include "xenia/gpu/primitive_processor.h"
 #include "xenia/gpu/register_file.h"
@@ -59,8 +65,25 @@ class VulkanPipelineCache {
   bool Initialize();
   void Shutdown();
 
+  // XeniaDestiny: persistent shader / pipeline storage, as in the Direct3D 12
+  // backend. Guest shader microcode (<cache_root>/shaders/shareable/
+  // <title>.xsh, the same format as Direct3D 12's) and the descriptions of the
+  // pipelines created from it (<title>.<rt|fsi>.vulkan.xpso) are appended as
+  // they are first used; at the next launch every stored shader is translated
+  // and every stored pipeline created on all cores before the title runs, so
+  // content seen in an earlier session doesn't stall the command processor on
+  // translation and pipeline creation again. Gated by --store_shaders.
+  void InitializeShaderStorage(const std::filesystem::path& cache_root,
+                               uint32_t title_id, bool blocking);
+  void ShutdownShaderStorage();
+  // Requests flushing of the storage files written since the last call.
+  void EndSubmission();
+
   VulkanShader* LoadShader(xenos::ShaderType shader_type,
                            const uint32_t* host_address, uint32_t dword_count);
+  VulkanShader* LoadShader(xenos::ShaderType shader_type,
+                           const uint32_t* host_address, uint32_t dword_count,
+                           uint64_t data_hash);
   // Analyze shader microcode on the translator thread.
   void AnalyzeShaderUcode(Shader& shader) {
     shader.AnalyzeUcode(ucode_disasm_buffer_);
@@ -200,6 +223,24 @@ class VulkanPipelineCache {
     };
   });
 
+  // XeniaDestiny: shader / pipeline storage records.
+  // Same layout and version as the Direct3D 12 backend's guest shader storage,
+  // so the .xsh file is shareable between the backends.
+  XEPACKEDSTRUCT(ShaderStoredHeader, {
+    uint64_t ucode_data_hash;
+
+    uint32_t ucode_dword_count : 31;
+    xenos::ShaderType type : 1;
+
+    static constexpr uint32_t kVersion = 0x20201219;
+  });
+  XEPACKEDSTRUCT(PipelineStoredDescription, {
+    uint64_t description_hash;
+    PipelineDescription description;
+  });
+  // Bump when PipelineDescription, its enums or RenderPassKey change.
+  static constexpr uint32_t kPipelineStorageVersion = 0x20261010;
+
   struct Pipeline {
     VkPipeline pipeline = VK_NULL_HANDLE;
     // The layouts are owned by the VulkanCommandProcessor, and must not be
@@ -273,6 +314,23 @@ class VulkanPipelineCache {
       bool vertex_kill_cull_distance = false);  // XeniaDestiny
   VkShaderModule GetGeometryShader(GeometryShaderKey key);
 
+  // XeniaDestiny: the objects a pipeline is created with, shared by
+  // ConfigurePipeline and the storage loader (command processor thread only).
+  // Returns false if any of them can't be obtained. Leaves `pipeline` null.
+  bool PrepareCreationArguments(
+      const PipelineDescription& description,
+      const VulkanShader::VulkanTranslation* vertex_shader,
+      const VulkanShader::VulkanTranslation* pixel_shader,
+      PipelineCreationArguments& creation_arguments_out);
+  const PipelineLayoutProvider* GetPipelineLayoutForShaders(
+      const VulkanShader::VulkanTranslation* vertex_shader,
+      const VulkanShader::VulkanTranslation* pixel_shader) const;
+  // XeniaDestiny: queue a newly translated shader / created pipeline for the
+  // storage files (no-op without storage).
+  void StoreShaderIfNeeded(Shader& shader);
+  void StorePipeline(const PipelineDescription& description);
+  void StorageWriteThread();
+
   // Can be called from creation threads - all needed data must be fully set up
   // at the point of the call: shaders must be translated, pipeline layout and
   // render pass objects must be available.
@@ -325,6 +383,27 @@ class VulkanPipelineCache {
   // Previously used pipeline, to avoid lookups if the state wasn't changed.
   const std::pair<const PipelineDescription, Pipeline>* last_pipeline_ =
       nullptr;
+
+  // XeniaDestiny: persistent shader / pipeline storage.
+  std::filesystem::path shader_storage_cache_root_;
+  uint32_t shader_storage_title_id_ = 0;
+  // Incremented for each storage opened, stored in Shader::ucode_storage_index
+  // when the shader is in the current storage file.
+  uint32_t shader_storage_index_ = 0;
+  FILE* shader_storage_file_ = nullptr;
+  bool shader_storage_file_flush_needed_ = false;
+  FILE* pipeline_storage_file_ = nullptr;
+  bool pipeline_storage_file_flush_needed_ = false;
+  std::mutex storage_write_request_lock_;
+  std::condition_variable storage_write_request_cond_;
+  // Protected with storage_write_request_lock_, notify_one
+  // storage_write_request_cond_ when set.
+  std::deque<const Shader*> storage_write_shader_queue_;
+  std::deque<PipelineStoredDescription> storage_write_pipeline_queue_;
+  bool storage_write_flush_shaders_ = false;
+  bool storage_write_flush_pipelines_ = false;
+  bool storage_write_thread_shutdown_ = false;
+  std::unique_ptr<xe::threading::Thread> storage_write_thread_;
 };
 
 }  // namespace vulkan

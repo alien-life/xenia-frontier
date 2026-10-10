@@ -11,17 +11,25 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <set>
 #include <utility>
 #include <vector>
 
 #include "third_party/fmt/include/fmt/format.h"
 #include "xenia/base/assert.h"
+#include "xenia/base/byte_order.h"
+#include "xenia/base/clock.h"
+#include "xenia/base/filesystem.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/profiling.h"
+#include "xenia/base/string.h"
+#include "xenia/base/string_buffer.h"
+#include "xenia/base/threading.h"
 #include "xenia/base/xxhash.h"
 #include "xenia/gpu/draw_util.h"
 #include "xenia/gpu/gpu_flags.h"
@@ -90,6 +98,10 @@ void VulkanPipelineCache::Shutdown() {
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
 
+  // XeniaDestiny: stop the storage writer before the shaders it may be writing
+  // are destroyed.
+  ShutdownShaderStorage();
+
   // Destroy all pipelines.
   last_pipeline_ = nullptr;
   for (const auto& pipeline_pair : pipelines_) {
@@ -125,8 +137,14 @@ VulkanShader* VulkanPipelineCache::LoadShader(xenos::ShaderType shader_type,
                                               const uint32_t* host_address,
                                               uint32_t dword_count) {
   // Hash the input memory and lookup the shader.
-  uint64_t data_hash =
-      XXH3_64bits(host_address, dword_count * sizeof(uint32_t));
+  return LoadShader(shader_type, host_address, dword_count,
+                    XXH3_64bits(host_address, dword_count * sizeof(uint32_t)));
+}
+
+VulkanShader* VulkanPipelineCache::LoadShader(xenos::ShaderType shader_type,
+                                              const uint32_t* host_address,
+                                              uint32_t dword_count,
+                                              uint64_t data_hash) {
   auto it = shaders_.find(data_hash);
   if (it != shaders_.end()) {
     // Shader has been previously loaded.
@@ -238,6 +256,7 @@ bool VulkanPipelineCache::EnsureShadersTranslated(
       XELOGE("Failed to translate the vertex shader!");
       return false;
     }
+    StoreShaderIfNeeded(vertex_shader->shader());  // XeniaDestiny
   }
   if (!vertex_shader->is_valid()) {
     // Translation attempted previously, but not valid.
@@ -250,6 +269,7 @@ bool VulkanPipelineCache::EnsureShadersTranslated(
         XELOGE("Failed to translate the pixel shader!");
         return false;
       }
+      StoreShaderIfNeeded(pixel_shader->shader());  // XeniaDestiny
     }
     if (!pixel_shader->is_valid()) {
       // Translation attempted previously, but not valid.
@@ -298,27 +318,58 @@ bool VulkanPipelineCache::ConfigurePipeline(
   }
 
   // Create the pipeline if not the latest and not already existing.
+  // XeniaDestiny: the layout, geometry shader and render pass lookups are in
+  // PrepareCreationArguments, shared with the shader storage loader.
   const PipelineLayoutProvider* pipeline_layout =
-      command_processor_.GetPipelineLayout(
-          pixel_shader
-              ? static_cast<const VulkanShader&>(pixel_shader->shader())
-                    .GetTextureBindingsAfterTranslation()
-                    .size()
-              : 0,
-          pixel_shader
-              ? static_cast<const VulkanShader&>(pixel_shader->shader())
-                    .GetSamplerBindingsAfterTranslation()
-                    .size()
-              : 0,
-          static_cast<const VulkanShader&>(vertex_shader->shader())
-              .GetTextureBindingsAfterTranslation()
-              .size(),
-          static_cast<const VulkanShader&>(vertex_shader->shader())
-              .GetSamplerBindingsAfterTranslation()
-              .size());
+      GetPipelineLayoutForShaders(vertex_shader, pixel_shader);
   if (!pipeline_layout) {
     return false;
   }
+  PipelineCreationArguments creation_arguments;
+  if (!PrepareCreationArguments(description, vertex_shader, pixel_shader,
+                                creation_arguments)) {
+    return false;
+  }
+  auto& pipeline =
+      *pipelines_.emplace(description, Pipeline(pipeline_layout)).first;
+  creation_arguments.pipeline = &pipeline;
+  if (!EnsurePipelineCreated(creation_arguments)) {
+    return false;
+  }
+  StorePipeline(description);  // XeniaDestiny
+  pipeline_out = pipeline.second.pipeline;
+  pipeline_layout_out = pipeline_layout;
+  return true;
+}
+
+// XeniaDestiny: split out of ConfigurePipeline (same lookups) for the shader
+// storage loader.
+const VulkanPipelineCache::PipelineLayoutProvider*
+VulkanPipelineCache::GetPipelineLayoutForShaders(
+    const VulkanShader::VulkanTranslation* vertex_shader,
+    const VulkanShader::VulkanTranslation* pixel_shader) const {
+  return command_processor_.GetPipelineLayout(
+      pixel_shader ? static_cast<const VulkanShader&>(pixel_shader->shader())
+                         .GetTextureBindingsAfterTranslation()
+                         .size()
+                   : 0,
+      pixel_shader ? static_cast<const VulkanShader&>(pixel_shader->shader())
+                         .GetSamplerBindingsAfterTranslation()
+                         .size()
+                   : 0,
+      static_cast<const VulkanShader&>(vertex_shader->shader())
+          .GetTextureBindingsAfterTranslation()
+          .size(),
+      static_cast<const VulkanShader&>(vertex_shader->shader())
+          .GetSamplerBindingsAfterTranslation()
+          .size());
+}
+
+bool VulkanPipelineCache::PrepareCreationArguments(
+    const PipelineDescription& description,
+    const VulkanShader::VulkanTranslation* vertex_shader,
+    const VulkanShader::VulkanTranslation* pixel_shader,
+    PipelineCreationArguments& creation_arguments_out) {
   VkShaderModule geometry_shader = VK_NULL_HANDLE;
   GeometryShaderKey geometry_shader_key;
   // XeniaDestiny: the translated vertex shader outputs gl_CullDistance[1] for
@@ -344,23 +395,16 @@ bool VulkanPipelineCache::ConfigurePipeline(
               RenderTargetCache::Path::kPixelShaderInterlock
           ? render_target_cache_.GetFragmentShaderInterlockRenderPass()
           : render_target_cache_.GetHostRenderTargetsRenderPass(
-                render_pass_key);
+                description.render_pass_key);
   if (render_pass == VK_NULL_HANDLE) {
     return false;
   }
-  PipelineCreationArguments creation_arguments;
-  auto& pipeline =
-      *pipelines_.emplace(description, Pipeline(pipeline_layout)).first;
-  creation_arguments.pipeline = &pipeline;
-  creation_arguments.vertex_shader = vertex_shader;
-  creation_arguments.pixel_shader = pixel_shader;
-  creation_arguments.geometry_shader = geometry_shader;
-  creation_arguments.render_pass = render_pass;
-  if (!EnsurePipelineCreated(creation_arguments)) {
-    return false;
-  }
-  pipeline_out = pipeline.second.pipeline;
-  pipeline_layout_out = pipeline_layout;
+  // Set by the caller once the pipeline is in pipelines_.
+  creation_arguments_out.pipeline = nullptr;
+  creation_arguments_out.vertex_shader = vertex_shader;
+  creation_arguments_out.pixel_shader = pixel_shader;
+  creation_arguments_out.geometry_shader = geometry_shader;
+  creation_arguments_out.render_pass = render_pass;
   return true;
 }
 
@@ -384,6 +428,9 @@ bool VulkanPipelineCache::TranslateAnalyzedShader(
   // common code.
 
   // Set up the texture binding layout.
+  // XeniaDestiny: the shader storage loader translates on several threads, and
+  // the layout map is shared between shaders.
+  std::lock_guard<std::mutex> layouts_lock(layouts_mutex_);
   if (shader.EnterBindingLayoutUserUIDSetup()) {
     // Obtain the unique IDs of the binding layout if there are any texture
     // bindings, for invalidation in the command processor.
@@ -2191,6 +2238,589 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
   }
   creation_arguments.pipeline->second.pipeline = pipeline;
   return true;
+}
+
+// XeniaDestiny: persistent shader / pipeline storage (modeled on the Direct3D
+// 12 PipelineCache's). Runs on the command processor thread, before the title
+// is launched.
+void VulkanPipelineCache::InitializeShaderStorage(
+    const std::filesystem::path& cache_root, uint32_t title_id,
+    bool blocking) {
+  // Always blocking: everything stored is translated and created before
+  // returning (the emulator calls this before launching the title).
+  (void)blocking;
+  ShutdownShaderStorage();
+
+  auto shader_storage_shareable_root = cache_root / "shaders" / "shareable";
+  {
+    std::error_code create_error;
+    std::filesystem::create_directories(shader_storage_shareable_root,
+                                        create_error);
+    if (!std::filesystem::is_directory(shader_storage_shareable_root,
+                                       create_error)) {
+      XELOGE(
+          "XDR: shader storage: failed to create {}, persistent shader storage "
+          "disabled",
+          xe::path_to_utf8(shader_storage_shareable_root));
+      return;
+    }
+  }
+
+  const ui::vulkan::VulkanDevice* const vulkan_device =
+      command_processor_.GetVulkanDevice();
+  bool edram_fragment_shader_interlock =
+      render_target_cache_.GetPath() ==
+      RenderTargetCache::Path::kPixelShaderInterlock;
+
+  uint32_t thread_count =
+      std::max(xe::threading::logical_processor_count(), uint32_t(2)) - 1;
+
+  // Read the pipeline descriptions and collect the shader modifications they
+  // need.
+  std::vector<PipelineStoredDescription> pipeline_stored_descriptions;
+  // <Shader hash, modification bits>.
+  std::set<std::pair<uint64_t, uint64_t>> shader_translations_needed;
+  auto pipeline_storage_file_path =
+      shader_storage_shareable_root /
+      fmt::format("{:08X}.{}.vulkan.xpso", title_id,
+                  edram_fragment_shader_interlock ? "fsi" : "rt");
+  pipeline_storage_file_ =
+      xe::filesystem::OpenFile(pipeline_storage_file_path, "a+b");
+  if (!pipeline_storage_file_) {
+    XELOGE(
+        "XDR: shader storage: failed to open {}, persistent shader storage "
+        "disabled",
+        xe::path_to_utf8(pipeline_storage_file_path));
+    return;
+  }
+  pipeline_storage_file_flush_needed_ = false;
+  struct {
+    uint32_t magic;
+    uint32_t magic_api;
+    uint32_t version;
+    uint32_t modification_version;
+    uint32_t description_size;
+  } pipeline_storage_file_header, pipeline_storage_file_header_expected;
+  // 'XEPS', then 'VKFI' or 'VKRT'.
+  pipeline_storage_file_header_expected.magic = 0x53504558;
+  pipeline_storage_file_header_expected.magic_api =
+      edram_fragment_shader_interlock ? 0x49464B56 : 0x54524B56;
+  pipeline_storage_file_header_expected.version = kPipelineStorageVersion;
+  pipeline_storage_file_header_expected.modification_version =
+      SpirvShaderTranslator::Modification::kVersion;
+  pipeline_storage_file_header_expected.description_size =
+      uint32_t(sizeof(PipelineDescription));
+  size_t pipelines_unsupported = 0;
+  if (fread(&pipeline_storage_file_header, sizeof(pipeline_storage_file_header),
+            1, pipeline_storage_file_) &&
+      !std::memcmp(&pipeline_storage_file_header,
+                   &pipeline_storage_file_header_expected,
+                   sizeof(pipeline_storage_file_header))) {
+    xe::filesystem::Seek(pipeline_storage_file_, 0, SEEK_END);
+    int64_t pipeline_storage_told_end =
+        xe::filesystem::Tell(pipeline_storage_file_);
+    size_t pipeline_storage_told_count =
+        size_t(pipeline_storage_told_end >=
+                       int64_t(sizeof(pipeline_storage_file_header))
+                   ? (uint64_t(pipeline_storage_told_end) -
+                      sizeof(pipeline_storage_file_header)) /
+                         sizeof(PipelineStoredDescription)
+                   : 0);
+    if (pipeline_storage_told_count &&
+        xe::filesystem::Seek(pipeline_storage_file_,
+                             int64_t(sizeof(pipeline_storage_file_header)),
+                             SEEK_SET)) {
+      pipeline_stored_descriptions.resize(pipeline_storage_told_count);
+      pipeline_stored_descriptions.resize(
+          fread(pipeline_stored_descriptions.data(),
+                sizeof(PipelineStoredDescription), pipeline_storage_told_count,
+                pipeline_storage_file_));
+      for (size_t i = 0; i < pipeline_stored_descriptions.size(); ++i) {
+        const PipelineStoredDescription& pipeline_stored_description =
+            pipeline_stored_descriptions[i];
+        // Validate file integrity, stop and truncate the stream if data is
+        // corrupted (for instance, a write cut off by the end of the process).
+        if (pipeline_stored_description.description.GetHash() !=
+            pipeline_stored_description.description_hash) {
+          pipeline_stored_descriptions.resize(i);
+          break;
+        }
+        // Pipelines needing features this device lacks stay in the file (so
+        // it stays shareable between devices), but are not created.
+        if (!ArePipelineRequirementsMet(
+                pipeline_stored_description.description)) {
+          ++pipelines_unsupported;
+          continue;
+        }
+        shader_translations_needed.emplace(
+            pipeline_stored_description.description.vertex_shader_hash,
+            pipeline_stored_description.description.vertex_shader_modification);
+        if (pipeline_stored_description.description.pixel_shader_hash) {
+          shader_translations_needed.emplace(
+              pipeline_stored_description.description.pixel_shader_hash,
+              pipeline_stored_description.description
+                  .pixel_shader_modification);
+        }
+      }
+    }
+  }
+
+  // Read the guest shaders (the same file format as Direct3D 12's).
+  uint64_t shader_storage_initialization_start =
+      xe::Clock::QueryHostTickCount();
+  auto shader_storage_file_path =
+      shader_storage_shareable_root / fmt::format("{:08X}.xsh", title_id);
+  shader_storage_file_ =
+      xe::filesystem::OpenFile(shader_storage_file_path, "a+b");
+  if (!shader_storage_file_) {
+    XELOGE(
+        "XDR: shader storage: failed to open {}, persistent shader storage "
+        "disabled",
+        xe::path_to_utf8(shader_storage_file_path));
+    fclose(pipeline_storage_file_);
+    pipeline_storage_file_ = nullptr;
+    return;
+  }
+  ++shader_storage_index_;
+  shader_storage_file_flush_needed_ = false;
+  struct {
+    uint32_t magic;
+    uint32_t version_swapped;
+  } shader_storage_file_header;
+  // 'XESH'.
+  const uint32_t shader_storage_magic = 0x48534558;
+  size_t shaders_loaded = 0, translations_done = 0, translations_failed = 0;
+  if (fread(&shader_storage_file_header, sizeof(shader_storage_file_header), 1,
+            shader_storage_file_) &&
+      shader_storage_file_header.magic == shader_storage_magic &&
+      xe::byte_swap(shader_storage_file_header.version_swapped) ==
+          ShaderStoredHeader::kVersion) {
+    uint64_t shader_storage_valid_bytes = sizeof(shader_storage_file_header);
+    // Load the shaders written by previous executions until the end of the
+    // file or until a corrupted one is found (shaders_ is only modified on
+    // this thread).
+    std::vector<VulkanShader*> shaders_to_translate;
+    ShaderStoredHeader shader_header;
+    std::vector<uint32_t> ucode_dwords;
+    ucode_dwords.reserve(0xFFFF);
+    while (true) {
+      if (!fread(&shader_header, sizeof(shader_header), 1,
+                 shader_storage_file_)) {
+        break;
+      }
+      size_t ucode_byte_count =
+          shader_header.ucode_dword_count * sizeof(uint32_t);
+      ucode_dwords.resize(shader_header.ucode_dword_count);
+      if (shader_header.ucode_dword_count &&
+          !fread(ucode_dwords.data(), ucode_byte_count, 1,
+                 shader_storage_file_)) {
+        break;
+      }
+      uint64_t ucode_data_hash =
+          XXH3_64bits(ucode_dwords.data(), ucode_byte_count);
+      if (shader_header.ucode_data_hash != ucode_data_hash) {
+        // Validation failed.
+        break;
+      }
+      shader_storage_valid_bytes += sizeof(shader_header) + ucode_byte_count;
+      VulkanShader* shader =
+          LoadShader(shader_header.type, ucode_dwords.data(),
+                     shader_header.ucode_dword_count, ucode_data_hash);
+      if (shader->ucode_storage_index() == shader_storage_index_) {
+        // Appeared twice in this file - translate only once.
+        continue;
+      }
+      // Loaded from the current storage - don't write again.
+      shader->set_ucode_storage_index(shader_storage_index_);
+      shaders_to_translate.push_back(shader);
+    }
+    shaders_loaded = shaders_to_translate.size();
+
+    // Translate the needed modifications of every shader on all cores. Each
+    // shader is handled by one thread; the translator and the disassembly
+    // buffer are per thread.
+    std::atomic<size_t> next_shader_index(0);
+    std::mutex failed_mutex;
+    std::vector<VulkanShader::VulkanTranslation*> failed_translations;
+    std::atomic<size_t> translations_done_atomic(0);
+    auto translation_thread_function = [&]() {
+      SpirvShaderTranslator translator(
+          SpirvShaderTranslator::Features(vulkan_device),
+          render_target_cache_.msaa_2x_attachments_supported(),
+          render_target_cache_.msaa_2x_no_attachments_supported(),
+          edram_fragment_shader_interlock);
+      StringBuffer ucode_disasm_buffer;
+      while (true) {
+        size_t shader_index = next_shader_index.fetch_add(1);
+        if (shader_index >= shaders_to_translate.size()) {
+          return;
+        }
+        VulkanShader* shader = shaders_to_translate[shader_index];
+        uint64_t ucode_data_hash = shader->ucode_data_hash();
+        auto modification_it = shader_translations_needed.lower_bound(
+            std::make_pair(ucode_data_hash, uint64_t(0)));
+        if (modification_it == shader_translations_needed.end() ||
+            modification_it->first != ucode_data_hash) {
+          // Stored, but no stored pipeline uses it (yet).
+          continue;
+        }
+        shader->AnalyzeUcode(ucode_disasm_buffer);
+        for (; modification_it != shader_translations_needed.end() &&
+               modification_it->first == ucode_data_hash;
+             ++modification_it) {
+          auto translation = static_cast<VulkanShader::VulkanTranslation*>(
+              shader->GetOrCreateTranslation(modification_it->second));
+          if (translation->is_translated()) {
+            continue;
+          }
+          if (TranslateAnalyzedShader(translator, *translation)) {
+            translations_done_atomic.fetch_add(1);
+          } else {
+            std::lock_guard<std::mutex> lock(failed_mutex);
+            failed_translations.push_back(translation);
+          }
+        }
+      }
+    };
+    {
+      std::vector<std::unique_ptr<xe::threading::Thread>> threads;
+      size_t threads_needed = std::min(size_t(thread_count),
+                                       shaders_to_translate.size());
+      for (size_t i = 0; i < threads_needed; ++i) {
+        auto thread =
+            xe::threading::Thread::Create({}, translation_thread_function);
+        assert_not_null(thread);
+        thread->set_name("Vulkan Shader Storage");
+        threads.push_back(std::move(thread));
+      }
+      for (auto& thread : threads) {
+        xe::threading::Wait(thread.get(), false);
+      }
+    }
+    translations_done = translations_done_atomic.load();
+    translations_failed = failed_translations.size();
+    // Remove failed translations, so they are retried (and fail visibly) when
+    // the game uses them.
+    for (VulkanShader::VulkanTranslation* translation : failed_translations) {
+      auto& shader = static_cast<VulkanShader&>(translation->shader());
+      shader.DestroyTranslation(translation->modification());
+    }
+    xe::filesystem::TruncateStdioFile(shader_storage_file_,
+                                      shader_storage_valid_bytes);
+  } else {
+    xe::filesystem::TruncateStdioFile(shader_storage_file_, 0);
+    shader_storage_file_header.magic = shader_storage_magic;
+    shader_storage_file_header.version_swapped =
+        xe::byte_swap(ShaderStoredHeader::kVersion);
+    fwrite(&shader_storage_file_header, sizeof(shader_storage_file_header), 1,
+           shader_storage_file_);
+  }
+  uint64_t shader_storage_translation_ms =
+      (xe::Clock::QueryHostTickCount() - shader_storage_initialization_start) *
+      1000 / xe::Clock::QueryHostTickFrequency();
+  XELOGI(
+      "XDR: shader storage: {} shaders loaded, {} translations made, {} failed, "
+      "in {} ms ({} threads)",
+      shaders_loaded, translations_done, translations_failed,
+      shader_storage_translation_ms, thread_count);
+
+  // Create the stored pipelines.
+  if (!pipeline_stored_descriptions.empty()) {
+    uint64_t pipeline_creation_start = xe::Clock::QueryHostTickCount();
+    std::vector<PipelineCreationArguments> pipelines_to_create;
+    pipelines_to_create.reserve(pipeline_stored_descriptions.size());
+    size_t pipelines_skipped = 0;
+    for (const PipelineStoredDescription& pipeline_stored_description :
+         pipeline_stored_descriptions) {
+      const PipelineDescription& description =
+          pipeline_stored_description.description;
+      if (!ArePipelineRequirementsMet(description) ||
+          pipelines_.find(description) != pipelines_.end()) {
+        continue;
+      }
+      auto vertex_shader_it = shaders_.find(description.vertex_shader_hash);
+      if (vertex_shader_it == shaders_.end()) {
+        ++pipelines_skipped;
+        continue;
+      }
+      auto vertex_shader = static_cast<VulkanShader::VulkanTranslation*>(
+          vertex_shader_it->second->GetTranslation(
+              description.vertex_shader_modification));
+      if (!vertex_shader || !vertex_shader->is_translated() ||
+          !vertex_shader->is_valid()) {
+        ++pipelines_skipped;
+        continue;
+      }
+      VulkanShader::VulkanTranslation* pixel_shader = nullptr;
+      if (description.pixel_shader_hash) {
+        auto pixel_shader_it = shaders_.find(description.pixel_shader_hash);
+        if (pixel_shader_it == shaders_.end()) {
+          ++pipelines_skipped;
+          continue;
+        }
+        pixel_shader = static_cast<VulkanShader::VulkanTranslation*>(
+            pixel_shader_it->second->GetTranslation(
+                description.pixel_shader_modification));
+        if (!pixel_shader || !pixel_shader->is_translated() ||
+            !pixel_shader->is_valid()) {
+          ++pipelines_skipped;
+          continue;
+        }
+      }
+      const PipelineLayoutProvider* pipeline_layout =
+          GetPipelineLayoutForShaders(vertex_shader, pixel_shader);
+      PipelineCreationArguments creation_arguments;
+      if (!pipeline_layout ||
+          !PrepareCreationArguments(description, vertex_shader, pixel_shader,
+                                    creation_arguments)) {
+        ++pipelines_skipped;
+        continue;
+      }
+      creation_arguments.pipeline =
+          &*pipelines_.emplace(description, Pipeline(pipeline_layout)).first;
+      pipelines_to_create.push_back(creation_arguments);
+    }
+    // EnsurePipelineCreated only writes the pipeline handle of its own entry,
+    // and pipelines_ isn't modified while the threads run.
+    std::atomic<size_t> next_pipeline_index(0);
+    auto creation_thread_function = [&]() {
+      while (true) {
+        size_t pipeline_index = next_pipeline_index.fetch_add(1);
+        if (pipeline_index >= pipelines_to_create.size()) {
+          return;
+        }
+        EnsurePipelineCreated(pipelines_to_create[pipeline_index]);
+      }
+    };
+    {
+      std::vector<std::unique_ptr<xe::threading::Thread>> threads;
+      size_t threads_needed =
+          std::min(size_t(thread_count), pipelines_to_create.size());
+      for (size_t i = 0; i < threads_needed; ++i) {
+        auto thread =
+            xe::threading::Thread::Create({}, creation_thread_function);
+        assert_not_null(thread);
+        thread->set_name("Vulkan Pipeline Storage");
+        threads.push_back(std::move(thread));
+      }
+      for (auto& thread : threads) {
+        xe::threading::Wait(thread.get(), false);
+      }
+    }
+    // Drop the entries that failed, so ConfigurePipeline retries them instead
+    // of returning a null pipeline.
+    size_t pipelines_failed = 0;
+    for (const PipelineCreationArguments& creation_arguments :
+         pipelines_to_create) {
+      if (creation_arguments.pipeline->second.pipeline == VK_NULL_HANDLE) {
+        // Copy - the key must not be a reference into the erased node.
+        PipelineDescription failed_description(
+            creation_arguments.pipeline->first);
+        pipelines_.erase(failed_description);
+        ++pipelines_failed;
+      }
+    }
+    XELOGI(
+        "XDR: shader storage: {} pipelines created, {} failed, {} skipped, {} "
+        "unsupported by the device, in {} ms ({} threads)",
+        pipelines_to_create.size() - pipelines_failed, pipelines_failed,
+        pipelines_skipped, pipelines_unsupported,
+        (xe::Clock::QueryHostTickCount() - pipeline_creation_start) * 1000 /
+            xe::Clock::QueryHostTickFrequency(),
+        thread_count);
+    // If any pipeline descriptions were corrupted (or the whole file has excess
+    // bytes in the end), truncate to the last valid pipeline description.
+    xe::filesystem::TruncateStdioFile(
+        pipeline_storage_file_,
+        uint64_t(sizeof(pipeline_storage_file_header) +
+                 sizeof(PipelineStoredDescription) *
+                     pipeline_stored_descriptions.size()));
+  } else {
+    xe::filesystem::TruncateStdioFile(pipeline_storage_file_, 0);
+    fwrite(&pipeline_storage_file_header_expected,
+           sizeof(pipeline_storage_file_header_expected), 1,
+           pipeline_storage_file_);
+  }
+
+  shader_storage_cache_root_ = cache_root;
+  shader_storage_title_id_ = title_id;
+
+  // Start the storage writing thread.
+  storage_write_flush_shaders_ = false;
+  storage_write_flush_pipelines_ = false;
+  storage_write_thread_shutdown_ = false;
+  storage_write_thread_ =
+      xe::threading::Thread::Create({}, [this]() { StorageWriteThread(); });
+  assert_not_null(storage_write_thread_);
+  storage_write_thread_->set_name("Vulkan Storage writer");
+}
+
+void VulkanPipelineCache::ShutdownShaderStorage() {
+  if (storage_write_thread_) {
+    {
+      std::lock_guard<std::mutex> lock(storage_write_request_lock_);
+      storage_write_thread_shutdown_ = true;
+    }
+    storage_write_request_cond_.notify_all();
+    xe::threading::Wait(storage_write_thread_.get(), false);
+    storage_write_thread_.reset();
+  }
+  storage_write_shader_queue_.clear();
+  storage_write_pipeline_queue_.clear();
+
+  if (pipeline_storage_file_) {
+    fclose(pipeline_storage_file_);
+    pipeline_storage_file_ = nullptr;
+    pipeline_storage_file_flush_needed_ = false;
+  }
+
+  if (shader_storage_file_) {
+    fclose(shader_storage_file_);
+    shader_storage_file_ = nullptr;
+    shader_storage_file_flush_needed_ = false;
+  }
+
+  shader_storage_cache_root_.clear();
+  shader_storage_title_id_ = 0;
+}
+
+void VulkanPipelineCache::EndSubmission() {
+  if (shader_storage_file_flush_needed_ ||
+      pipeline_storage_file_flush_needed_) {
+    {
+      std::lock_guard<std::mutex> lock(storage_write_request_lock_);
+      if (shader_storage_file_flush_needed_) {
+        storage_write_flush_shaders_ = true;
+      }
+      if (pipeline_storage_file_flush_needed_) {
+        storage_write_flush_pipelines_ = true;
+      }
+    }
+    storage_write_request_cond_.notify_one();
+    shader_storage_file_flush_needed_ = false;
+    pipeline_storage_file_flush_needed_ = false;
+  }
+}
+
+void VulkanPipelineCache::StoreShaderIfNeeded(Shader& shader) {
+  if (!shader_storage_file_ ||
+      shader.ucode_storage_index() == shader_storage_index_) {
+    return;
+  }
+  shader.set_ucode_storage_index(shader_storage_index_);
+  assert_not_null(storage_write_thread_);
+  shader_storage_file_flush_needed_ = true;
+  {
+    std::lock_guard<std::mutex> lock(storage_write_request_lock_);
+    storage_write_shader_queue_.push_back(&shader);
+  }
+  storage_write_request_cond_.notify_all();
+}
+
+void VulkanPipelineCache::StorePipeline(
+    const PipelineDescription& description) {
+  if (!pipeline_storage_file_) {
+    return;
+  }
+  assert_not_null(storage_write_thread_);
+  pipeline_storage_file_flush_needed_ = true;
+  {
+    std::lock_guard<std::mutex> lock(storage_write_request_lock_);
+    PipelineStoredDescription& stored_description =
+        storage_write_pipeline_queue_.emplace_back();
+    stored_description.description_hash = description.GetHash();
+    std::memcpy(&stored_description.description, &description,
+                sizeof(description));
+  }
+  storage_write_request_cond_.notify_all();
+}
+
+void VulkanPipelineCache::StorageWriteThread() {
+  ShaderStoredHeader shader_header;
+  // Don't leak anything in unused bits.
+  std::memset(&shader_header, 0, sizeof(shader_header));
+
+  std::vector<uint32_t> ucode_guest_endian;
+  ucode_guest_endian.reserve(0xFFFF);
+
+  bool flush_shaders = false;
+  bool flush_pipelines = false;
+
+  while (true) {
+    if (flush_shaders) {
+      flush_shaders = false;
+      assert_not_null(shader_storage_file_);
+      fflush(shader_storage_file_);
+    }
+    if (flush_pipelines) {
+      flush_pipelines = false;
+      assert_not_null(pipeline_storage_file_);
+      fflush(pipeline_storage_file_);
+    }
+
+    const Shader* shader = nullptr;
+    PipelineStoredDescription pipeline_description;
+    bool write_pipeline = false;
+    {
+      std::unique_lock<std::mutex> lock(storage_write_request_lock_);
+      if (storage_write_thread_shutdown_) {
+        // Write what is still queued before the files are closed.
+        if (storage_write_shader_queue_.empty() &&
+            storage_write_pipeline_queue_.empty()) {
+          fflush(shader_storage_file_);
+          fflush(pipeline_storage_file_);
+          return;
+        }
+      }
+      if (!storage_write_shader_queue_.empty()) {
+        shader = storage_write_shader_queue_.front();
+        storage_write_shader_queue_.pop_front();
+      } else if (storage_write_flush_shaders_) {
+        storage_write_flush_shaders_ = false;
+        flush_shaders = true;
+      }
+      if (!storage_write_pipeline_queue_.empty()) {
+        std::memcpy(&pipeline_description,
+                    &storage_write_pipeline_queue_.front(),
+                    sizeof(pipeline_description));
+        storage_write_pipeline_queue_.pop_front();
+        write_pipeline = true;
+      } else if (storage_write_flush_pipelines_) {
+        storage_write_flush_pipelines_ = false;
+        flush_pipelines = true;
+      }
+      if (!shader && !write_pipeline) {
+        if (!flush_shaders && !flush_pipelines) {
+          storage_write_request_cond_.wait(lock);
+        }
+        continue;
+      }
+    }
+
+    if (shader) {
+      shader_header.ucode_data_hash = shader->ucode_data_hash();
+      shader_header.ucode_dword_count = shader->ucode_dword_count();
+      shader_header.type = shader->type();
+      assert_not_null(shader_storage_file_);
+      fwrite(&shader_header, sizeof(shader_header), 1, shader_storage_file_);
+      if (shader_header.ucode_dword_count) {
+        ucode_guest_endian.resize(shader_header.ucode_dword_count);
+        // Need to swap because the hash is calculated for the shader with guest
+        // endianness.
+        xe::copy_and_swap(ucode_guest_endian.data(), shader->ucode_dwords(),
+                          shader_header.ucode_dword_count);
+        fwrite(ucode_guest_endian.data(),
+               shader_header.ucode_dword_count * sizeof(uint32_t), 1,
+               shader_storage_file_);
+      }
+    }
+
+    if (write_pipeline) {
+      assert_not_null(pipeline_storage_file_);
+      fwrite(&pipeline_description, sizeof(pipeline_description), 1,
+             pipeline_storage_file_);
+    }
+  }
 }
 
 }  // namespace vulkan

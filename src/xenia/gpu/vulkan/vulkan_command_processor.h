@@ -139,6 +139,10 @@ class VulkanCommandProcessor : public CommandProcessor {
 
   void ClearCaches() override;
 
+  // XeniaDestiny: persistent shader / pipeline storage (VulkanPipelineCache).
+  void InitializeShaderStorage(const std::filesystem::path& cache_root,
+                               uint32_t title_id, bool blocking) override;
+
   void TracePlaybackWroteMemory(uint32_t base_ptr, uint32_t length) override;
 
   void RestoreEdramSnapshot(const void* snapshot) override;
@@ -536,6 +540,10 @@ class VulkanCommandProcessor : public CommandProcessor {
   void* xdr_rbk_ring_mapping_ = nullptr;
   uint64_t xdr_rbk_ring_head_ = 0;  // monotonic bytes allocated
   uint64_t xdr_rbk_ring_tail_ = 0;  // monotonic bytes released
+  // XeniaDestiny: frame hitch log (IssueSwap).
+  uint64_t xdr_last_swap_ticks_ = 0;
+  uint64_t xdr_swap_count_ = 0;
+  uint32_t xdr_hitch_lines_ = 0;
   struct XdrRbkPending {
     uint64_t submission;
     uint64_t ring_offset;  // monotonic

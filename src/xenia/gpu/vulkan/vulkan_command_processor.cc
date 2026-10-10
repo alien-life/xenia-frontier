@@ -22,6 +22,7 @@
 
 #include "xenia/base/assert.h"
 #include "xenia/base/byte_order.h"
+#include "xenia/base/clock.h"  // XeniaDestiny: frame hitch log
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/profiling.h"
@@ -313,6 +314,12 @@ VulkanCommandProcessor::~VulkanCommandProcessor() = default;
 void VulkanCommandProcessor::ClearCaches() {
   CommandProcessor::ClearCaches();
   cache_clear_requested_ = true;
+}
+
+void VulkanCommandProcessor::InitializeShaderStorage(
+    const std::filesystem::path& cache_root, uint32_t title_id, bool blocking) {
+  CommandProcessor::InitializeShaderStorage(cache_root, title_id, blocking);
+  pipeline_cache_->InitializeShaderStorage(cache_root, title_id, blocking);
 }
 
 void VulkanCommandProcessor::TracePlaybackWroteMemory(uint32_t base_ptr,
@@ -1488,6 +1495,23 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
                                        uint32_t frontbuffer_width,
                                        uint32_t frontbuffer_height) {
   SCOPE_profile_cpu_f("gpu");
+
+  // XeniaDestiny: frame hitch log - a guest swap 50 ms or more after the
+  // previous one (30 fps = 33.3 ms) logs its gap, capped at 5000 lines. The
+  // measure for first-use stalls (shader / pipeline storage, FINDINGS X110).
+  {
+    uint64_t xdr_swap_ticks = Clock::QueryHostTickCount();
+    ++xdr_swap_count_;
+    if (xdr_last_swap_ticks_) {
+      uint64_t xdr_gap_ms = (xdr_swap_ticks - xdr_last_swap_ticks_) * 1000 /
+                            Clock::QueryHostTickFrequency();
+      if (xdr_gap_ms >= 50 && xdr_hitch_lines_ < 5000) {
+        ++xdr_hitch_lines_;
+        XELOGI("XDR: hitch {} ms before swap {}", xdr_gap_ms, xdr_swap_count_);
+      }
+    }
+    xdr_last_swap_ticks_ = xdr_swap_ticks;
+  }
 
   // XeniaDestiny: deliver finished query results and resolve readbacks.
   XdrVizHarvest();
@@ -3938,6 +3962,9 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
     EndRenderPass();
 
     render_target_cache_->EndSubmission();
+
+    // XeniaDestiny: flush the shader / pipeline storage files written to.
+    pipeline_cache_->EndSubmission();
 
     primitive_processor_->EndSubmission();
 
