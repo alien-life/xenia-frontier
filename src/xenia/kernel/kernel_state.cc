@@ -30,6 +30,7 @@
 #include "xenia/kernel/xnotifylistener.h"
 #include "xenia/kernel/xobject.h"
 #include "xenia/kernel/xthread.h"
+#include "xenia/xdr_patch.h"  // XeniaDestiny (P10)
 
 namespace xe {
 namespace kernel {
@@ -303,6 +304,8 @@ object_ref<XThread> KernelState::LaunchModule(object_ref<UserModule> module) {
       heap->Protect(it->first, 4, it->second);
     }
   }
+  // XeniaDestiny (P10): patch files (XDR_PATCH_FILES): boot patches now, world / manual patches at the game loop's safe point.
+  xdr_patch::ApplyBoot(emulator());
 
   // Create a thread to run in.
   // We start suspended so we can run the debugger prep.

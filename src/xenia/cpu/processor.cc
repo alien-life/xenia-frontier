@@ -9,6 +9,8 @@
 
 #include "xenia/cpu/processor.h"
 
+#include <algorithm>
+
 #include "xenia/base/assert.h"
 #include "xenia/base/atomic.h"
 #include "xenia/base/byte_order.h"
@@ -222,6 +224,25 @@ Function* Processor::QueryFunction(uint32_t address) {
 
 std::vector<Function*> Processor::FindFunctionsWithAddress(uint32_t address) {
   return entry_table_.FindWithAddress(address);
+}
+
+size_t Processor::XdrInvalidateCode(uint32_t address, uint32_t length) {
+  std::vector<GuestFunction*> fns;
+  for (uint32_t a = address & ~3u; a < address + length; a += 4) {
+    for (Function* f : entry_table_.FindWithAddress(a)) {
+      if (!f->is_guest()) continue;
+      auto* gf = static_cast<GuestFunction*>(f);
+      if (std::find(fns.begin(), fns.end(), gf) == fns.end()) fns.push_back(gf);
+    }
+  }
+  for (GuestFunction* gf : fns) {
+    uint32_t fa = gf->address();
+    if (gf->module()) gf->module()->XdrForgetFunction(fa);
+    entry_table_.XdrForget(fa);
+    backend_->XdrInvalidateFunction(gf);
+    XELOGI("XDR: patch: function {:08X}-{:08X} invalidated (will be translated again)", fa, gf->end_address());
+  }
+  return fns.size();
 }
 
 Function* Processor::ResolveFunction(uint32_t address) {

@@ -74,6 +74,12 @@ class X64CodeCache : public CodeCache {
                       void*& code_write_address_out);
   uint32_t PlaceData(const void* data, size_t length);
 
+  // XeniaDestiny (P10): make the translated function at `guest_address` (machine code at `machine_code`, an execute address) hand
+  // every later call back to the resolve thunk, so the function is translated again from the current guest memory. Resets the
+  // indirection slot to the default and overwrites the old code's first 8 bytes (16-byte aligned) with `jmp rel32` to a stub
+  // `mov ebx, guest_address; mov eax, [rbx]; jmp rax`. Threads already inside the old code finish it.
+  void XdrRedirect(uint32_t guest_address, uint8_t* machine_code);
+
   GuestFunction* LookupFunction(uint64_t host_pc) override;
 
  protected:

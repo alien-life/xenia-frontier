@@ -15,6 +15,7 @@
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xam/xam_private.h"
 #include "xenia/xbox.h"
+#include "xenia/xdr_patch.h"  // XeniaDestiny (P10): patch applier poll
 #include "xenia/xdr_xcall.h"  // XeniaDestiny: xcall safe point
 
 namespace xe {
@@ -90,6 +91,7 @@ DECLARE_XAM_EXPORT1(XamInputGetCapabilitiesEx, kInput, kSketchy);
 dword_result_t XamInputGetState_entry(dword_t user_index, dword_t flags,
                                       pointer_t<X_INPUT_STATE> input_state) {
   xdr_xcall::SafePoint();  // XeniaDestiny: xcall safe point (job #0 = the game loop)
+  xdr_patch::SafePoint();  // XeniaDestiny (P10): patch applier poll (inert unless XDR_PATCH_FILES is set)
   // Games call this with a NULL state ptr, probably as a query.
 
   if ((flags & 0xFF) && (flags & XINPUT_FLAG_GAMEPAD) == 0) {

@@ -101,6 +101,14 @@ Symbol::Status Module::DeclareSymbol(Symbol::Type type, uint32_t address,
   return status;
 }
 
+bool Module::XdrForgetFunction(uint32_t address) {
+  auto global_lock = global_critical_region_.Acquire();
+  auto it = map_.find(address);
+  if (it == map_.end() || it->second->type() != Symbol::Type::kFunction) return false;
+  map_.erase(it);
+  return true;
+}
+
 Symbol::Status Module::DeclareFunction(uint32_t address,
                                        Function** out_function) {
   Symbol* symbol;

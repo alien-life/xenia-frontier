@@ -335,6 +335,27 @@ uint32_t X64CodeCache::PlaceData(const void* data, size_t length) {
   return uint32_t(uintptr_t(data_address));
 }
 
+void X64CodeCache::XdrRedirect(uint32_t guest_address, uint8_t* machine_code) {
+  if (!indirection_table_base_ || !machine_code || (uintptr_t(machine_code) & 7)) {
+    return;
+  }
+  AddIndirection(guest_address, indirection_default_value_);
+  // stub: mov ebx, imm32 ; mov eax, [rbx] ; jmp rax ; int3 padding
+  uint8_t stub[16] = {0xBB, uint8_t(guest_address), uint8_t(guest_address >> 8), uint8_t(guest_address >> 16),
+                      uint8_t(guest_address >> 24), 0x8B, 0x03, 0xFF, 0xE0, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC};
+  uint32_t stub_write = PlaceData(stub, sizeof(stub));
+  uint32_t stub_exec = uint32_t(uintptr_t(generated_code_execute_base_) + (uintptr_t(stub_write) - uintptr_t(generated_code_write_base_)));
+  uint8_t* code_write = generated_code_write_base_ + (machine_code - generated_code_execute_base_);
+  int32_t rel = int32_t(stub_exec) - int32_t(uint32_t(uintptr_t(machine_code)) + 5);
+  uint8_t head[8];
+  std::memcpy(head, code_write, 8);
+  head[0] = 0xE9;
+  std::memcpy(head + 1, &rel, 4);
+  uint64_t word;
+  std::memcpy(&word, head, 8);
+  __atomic_store_n(reinterpret_cast<uint64_t*>(code_write), word, __ATOMIC_RELEASE);
+}
+
 GuestFunction* X64CodeCache::LookupFunction(uint64_t host_pc) {
   uint32_t key = uint32_t(host_pc - kGeneratedCodeExecuteBase);
   void* fn_entry = std::bsearch(

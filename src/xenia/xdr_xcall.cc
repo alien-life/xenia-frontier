@@ -302,6 +302,11 @@ void OnSafePoint() {
   }
 }
 
+bool OnGameLoopThread() {
+  kernel::XThread* t = kernel::XThread::GetCurrentThreadOrNull();
+  return t && IsSafeThread(nullptr, t);
+}
+
 void NoteThreadName(uint32_t handle, const std::string& name) {
   const std::string& p = NamePrefix();
   bool v = name.compare(0, p.size(), p) == 0;

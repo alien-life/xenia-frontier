@@ -53,6 +53,10 @@ class Module {
 
   bool ReadMap(const char* file_name);
 
+  // XeniaDestiny (P10): drop the function symbol at `address` from the lookup map so DeclareFunction creates a new one. The old
+  // Function stays owned by list_ (it may still be executing).
+  bool XdrForgetFunction(uint32_t address);
+
  protected:
   virtual std::unique_ptr<Function> CreateFunction(uint32_t address) = 0;
 

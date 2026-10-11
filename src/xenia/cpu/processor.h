@@ -112,6 +112,11 @@ class Processor {
   Function* QueryFunction(uint32_t address);
   std::vector<Function*> FindFunctionsWithAddress(uint32_t address);
 
+  // XeniaDestiny (P10): after the guest bytes in [address, address + length) changed, forget every translated function that
+  // covers them so the next call translates the new bytes. Returns how many functions were invalidated. Development feature
+  // (XDR_PATCH_JIT=1): a thread currently inside the old code finishes it.
+  size_t XdrInvalidateCode(uint32_t address, uint32_t length);
+
   Function* LookupFunction(uint32_t address);
   Function* LookupFunction(Module* module, uint32_t address);
   Function* ResolveFunction(uint32_t address);

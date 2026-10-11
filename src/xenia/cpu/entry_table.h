@@ -44,6 +44,10 @@ class EntryTable {
 
   std::vector<Function*> FindWithAddress(uint32_t address);
 
+  // XeniaDestiny (P10): forget the entry for `address` so the next ResolveFunction translates it again. The Entry and the
+  // old Function are leaked on purpose: threads may still be running the old machine code.
+  bool XdrForget(uint32_t address);
+
  private:
   xe::global_critical_region global_critical_region_;
   // TODO(benvanik): replace with a better data structure.

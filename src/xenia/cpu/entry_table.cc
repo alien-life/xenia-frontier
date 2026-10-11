@@ -73,6 +73,14 @@ Entry::Status EntryTable::GetOrCreate(uint32_t address, Entry** out_entry) {
   return status;
 }
 
+bool EntryTable::XdrForget(uint32_t address) {
+  auto global_lock = global_critical_region_.Acquire();
+  auto it = map_.find(address);
+  if (it == map_.end()) return false;
+  map_.erase(it);
+  return true;
+}
+
 std::vector<Function*> EntryTable::FindWithAddress(uint32_t address) {
   auto global_lock = global_critical_region_.Acquire();
   std::vector<Function*> fns;

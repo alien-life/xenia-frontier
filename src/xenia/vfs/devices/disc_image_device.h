@@ -71,6 +71,8 @@ class DiscImageDevice : public Device {
   Error ReadAllEntries(ParseState* state, const uint8_t* root_buffer);
   bool ReadEntry(ParseState* state, const uint8_t* buffer,
                  uint16_t entry_ordinal, DiscImageEntry* parent);
+  // XeniaDestiny (P10): XDR_CONTENT_OVERLAY=<dir> (research/impl/p10/READY_OVERLAY.md)
+  void ApplyContentOverlay();
 };
 
 }  // namespace vfs

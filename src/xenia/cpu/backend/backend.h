@@ -60,6 +60,9 @@ class Backend {
   virtual uint64_t CalculateNextHostInstruction(ThreadDebugInfo* thread_info,
                                                 uint64_t current_pc) = 0;
 
+  // XeniaDestiny (P10): make calls to this already-translated function re-translate it (see Processor::XdrInvalidateCode).
+  virtual void XdrInvalidateFunction(GuestFunction* function) {}
+
   virtual void InstallBreakpoint(Breakpoint* breakpoint) {}
   virtual void InstallBreakpoint(Breakpoint* breakpoint, Function* fn) {}
   virtual void UninstallBreakpoint(Breakpoint* breakpoint) {}

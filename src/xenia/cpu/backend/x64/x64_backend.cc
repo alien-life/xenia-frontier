@@ -155,6 +155,14 @@ void X64Backend::CommitExecutableRange(uint32_t guest_low,
   code_cache_->CommitExecutableRange(guest_low, guest_high);
 }
 
+void X64Backend::XdrInvalidateFunction(GuestFunction* function) {
+  // XeniaDestiny (P10)
+  auto fn = static_cast<X64Function*>(function);
+  if (fn && fn->machine_code()) {
+    code_cache_->XdrRedirect(fn->address(), fn->machine_code());
+  }
+}
+
 std::unique_ptr<Assembler> X64Backend::CreateAssembler() {
   return std::make_unique<X64Assembler>(this);
 }

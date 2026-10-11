@@ -32,6 +32,9 @@ inline void SafePoint() {
   }
 }
 
+// XeniaDestiny (P10): true on the game loop's safe-point thread (the one whose name starts with "job #0/"); works with or
+// without the xcall channel.
+bool OnGameLoopThread();
 // Called by XThread::set_name with the name it just built (a private copy).
 void NoteThreadName(uint32_t handle, const std::string& name);
 // Called by xdr_pine when the PINE server starts. Allocates the scratch area.
