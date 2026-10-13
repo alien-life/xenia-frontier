@@ -73,6 +73,10 @@ XdrGpuState& XdrGpu() {
     if (const char* e = std::getenv("XDR_VTX_KILL")) {
       s.vtx_kill = uint32_t(std::strtoul(e, nullptr, 0));
     }
+    // XeniaDestiny: GFX-V vsdiag (hex vertex shader hash, 0 = off).
+    if (const char* e = std::getenv("XDR_VSDIAG")) {
+      s.vs_diag = std::strtoull(e, nullptr, 16);
+    }
     return s;
   }();
   return state;
@@ -84,6 +88,9 @@ void XdrGpuOnSwap() {
   XdrGpuState& g = XdrGpu();
   ++g.frame;
   g.draw_index = 0;  // XeniaDestiny: draw bisection
+  if (g.draw_map_frames) {  // XeniaDestiny: drawmap=<frames> countdown (GFX-V)
+    --g.draw_map_frames;
+  }
   if (g.diag_frames_left) {
     if (--g.diag_frames_left == 0) {
       XELOGI("XDR: framediag end at frame {}", g.frame);
@@ -114,6 +121,16 @@ void XdrGpuOnSwap() {
       if (FILE* f = std::fopen(ctl_path.c_str(), "r")) {
         char line[256];
         while (std::fgets(line, sizeof(line), f)) {
+          // XeniaDestiny: vsdiag=<hex hash> (GFX-V); a 64-bit hash does not fit %lli.
+          char vkey[16], vval[40];
+          if (std::sscanf(line, " %15[a-z_] = %39s", vkey, vval) == 2 &&
+              std::strcmp(vkey, "vsdiag") == 0) {
+            g.vs_diag = std::strtoull(vval, nullptr, 16);
+            g.vs_diag_draws = 0;
+            XELOGI("XDR: gpu ctl vsdiag {:016X} at frame {}", g.vs_diag,
+                   g.frame);
+            continue;
+          }
           char key[64];
           long long value;
           if (std::sscanf(line, " %63[a-z_] = %lli", key, &value) != 2) {
@@ -146,6 +163,9 @@ void XdrGpuOnSwap() {
             g.vtx_diag = uint32_t(value);
           } else if (k == "vtxkill") {
             g.vtx_kill = uint32_t(value);
+          } else if (k == "drawmap") {
+            g.draw_map_frames = uint32_t(value);
+            g.draw_map_lines = 0;
           }
         }
         std::fclose(f);

@@ -84,6 +84,17 @@ struct XdrGpuState {
   //              Default 1 (engineer, 2026-10-07: guest semantics; the
   //              geometry shader key carries the cull distance too).
   uint32_t ps_depth = 1, vtx_clamp = 1, vtx_diag = 0, vtx_kill = 1;
+  // XeniaDestiny: GFX-V vsdiag (2026-10-13). ctl key vsdiag=<vertex shader
+  // ucode hash, hex> (0 = off, the default; env XDR_VSDIAG at boot). For the
+  // draws of that vertex shader, the first 48 after each set (vs_diag_draws
+  // counts them): vertex and texture fetch constants, the float constants,
+  // and for float16 vertex-shader textures the count of exponent-31 texels.
+  // Costs one compare per draw while off. Logs `XDR: vsdiag`.
+  uint64_t vs_diag = 0;
+  uint32_t vs_diag_draws = 0;
+  // XeniaDestiny: GFX-V drawmap=<frames> (ctl key): a line per draw of the next
+  // frames (draw index, vertex / pixel shader hash), capped at 2000 lines.
+  uint32_t draw_map_frames = 0, draw_map_lines = 0;
   uint64_t frame = 0;
   // Counters since the last periodic stats line.
   uint64_t viz_begin = 0, survey_draws = 0, survey_killed = 0,

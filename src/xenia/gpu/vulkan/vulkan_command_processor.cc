@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <chrono>  // XeniaDestiny
+#include <cmath>  // XeniaDestiny: GFX-V vsdiag (ldexp, fabs)
 #include <cstdio>  // XeniaDestiny
 #include <cstdlib>  // XeniaDestiny
 #include <array>
@@ -260,6 +261,166 @@ void XdrVertexDiag(const RegisterFile& regs, const Memory& memory,
         indexed ? (ib32 ? "i32" : "i16") : "auto", reset ? 1 : 0, raw_min,
         raw_max, offset, eff_min, eff_max, vgt_min, vgt_max, outside, ffff,
         detail);
+  }
+}
+
+// XeniaDestiny: GFX-V vsdiag (2026-10-13). ctl key vsdiag=<vertex shader hash, hex> (XdrGpuState::vs_diag). For the draws of that
+// vertex shader (the first 48 after each set): the vertex fetch constants with their attributes and the first words of the vertex
+// data, the texture fetch constants of the vertex and pixel shaders, the float constants (the ones the shader reads, as ranges, and
+// the named ones c84 c85 c88-c95 c254 c255), and for the vertex shader's float16 textures a CPU count of the texels with the
+// exponent 31 (Xenos extended range; the host reads it as Inf / NaN) over the first 8 draws, at most 32 MB a texture.
+// Off (vs_diag 0): one compare per draw in IssueDraw.
+// Xenos float16: exponent 31 is an ordinary, larger value (no Inf / NaN).
+float XdrVsDiagHalf(uint16_t h) {
+  float sign = (h & 0x8000) ? -1.0f : 1.0f;
+  int e = (h >> 10) & 31;
+  uint32_t m = h & 1023;
+  if (e == 0) {
+    return sign * std::ldexp(float(m), -24);
+  }
+  return sign * std::ldexp(float(m + 1024), e - 25);
+}
+
+void XdrVsDiagTexture(const char* tag, uint32_t slot,
+                      const xenos::xe_gpu_texture_fetch_t& f,
+                      const Memory& memory, bool scan) {
+  uint32_t format = uint32_t(f.format);
+  uint32_t w = f.size_2d.width + 1, h = f.size_2d.height + 1;
+  uint32_t base = uint32_t(f.base_address) << 12;
+  XELOGI(
+      "XDR: vsdiag {} slot {} dwords {:08X} {:08X} {:08X} {:08X} {:08X} {:08X} "
+      "format {} dim {} base {:08X} size {}x{} pitch {}px tiled {} numfmt {} "
+      "sign {},{},{},{} clamp {},{},{} exp_adjust {} swizzle {:03X} mips {}..{} "
+      "endian {} lod_bias {} stacked {}",
+      tag, slot, f.dword_0, f.dword_1, f.dword_2, f.dword_3, f.dword_4,
+      f.dword_5, format, uint32_t(f.dimension), base, w, h,
+      uint32_t(f.pitch) * 32, uint32_t(f.tiled), uint32_t(f.num_format),
+      uint32_t(f.sign_x), uint32_t(f.sign_y), uint32_t(f.sign_z),
+      uint32_t(f.sign_w), uint32_t(f.clamp_x), uint32_t(f.clamp_y),
+      uint32_t(f.clamp_z), int32_t(f.exp_adjust), uint32_t(f.swizzle),
+      uint32_t(f.mip_min_level), uint32_t(f.mip_max_level),
+      uint32_t(f.endianness), int32_t(f.lod_bias), uint32_t(f.stacked));
+  // 30 k_16_FLOAT, 31 k_16_16_FLOAT, 32 k_16_16_16_16_FLOAT (TextureFormat).
+  if (!scan || (format != 30 && format != 31 && format != 32) || base == 0 ||
+      base >= 0x20000000u) {
+    return;
+  }
+  uint32_t bpt = format == 30 ? 2 : (format == 31 ? 4 : 8);
+  uint64_t pw = ((w + 31) / 32) * 32, ph = ((h + 31) / 32) * 32;
+  uint64_t bytes = std::max(pw * ph * bpt, uint64_t(f.pitch) * 32 * bpt * ph);
+  bytes = std::min<uint64_t>(bytes, uint64_t(32) << 20);
+  const uint8_t* p = memory.TranslatePhysical<const uint8_t*>(base);
+  uint64_t halves = 0, e31 = 0, e31_inf = 0, e31_nan = 0;
+  float fin_max = 0.0f;
+  for (uint64_t i = 0; i + 4 <= bytes; i += 4) {
+    uint32_t raw;
+    std::memcpy(&raw, p + i, 4);
+    uint32_t d = xenos::GpuSwap(raw, f.endianness);
+    for (uint32_t k = 0; k < 2; ++k) {
+      uint16_t hv = uint16_t(d >> (16 * k));
+      ++halves;
+      if (((hv >> 10) & 31) == 31) {
+        ++e31;
+        if ((hv & 1023) == 0) {
+          ++e31_inf;
+        } else {
+          ++e31_nan;
+        }
+      }
+      fin_max = std::max(fin_max, std::fabs(XdrVsDiagHalf(hv)));
+    }
+  }
+  XELOGI(
+      "XDR: vsdiag {} slot {} f16 scan base {:08X} bytes {} halves {} exp31 {} "
+      "(mantissa 0 {} nonzero {}) finite_max {:g}",
+      tag, slot, base, bytes, halves, e31, e31_inf, e31_nan, fin_max);
+}
+
+void XdrVsDiag(const RegisterFile& regs, const Memory& memory,
+               const Shader& vs, const Shader* ps, uint32_t draw, uint64_t frame,
+               uint32_t index_count, xenos::PrimitiveType prim) {
+  XdrGpuState& xg = XdrGpu();
+  if (xg.vs_diag_draws >= 48) {
+    return;
+  }
+  bool scan = xg.vs_diag_draws < 8;
+  ++xg.vs_diag_draws;
+  XELOGI(
+      "XDR: vsdiag draw {} frame {} vs {:016X} ps {:016X} prim {} n {} scan {}",
+      draw, frame, vs.ucode_data_hash(), ps ? ps->ucode_data_hash() : 0,
+      uint32_t(prim), index_count, scan ? 1 : 0);
+  for (const Shader::VertexBinding& vb : vs.vertex_bindings()) {
+    xenos::xe_gpu_vertex_fetch_t vf = regs.GetVertexFetch(vb.fetch_constant);
+    std::string attrs;
+    for (const Shader::VertexBinding::Attribute& a : vb.attributes) {
+      const ParsedVertexFetchInstruction::Attributes& at =
+          a.fetch_instr.attributes;
+      attrs += fmt::format(" [fmt {} off {} stride {} exp_adj {} rf {}]",
+                           uint32_t(at.data_format), at.offset, at.stride,
+                           at.exp_adjust, uint32_t(at.signed_rf_mode));
+    }
+    XELOGI(
+        "XDR: vsdiag vfetch slot {} dwords {:08X} {:08X} type {} addr {:08X} "
+        "size {} words endian {} stride {} words attrs{}",
+        vb.fetch_constant, vf.dword_0, vf.dword_1, uint32_t(vf.type),
+        uint32_t(vf.address) << 2, uint32_t(vf.size), uint32_t(vf.endian),
+        vb.stride_words, attrs);
+    if (vf.size && vf.address) {
+      const uint8_t* p = memory.TranslatePhysical<const uint8_t*>(
+          uint32_t(vf.address) << 2);
+      std::string first;
+      for (uint32_t i = 0; i < 8 && i < uint32_t(vf.size); ++i) {
+        uint32_t raw;
+        std::memcpy(&raw, p + 4 * i, 4);
+        first += fmt::format(" {:08X}", xenos::GpuSwap(raw, vf.endian));
+      }
+      XELOGI("XDR: vsdiag vfetch slot {} first words{}", vb.fetch_constant,
+             first);
+    }
+  }
+  for (const Shader::TextureBinding& tb : vs.texture_bindings()) {
+    XdrVsDiagTexture("vtex", tb.fetch_constant,
+                     regs.GetTextureFetch(tb.fetch_constant), memory, scan);
+  }
+  if (ps) {
+    for (const Shader::TextureBinding& tb : ps->texture_bindings()) {
+      XdrVsDiagTexture("ptex", tb.fetch_constant,
+                       regs.GetTextureFetch(tb.fetch_constant), memory, false);
+    }
+  }
+  const Shader::ConstantRegisterMap& cm = vs.constant_register_map();
+  auto used = [&cm](uint32_t c) {
+    return c < 256 && ((cm.float_bitmap[c >> 6] >> (c & 63)) & 1) != 0;
+  };
+  std::string ranges;
+  uint32_t n_used = 0;
+  int run_lo = -1, run_hi = -1;
+  for (int c = 0; c <= 256; ++c) {
+    if (c < 256 && used(c)) {
+      ++n_used;
+      if (run_lo < 0) {
+        run_lo = c;
+      }
+      run_hi = c;
+    } else if (run_lo >= 0) {
+      ranges += run_hi > run_lo ? fmt::format(" {}-{}", run_lo, run_hi)
+                                : fmt::format(" {}", run_lo);
+      run_lo = -1;
+    }
+  }
+  XELOGI("XDR: vsdiag consts read {} dynamic {} ranges{}", n_used,
+         cm.float_dynamic_addressing ? 1 : 0, ranges);
+  for (uint32_t c : {84u, 85u, 88u, 89u, 90u, 91u, 92u, 93u, 94u, 95u, 254u,
+                     255u}) {
+    uint32_t r = XE_GPU_REG_SHADER_CONSTANT_000_X + c * 4;
+    XELOGI(
+        "XDR: vsdiag const c{} read {} value ({:g}, {:g}, {:g}, {:g}) raw "
+        "{:08X} {:08X} {:08X} {:08X}",
+        c, used(c) ? 1 : 0, xe::memory::Reinterpret<float>(regs[r]),
+        xe::memory::Reinterpret<float>(regs[r + 1]),
+        xe::memory::Reinterpret<float>(regs[r + 2]),
+        xe::memory::Reinterpret<float>(regs[r + 3]), regs[r], regs[r + 1],
+        regs[r + 2], regs[r + 3]);
   }
 }
 }  // namespace
@@ -2565,13 +2726,30 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
     // XeniaDestiny: draw bisection (xdr_gpu.ctl skipa / skipb / skipps).
     XdrGpuState& xg = XdrGpu();
     uint32_t xi = xg.draw_index++;
-    if ((xg.skip_to && xi >= xg.skip_from && xi < xg.skip_to) ||
+    bool xdr_skip =
+        (xg.skip_to && xi >= xg.skip_from && xi < xg.skip_to) ||
         (xg.skip_ps && active_pixel_shader() &&
-         (active_pixel_shader()->ucode_data_hash() & 0xFFFFFFFF) == xg.skip_ps)) {  // low 32 bits
+         (active_pixel_shader()->ucode_data_hash() & 0xFFFFFFFF) == xg.skip_ps);  // low 32 bits
+    // XeniaDestiny: GFX-V drawmap=<frames> (ctl key): one line per draw of the
+    // next frame(s), capped at 2000 lines per set: the draw index, its vertex
+    // and pixel shader hashes and whether the bisection skips it.
+    if (xg.draw_map_frames && xg.draw_map_lines < 2000) {
+      ++xg.draw_map_lines;
+      XELOGI("XDR: drawmap frame {} i {} vs {:016X} ps {:016X} prim {} n {} skip {}",
+             xg.frame, xi, vertex_shader->ucode_data_hash(),
+             active_pixel_shader() ? active_pixel_shader()->ucode_data_hash() : 0,
+             uint32_t(prim_type), index_count, xdr_skip ? 1 : 0);
+    }
+    if (xdr_skip) {
       return true;
     }
   }
   pipeline_cache_->AnalyzeShaderUcode(*vertex_shader);
+  if (XdrGpu().vs_diag && vertex_shader->ucode_data_hash() == XdrGpu().vs_diag) {
+    // XeniaDestiny: GFX-V vsdiag (ctl vsdiag=<hash>; off = one compare).
+    XdrVsDiag(regs, *memory_, *vertex_shader, active_pixel_shader(),
+              XdrGpu().draw_index - 1, XdrGpu().frame, index_count, prim_type);
+  }
   {
     // XeniaDestiny: diagnostics - log one burst of draw state ~25 s after the
     // first draw (black-screen investigation), capped.
