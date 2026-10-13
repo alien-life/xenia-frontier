@@ -360,6 +360,10 @@ class SpirvShaderTranslator : public ShaderTranslator {
     bool signed_zero_inf_nan_preserve_float32;
     bool denorm_flush_to_zero_float32;
     bool rounding_mode_rte_float32;
+    // XeniaDestiny: GFX-V (2026-10-13). Vertex shaders round towards zero (env
+    // XDR_VS_RTZ, default 1) when the device supports it: see
+    // SpirvShaderTranslator::CompleteTranslation.
+    bool rounding_mode_rtz_float32;
 
     bool fragment_shader_sample_interlock;
 
