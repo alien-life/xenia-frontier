@@ -422,6 +422,21 @@ void XdrVsDiag(const RegisterFile& regs, const Memory& memory,
         xe::memory::Reinterpret<float>(regs[r + 3]), regs[r], regs[r + 1],
         regs[r + 2], regs[r + 3]);
   }
+  // XeniaDestiny: vsdiag_c=<lo>-<hi> (PT2-D round 3): every float constant in the range.
+  if (XdrGpu().vs_diag_c_on) {
+    for (uint32_t c = XdrGpu().vs_diag_c_lo;
+         c <= XdrGpu().vs_diag_c_hi && c < 256; ++c) {
+      uint32_t r = XE_GPU_REG_SHADER_CONSTANT_000_X + c * 4;
+      XELOGI(
+          "XDR: vsdiag range c{} used {} value ({:g}, {:g}, {:g}, {:g}) raw "
+          "{:08X} {:08X} {:08X} {:08X}",
+          c, used(c) ? 1 : 0, xe::memory::Reinterpret<float>(regs[r]),
+          xe::memory::Reinterpret<float>(regs[r + 1]),
+          xe::memory::Reinterpret<float>(regs[r + 2]),
+          xe::memory::Reinterpret<float>(regs[r + 3]), regs[r], regs[r + 1],
+          regs[r + 2], regs[r + 3]);
+    }
+  }
 }
 }  // namespace
 

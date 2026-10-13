@@ -8,6 +8,7 @@
  */
 
 #include "xenia/cpu/processor.h"
+#include "xenia/cpu/xdr_wwatch.h"
 
 #include <algorithm>
 
@@ -85,7 +86,10 @@ class BuiltinModule : public Module {
 };
 
 Processor::Processor(xe::Memory* memory, ExportResolver* export_resolver)
-    : memory_(memory), export_resolver_(export_resolver) {}
+    : memory_(memory), export_resolver_(export_resolver) {
+  // XeniaDestiny: write watch (round 3); off until the GPU ctl key wwatch= is set.
+  xdr_wwatch::SetProcessor(this, memory);
+}
 
 Processor::~Processor() {
   {

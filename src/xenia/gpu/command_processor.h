@@ -92,6 +92,13 @@ struct XdrGpuState {
   // Costs one compare per draw while off. Logs `XDR: vsdiag`.
   uint64_t vs_diag = 0;
   uint32_t vs_diag_draws = 0;
+  // XeniaDestiny: vsdiag_c=<lo>-<hi> (PT2-D round 3): with vsdiag set, every float
+  // constant in the range is printed for those draws (used or not).
+  bool vs_diag_c_on = false;
+  uint32_t vs_diag_c_lo = 0, vs_diag_c_hi = 0;
+  // XeniaDestiny: wwatch=<guest addr>[,<len>] arms the write watch (cpu/xdr_wwatch.h);
+  // wwatch_n=<max hits> caps it.
+  uint32_t wwatch_max = 64;
   // XeniaDestiny: GFX-V drawmap=<frames> (ctl key): a line per draw of the next
   // frames (draw index, vertex / pixel shader hash), capped at 2000 lines.
   uint32_t draw_map_frames = 0, draw_map_lines = 0;

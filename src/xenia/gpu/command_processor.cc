@@ -7,6 +7,7 @@
  ******************************************************************************
  */
 
+#include "xenia/cpu/xdr_wwatch.h"
 #include "xenia/gpu/command_processor.h"
 
 #include <algorithm>
@@ -114,6 +115,7 @@ void XdrGpuOnSwap() {
            g.vtx_kill, g.vtx_diag, ctl_path);
   }
   if (!ctl_path.empty() && (g.frame % 15) == 0) {
+    cpu::xdr_wwatch::Poll();  // XeniaDestiny: write-watch hits (round 3)
     struct stat st;
     if (::stat(ctl_path.c_str(), &st) == 0 &&
         int64_t(st.st_mtime) * 1000000000 + st.st_mtim.tv_nsec != ctl_mtime) {
@@ -122,6 +124,38 @@ void XdrGpuOnSwap() {
         char line[256];
         while (std::fgets(line, sizeof(line), f)) {
           // XeniaDestiny: vsdiag=<hex hash> (GFX-V); a 64-bit hash does not fit %lli.
+          // XeniaDestiny: round-3 keys (write watch, vsdiag constant range).
+          char xkey[32], xval[80];
+          if (std::sscanf(line, " %31[a-z_0-9] = %79s", xkey, xval) == 2) {
+            if (std::strcmp(xkey, "wwatch") == 0) {
+              char* end = nullptr;
+              uint32_t addr = uint32_t(std::strtoul(xval, &end, 16));
+              uint32_t len = 4;
+              if (end && *end == ',') {
+                len = uint32_t(std::strtoul(end + 1, nullptr, 0));
+              }
+              cpu::xdr_wwatch::Control(addr, len, g.wwatch_max);
+              continue;
+            }
+            if (std::strcmp(xkey, "wwatch_n") == 0) {
+              g.wwatch_max = uint32_t(std::strtoul(xval, nullptr, 0));
+              continue;
+            }
+            if (std::strcmp(xkey, "vsdiag_c") == 0) {
+              uint32_t lo = 0, hi = 0;
+              if (std::sscanf(xval, "%u-%u", &lo, &hi) == 2 && lo <= hi &&
+                  hi < 256) {
+                g.vs_diag_c_on = true;
+                g.vs_diag_c_lo = lo;
+                g.vs_diag_c_hi = hi;
+              } else {
+                g.vs_diag_c_on = false;
+              }
+              XELOGI("XDR: gpu ctl vsdiag_c on {} range {}-{}", g.vs_diag_c_on,
+                     g.vs_diag_c_lo, g.vs_diag_c_hi);
+              continue;
+            }
+          }
           char vkey[16], vval[40];
           if (std::sscanf(line, " %15[a-z_] = %39s", vkey, vval) == 2 &&
               std::strcmp(vkey, "vsdiag") == 0) {

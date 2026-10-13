@@ -224,6 +224,11 @@ class ExceptionHandler {
   // Handlers are called in the order they are installed.
   static void Install(Handler fn, void* data);
 
+  // XeniaDestiny: installs a handler at the FRONT of the chain (called before the
+  // handlers installed earlier; the write watch needs this, the emulator's own
+  // handler would take guest-code faults first). POSIX; Windows appends.
+  static void InstallFirst(Handler fn, void* data);
+
   // Uninstalls a previously-installed exception handler.
   static void Uninstall(Handler fn, void* data);
 };
