@@ -9,6 +9,7 @@
 
 #include "xenia/cpu/backend/x64/x64_code_cache.h"
 
+#include <atomic>  // XeniaDestiny
 #include <cstdlib>
 #include <cstring>
 
@@ -353,7 +354,14 @@ void X64CodeCache::XdrRedirect(uint32_t guest_address, uint8_t* machine_code) {
   std::memcpy(head + 1, &rel, 4);
   uint64_t word;
   std::memcpy(&word, head, 8);
+#if XE_COMPILER_MSVC
+  // XeniaDestiny (Windows port): a single 8-byte store after a compiler barrier (x86-64 stores are
+  // release-ordered), as __atomic_store_n(..., __ATOMIC_RELEASE) gives on GCC / Clang.
+  std::atomic_signal_fence(std::memory_order_release);
+  *reinterpret_cast<volatile uint64_t*>(code_write) = word;
+#else
   __atomic_store_n(reinterpret_cast<uint64_t*>(code_write), word, __ATOMIC_RELEASE);
+#endif
 }
 
 GuestFunction* X64CodeCache::LookupFunction(uint64_t host_pc) {

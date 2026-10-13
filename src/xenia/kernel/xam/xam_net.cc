@@ -1007,7 +1007,7 @@ int_result_t NetDll_shutdown_entry(dword_t caller, dword_t socket_handle,
     uint32_t error_code = WSAGetLastError();
     XThread::SetLastError(error_code);
 #else
-    XThread::SetLastError(xdr::ErrnoToWsa(errno));  // XeniaDestiny
+    XThread::SetLastError(xdr::LastWsaError());  // XeniaDestiny
 #endif
   }
   return ret;
@@ -1027,7 +1027,7 @@ dword_result_t NetDll_setsockopt_entry(dword_t caller, dword_t socket_handle,
 
   X_STATUS status = socket->SetOption(level, optname, optval_ptr, optlen);
   if (XFAILED(status)) {
-    XThread::SetLastError(xdr::ErrnoToWsa(errno));  // XeniaDestiny
+    XThread::SetLastError(xdr::LastWsaError());  // XeniaDestiny
   }
   return XSUCCEEDED(status) ? 0 : -1;
 }
@@ -1045,7 +1045,7 @@ dword_result_t NetDll_ioctlsocket_entry(dword_t caller, dword_t socket_handle,
 
   X_STATUS status = socket->IOControl(cmd, arg_ptr);
   if (XFAILED(status)) {
-    XThread::SetLastError(xdr::ErrnoToWsa(errno));  // XeniaDestiny
+    XThread::SetLastError(xdr::LastWsaError());  // XeniaDestiny
     return -1;
   }
 
@@ -1068,7 +1068,7 @@ dword_result_t NetDll_bind_entry(dword_t caller, dword_t socket_handle,
   N_XSOCKADDR_IN native_name(name);
   X_STATUS status = socket->Bind(&native_name, namelen);
   if (XFAILED(status)) {
-    XThread::SetLastError(xdr::ErrnoToWsa(errno));  // XeniaDestiny
+    XThread::SetLastError(xdr::LastWsaError());  // XeniaDestiny
     return -1;
   }
 
@@ -1091,7 +1091,7 @@ dword_result_t NetDll_connect_entry(dword_t caller, dword_t socket_handle,
   X_STATUS status = socket->Connect(&native_name, namelen);
   if (XFAILED(status)) {
     // XeniaDestiny: WSAEWOULDBLOCK for a pending non-blocking connect, etc.
-    XThread::SetLastError(xdr::ErrnoToWsa(errno, true));
+    XThread::SetLastError(xdr::LastWsaError(true));
     return -1;
   }
 
@@ -1111,7 +1111,7 @@ dword_result_t NetDll_listen_entry(dword_t caller, dword_t socket_handle,
 
   X_STATUS status = socket->Listen(backlog);
   if (XFAILED(status)) {
-    XThread::SetLastError(xdr::ErrnoToWsa(errno));  // XeniaDestiny
+    XThread::SetLastError(xdr::LastWsaError());  // XeniaDestiny
     return -1;
   }
 
@@ -1146,7 +1146,7 @@ dword_result_t NetDll_accept_entry(dword_t caller, dword_t socket_handle,
 
     return new_socket->handle();
   } else {
-    XThread::SetLastError(xdr::ErrnoToWsa(errno));  // XeniaDestiny
+    XThread::SetLastError(xdr::LastWsaError());  // XeniaDestiny
     return -1;
   }
 }
@@ -1268,7 +1268,7 @@ int_result_t NetDll_select_entry(int_t caller, int_t nfds,
 
   // TODO(gibbed): modify ret to be what's actually copied to the guest fd_sets?
   if (ret < 0) {
-    XThread::SetLastError(xdr::ErrnoToWsa(errno));  // XeniaDestiny
+    XThread::SetLastError(xdr::LastWsaError());  // XeniaDestiny
   }
   return ret;
 }
@@ -1287,7 +1287,7 @@ dword_result_t NetDll_recv_entry(dword_t caller, dword_t socket_handle,
 
   int ret = socket->Recv(buf_ptr, buf_len, flags);
   if (ret < 0) {
-    XThread::SetLastError(xdr::ErrnoToWsa(errno));  // XeniaDestiny
+    XThread::SetLastError(xdr::LastWsaError());  // XeniaDestiny
   }
   return ret;
 }
@@ -1330,7 +1330,7 @@ dword_result_t NetDll_recvfrom_entry(dword_t caller, dword_t socket_handle,
     uint32_t error_code = WSAGetLastError();
     XThread::SetLastError(error_code);
 #else
-    XThread::SetLastError(xdr::ErrnoToWsa(errno));  // XeniaDestiny
+    XThread::SetLastError(xdr::LastWsaError());  // XeniaDestiny
 #endif
   }
 
@@ -1351,7 +1351,7 @@ dword_result_t NetDll_send_entry(dword_t caller, dword_t socket_handle,
 
   int ret = socket->Send(buf_ptr, buf_len, flags);
   if (ret < 0) {
-    XThread::SetLastError(xdr::ErrnoToWsa(errno));  // XeniaDestiny
+    XThread::SetLastError(xdr::LastWsaError());  // XeniaDestiny
   }
   return ret;
 }
@@ -1378,7 +1378,7 @@ dword_result_t NetDll_sendto_entry(dword_t caller, dword_t socket_handle,
   int ret = socket->SendTo(buf_ptr, buf_len, flags,
                            to_ptr ? &native_to : nullptr, to_len);
   if (ret < 0) {
-    XThread::SetLastError(xdr::ErrnoToWsa(errno));
+    XThread::SetLastError(xdr::LastWsaError());
   }
   return ret;
 }
@@ -1550,7 +1550,7 @@ dword_result_t NetDll_WSASend_entry(dword_t caller, dword_t socket_handle,
   }
   int ret = socket->Send(data.data(), static_cast<uint32_t>(data.size()), flags);
   if (ret < 0) {
-    XThread::SetLastError(xdr::ErrnoToWsa(errno));
+    XThread::SetLastError(xdr::LastWsaError());
     return -1;
   }
   if (num_bytes_sent) {

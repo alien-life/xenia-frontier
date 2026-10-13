@@ -6,6 +6,7 @@
 
 #include "xenia/kernel/xam/xdr_net.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +19,13 @@
 #include "xenia/kernel/xam/sre_wire.h"
 #include "xenia/kernel/xam/xdr_mp.h"
 
+#if XE_PLATFORM_WIN32
+#include "xenia/base/platform_win.h"
+#include <WS2tcpip.h>
+#include <WinSock2.h>
+#include <cerrno>
+#endif
+
 #if XE_PLATFORM_LINUX
 #include <arpa/inet.h>
 #include <errno.h>
@@ -25,6 +33,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #endif
 
@@ -216,8 +225,105 @@ bool StubUdpAddr(void* out) {
   return true;
 }
 
-int FunnelTcpConnect(int fd, uint32_t orig_ip, uint16_t orig_port,
-                     const std::string& host, int sock_id) {
+#if XE_PLATFORM_WIN32
+int SockErr() { return WSAGetLastError(); }
+void SetSockErr(int e) { WSASetLastError(e); }
+uint32_t LastWsaError(bool) { return static_cast<uint32_t>(WSAGetLastError()); }
+bool SockErrInterrupted(int e) { return e == WSAEINTR; }
+bool SockErrWouldBlock(int e) { return e == WSAEWOULDBLOCK; }
+bool SockErrTimedOut(int e) { return e == WSAEWOULDBLOCK || e == WSAETIMEDOUT; }
+int64_t SockSend(SockFd fd, const void* data, size_t len) {
+  int n = send(static_cast<SOCKET>(fd), static_cast<const char*>(data),
+               static_cast<int>(std::min<size_t>(len, 0x7FFFFFFF)), 0);
+  return n == SOCKET_ERROR ? -1 : n;
+}
+int64_t SockRecv(SockFd fd, void* data, size_t len) {
+  int n = recv(static_cast<SOCKET>(fd), static_cast<char*>(data),
+               static_cast<int>(std::min<size_t>(len, 0x7FFFFFFF)), 0);
+  return n == SOCKET_ERROR ? -1 : n;
+}
+int SockSetRecvTimeout(SockFd fd, int seconds) {
+  DWORD ms = static_cast<DWORD>(seconds) * 1000;
+  return setsockopt(static_cast<SOCKET>(fd), SOL_SOCKET, SO_RCVTIMEO,
+                    reinterpret_cast<const char*>(&ms), sizeof(ms));
+}
+int SockClose(SockFd fd) { return closesocket(static_cast<SOCKET>(fd)); }
+
+int FunnelTcpConnect(uint64_t fd64, bool nonblocking, uint32_t orig_ip,
+                     uint16_t orig_port, const std::string& host, int sock_id) {
+  const auto& c = Config();
+  SOCKET fd = static_cast<SOCKET>(fd64);
+  sockaddr_in sa;
+  std::memset(&sa, 0, sizeof(sa));
+  sa.sin_family = AF_INET;
+  sa.sin_port = htons(c.tcp_port);
+  sa.sin_addr.s_addr = htonl(ParseIp(c.stub_addr, 0x7F000001));
+  u_long mode = 0;
+  if (nonblocking) ioctlsocket(fd, FIONBIO, &mode);
+  int ret = connect(fd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa));
+  int err = ret == SOCKET_ERROR ? WSAGetLastError() : 0;
+  if (!err) {
+    unsigned char ip[4] = {static_cast<unsigned char>(orig_ip >> 24),
+                           static_cast<unsigned char>(orig_ip >> 16),
+                           static_cast<unsigned char>(orig_ip >> 8),
+                           static_cast<unsigned char>(orig_ip)};
+    std::string pre =
+        server_re::wire::tcp_preamble(ip, orig_port, host, sock_id);
+    size_t off = 0;
+    while (off < pre.size()) {
+      int64_t n = SockSend(fd, pre.data() + off, pre.size() - off);
+      if (n <= 0) {
+        err = n < 0 ? WSAGetLastError() : WSAECONNRESET;
+        break;
+      }
+      off += static_cast<size_t>(n);
+    }
+  }
+  mode = 1;
+  if (nonblocking) ioctlsocket(fd, FIONBIO, &mode);
+  return err;
+}
+
+SockFd FunnelTcpOpen(uint32_t orig_ip, uint16_t orig_port,
+                     const std::string& host, int id, int* err_out) {
+  SOCKET fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  if (fd == INVALID_SOCKET) {
+    if (err_out) *err_out = WSAGetLastError();
+    return kNoSock;
+  }
+  BOOL one = TRUE;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one),
+             sizeof(one));
+  int err = FunnelTcpConnect(fd, false, orig_ip, orig_port, host, id);
+  if (err) {
+    closesocket(fd);
+    if (err_out) *err_out = err;
+    return kNoSock;
+  }
+  return static_cast<SockFd>(fd);
+}
+#else
+int SockErr() { return errno; }
+void SetSockErr(int e) { errno = e; }
+uint32_t LastWsaError(bool in_connect) { return ErrnoToWsa(errno, in_connect); }
+bool SockErrInterrupted(int e) { return e == EINTR; }
+bool SockErrWouldBlock(int e) { return e == EAGAIN; }
+bool SockErrTimedOut(int e) { return e == EAGAIN || e == ETIMEDOUT; }
+int64_t SockSend(SockFd fd, const void* data, size_t len) {
+  return send(fd, data, len, MSG_NOSIGNAL);
+}
+int64_t SockRecv(SockFd fd, void* data, size_t len) {
+  return recv(fd, data, len, 0);
+}
+int SockSetRecvTimeout(SockFd fd, int seconds) {
+  timeval tv{seconds, 0};
+  return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+}
+int SockClose(SockFd fd) { return close(fd); }
+
+int FunnelTcpConnect(uint64_t fd64, bool /*nonblocking*/, uint32_t orig_ip,
+                     uint16_t orig_port, const std::string& host, int sock_id) {
+  int fd = static_cast<int>(fd64);
   const auto& c = Config();
   sockaddr_in sa;
   std::memset(&sa, 0, sizeof(sa));
@@ -249,19 +355,24 @@ int FunnelTcpConnect(int fd, uint32_t orig_ip, uint16_t orig_port,
   return err;
 }
 
-int FunnelTcpOpen(uint32_t orig_ip, uint16_t orig_port, const std::string& host,
-                  int id) {
+SockFd FunnelTcpOpen(uint32_t orig_ip, uint16_t orig_port,
+                     const std::string& host, int id, int* err_out) {
   int fd = socket(AF_INET, SOCK_STREAM, 0);
-  if (fd < 0) return -errno;
+  if (fd < 0) {
+    if (err_out) *err_out = errno;
+    return kNoSock;
+  }
   int one = 1;
   setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-  int err = FunnelTcpConnect(fd, orig_ip, orig_port, host, id);
+  int err = FunnelTcpConnect(fd, false, orig_ip, orig_port, host, id);
   if (err) {
     close(fd);
-    return -err;
+    if (err_out) *err_out = err;
+    return kNoSock;
   }
   return fd;
 }
+#endif
 
 void ApplyPokes(uint8_t* (*translate)(void* ctx, uint32_t addr), void* ctx) {
   const std::string& spec = Config().pokes;
@@ -317,7 +428,9 @@ uint32_t ErrnoToWsa(int e, bool in_connect) {
     case ENOBUFS: return 10055;
     case EISCONN: return 10056;
     case ENOTCONN: return 10057;
+#ifdef ESHUTDOWN
     case ESHUTDOWN: return 10058;
+#endif
     case ETIMEDOUT: return 10060;
     case ECONNREFUSED: return 10061;
     case EHOSTUNREACH: return 10065;

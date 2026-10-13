@@ -40,6 +40,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+
+#include "xenia/base/platform.h"
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -90,11 +92,34 @@ void RegisterIpName(uint32_t ip, const std::string& name);
 std::string IpToString(uint32_t ip);
 
 bool ShouldFunnel(uint32_t ip);
+// Host sockets on both platforms (Windows port, PLAN_RELEASE R1): a Linux fd or a Winsock SOCKET. The
+// helpers read and set errno on Linux and the thread's WSA error on Windows, so callers need no
+// platform branches.
+#if XE_PLATFORM_WIN32
+using SockFd = std::uintptr_t;  // SOCKET
+#else
+using SockFd = int;
+#endif
+inline constexpr SockFd kNoSock = static_cast<SockFd>(-1);  // -1 / INVALID_SOCKET
+int SockErr();                                   // errno / WSAGetLastError()
+void SetSockErr(int e);                          // errno = e / WSASetLastError(e)
+uint32_t LastWsaError(bool in_connect = false);  // the guest's WSA code for SockErr()
+bool SockErrInterrupted(int e);                  // EINTR / WSAEINTR
+bool SockErrWouldBlock(int e);                   // EAGAIN / WSAEWOULDBLOCK
+bool SockErrTimedOut(int e);  // EAGAIN, ETIMEDOUT / WSAEWOULDBLOCK, WSAETIMEDOUT
+int64_t SockSend(SockFd fd, const void* data, size_t len);  // never raises SIGPIPE
+int64_t SockRecv(SockFd fd, void* data, size_t len);
+int SockSetRecvTimeout(SockFd fd, int seconds);
+int SockClose(SockFd fd);
+
 // Connects fd to the stub's TCP port with the fd temporarily in blocking mode and writes the SRE1
-// preamble; the fd's flags are restored. Returns 0 or an errno value.
-int FunnelTcpConnect(int fd, uint32_t orig_ip, uint16_t orig_port, const std::string& host, int sock_id);
-// New blocking TCP socket to the stub with the preamble written. Returns fd >= 0, or -errno.
-int FunnelTcpOpen(uint32_t orig_ip, uint16_t orig_port, const std::string& host, int id);
+// preamble; the fd's mode is restored. nonblocking: its mode now (XSocket::nonblocking_; Windows
+// cannot read it back, Linux reads the flags). Returns 0 or an error (errno / WSA code).
+int FunnelTcpConnect(uint64_t fd, bool nonblocking, uint32_t orig_ip, uint16_t orig_port,
+                     const std::string& host, int sock_id);
+// New blocking TCP socket to the stub with the preamble written, or kNoSock (the error in *err).
+SockFd FunnelTcpOpen(uint32_t orig_ip, uint16_t orig_port, const std::string& host, int id,
+                     int* err = nullptr);
 // Fills a sockaddr_in for the stub's UDP port (returns false when stub mode is off).
 bool StubUdpAddr(void* sockaddr_in_out);
 

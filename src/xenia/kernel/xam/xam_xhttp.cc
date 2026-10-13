@@ -85,7 +85,7 @@ struct HttpObj {
   std::string verb, path;
   uint32_t callback = 0;
   uint32_t context = 0;
-  int fd = -1;
+  xdr::SockFd fd = xdr::kNoSock;
   uint32_t scratch = 0;  // 16 guest bytes: +0 bytes written, +8 async result
   std::string url;
   std::vector<uint8_t> sent_body;
@@ -141,12 +141,12 @@ void QueueError(HttpObj& r, uint32_t api, uint32_t error) {
       .Emit();
 }
 
-bool SendAll(int fd, const void* data, size_t len) {
+bool SendAll(xdr::SockFd fd, const void* data, size_t len) {
   auto* p = static_cast<const uint8_t*>(data);
   while (len) {
-    ssize_t n = send(fd, p, len, MSG_NOSIGNAL);
+    int64_t n = xdr::SockSend(fd, p, len);
     if (n <= 0) {
-      if (n < 0 && errno == EINTR) continue;
+      if (n < 0 && xdr::SockErrInterrupted(xdr::SockErr())) continue;
       return false;
     }
     p += n;
@@ -170,17 +170,16 @@ const std::string* FindHeader(const HttpObj& r, const std::string& name) {
 
 // Reads one HTTP response from r.fd. Returns 0 or a WinHTTP error.
 uint32_t ReadResponse(HttpObj& r) {
-  timeval tv{30, 0};
-  setsockopt(r.fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  xdr::SockSetRecvTimeout(r.fd, 30);
   std::string buf;
   char tmp[8192];
   size_t hdr_end = std::string::npos;
   while ((hdr_end = buf.find("\r\n\r\n")) == std::string::npos) {
-    ssize_t n = recv(r.fd, tmp, sizeof(tmp), 0);
-    if (n < 0 && errno == EINTR) continue;
+    int64_t n = xdr::SockRecv(r.fd, tmp, sizeof(tmp));
+    int e = n < 0 ? xdr::SockErr() : 0;
+    if (n < 0 && xdr::SockErrInterrupted(e)) continue;
     if (n <= 0) {
-      return (n < 0 && (errno == EAGAIN || errno == ETIMEDOUT)) ? kErrTimeout
-                                                                : kErrConnection;
+      return (n < 0 && xdr::SockErrTimedOut(e)) ? kErrTimeout : kErrConnection;
     }
     buf.append(tmp, static_cast<size_t>(n));
     if (buf.size() > (1u << 20)) return kErrInvalidResponse;
@@ -212,10 +211,10 @@ uint32_t ReadResponse(HttpObj& r) {
   const std::string* te = FindHeader(r, "Transfer-Encoding");
   const std::string* cl = FindHeader(r, "Content-Length");
   auto read_more = [&]() -> bool {
-    ssize_t n;
+    int64_t n;
     do {
-      n = recv(r.fd, tmp, sizeof(tmp), 0);
-    } while (n < 0 && errno == EINTR);
+      n = xdr::SockRecv(r.fd, tmp, sizeof(tmp));
+    } while (n < 0 && xdr::SockErrInterrupted(xdr::SockErr()));
     if (n <= 0) return false;
     r.body.insert(r.body.end(), tmp, tmp + n);
     return true;
@@ -427,18 +426,19 @@ dword_result_t NetDll_XHttpSendRequest_entry(dword_t caller, dword_t handle,
     QueueError(*r, 5, kErrConnection);  // API_SEND_REQUEST
     return 1;
   }
-  if (r->fd >= 0) {
-    close(r->fd);
-    r->fd = -1;
+  if (r->fd != xdr::kNoSock) {
+    xdr::SockClose(r->fd);
+    r->fd = xdr::kNoSock;
   }
   std::vector<uint8_t> opt_copy(r->sent_body);
   lock.unlock();  // connect + send outside the lock
-  int fd = xdr::FunnelTcpOpen(xdr::FakeIpForHost(r->host), r->port, r->host,
-                              static_cast<int>(r->handle & 0xFFFF));
-  bool ok = fd >= 0 && SendAll(fd, req.data(), req.size()) &&
+  xdr::SockFd fd =
+      xdr::FunnelTcpOpen(xdr::FakeIpForHost(r->host), r->port, r->host,
+                         static_cast<int>(r->handle & 0xFFFF));
+  bool ok = fd != xdr::kNoSock && SendAll(fd, req.data(), req.size()) &&
             (opt_copy.empty() || SendAll(fd, opt_copy.data(), opt_copy.size()));
   lock.lock();
-  if (fd >= 0) r->fd = fd;
+  if (fd != xdr::kNoSock) r->fd = fd;
   if (!ok) {
     QueueError(*r, 5, kErrConnection);
     return 1;
@@ -453,7 +453,7 @@ dword_result_t NetDll_XHttpWriteData_entry(dword_t caller, dword_t handle,
                                            lpdword_t written_ptr) {
   std::lock_guard<std::mutex> lock(g_mutex);
   auto r = Find(handle);
-  if (!r || r->kind != Kind::kRequest || r->fd < 0) {
+  if (!r || r->kind != Kind::kRequest || r->fd == xdr::kNoSock) {
     XThread::SetLastError(kErrInvalidHandle);
     return 0;
   }
@@ -476,7 +476,7 @@ dword_result_t NetDll_XHttpReceiveResponse_entry(dword_t caller,
                                                  lpvoid_t reserved) {
   std::unique_lock<std::mutex> lock(g_mutex);
   auto r = Find(handle);
-  if (!r || r->kind != Kind::kRequest || r->fd < 0) {
+  if (!r || r->kind != Kind::kRequest || r->fd == xdr::kNoSock) {
     XThread::SetLastError(kErrInvalidHandle);
     return 0;
   }
@@ -625,7 +625,7 @@ dword_result_t NetDll_XHttpCloseHandle_entry(dword_t caller, dword_t handle) {
     XThread::SetLastError(kErrInvalidHandle);
     return 0;
   }
-  if (o->fd >= 0) close(o->fd);
+  if (o->fd != xdr::kNoSock) xdr::SockClose(o->fd);
   if (o->scratch) kernel_memory()->SystemHeapFree(o->scratch);
   auto qit = g_queues.find(o->session);
   if (qit != g_queues.end()) {

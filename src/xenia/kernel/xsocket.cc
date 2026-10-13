@@ -25,6 +25,9 @@
 #include <WS2tcpip.h>
 #include <WinSock2.h>
 // clang-format on
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0  // XeniaDestiny: Winsock never raises SIGPIPE
+#endif
 #else
 #include <arpa/inet.h>
 #include <errno.h>
@@ -100,10 +103,37 @@ X_STATUS XSocket::SetOption(uint32_t level, uint32_t optname, void* optval_ptr,
   }
 
 #if XE_PLATFORM_WIN32
-  int ret =
-      setsockopt(native_handle_, level, optname, (char*)optval_ptr, optlen);
-  if (ret < 0) {
-    // TODO: WSAGetLastError()
+  // XeniaDestiny (Windows port): the guest's Winsock levels and option names
+  // are the host's; its values are big-endian (upstream passed them as-is).
+  // 4-byte values are swapped; SO_LINGER is two 16-bit fields.
+  auto* p = static_cast<const uint8_t*>(optval_ptr);
+  std::vector<uint8_t> hv(p ? p : nullptr, p ? p + optlen : nullptr);
+  uint32_t v32 = 0;
+  if (p && optlen == 4) {
+    v32 = xe::load_and_swap<uint32_t>(p);
+    if (level == 0xFFFF && optname == 0x0080) {  // SO_LINGER
+      uint16_t on = xe::load_and_swap<uint16_t>(p);
+      uint16_t secs = xe::load_and_swap<uint16_t>(p + 2);
+      std::memcpy(hv.data(), &on, 2);
+      std::memcpy(hv.data() + 2, &secs, 2);
+    } else {
+      std::memcpy(hv.data(), &v32, 4);
+    }
+  }
+  int ret = setsockopt(native_handle_, static_cast<int>(level),
+                       static_cast<int>(optname),
+                       p ? reinterpret_cast<const char*>(hv.data()) : nullptr,
+                       static_cast<int>(optlen));
+  int e = xam::xdr::SockErr();
+  xam::xdr::Event("socket", "setsockopt")
+      .Num("sock_id", handle())
+      .Hex("level", level)
+      .Hex("optname", optname)
+      .Hex("value", v32)
+      .Num("ret", ret)
+      .Emit();
+  xam::xdr::SetSockErr(e);
+  if (ret == SOCKET_ERROR) {
     return X_STATUS_UNSUCCESSFUL;
   }
 #else
@@ -170,7 +200,7 @@ X_STATUS XSocket::SetOption(uint32_t level, uint32_t optname, void* optval_ptr,
     return X_STATUS_SUCCESS;
   }
   int ret = setsockopt(native_handle_, nlevel, nopt, val, len);
-  int e = errno;
+  int e = xam::xdr::SockErr();
   xam::xdr::Event("socket", "setsockopt")
       .Num("sock_id", handle())
       .Hex("level", level)
@@ -178,7 +208,7 @@ X_STATUS XSocket::SetOption(uint32_t level, uint32_t optname, void* optval_ptr,
       .Hex("value", v32)
       .Num("ret", ret)
       .Emit();
-  errno = e;
+  xam::xdr::SetSockErr(e);
   if (ret < 0) {
     return X_STATUS_UNSUCCESSFUL;
   }
@@ -194,13 +224,35 @@ X_STATUS XSocket::SetOption(uint32_t level, uint32_t optname, void* optval_ptr,
 
 X_STATUS XSocket::IOControl(uint32_t cmd, uint8_t* arg_ptr) {
 #ifdef XE_PLATFORM_WIN32
-  int ret = ioctlsocket(native_handle_, cmd, (u_long*)arg_ptr);
-  if (ret < 0) {
-    // TODO: Get last error
-    return X_STATUS_UNSUCCESSFUL;
+  // XeniaDestiny (Windows port): FIONBIO / FIONREAD with the guest's big-endian
+  // values, and the mode kept in nonblocking_ (Winsock cannot report it).
+  switch (cmd) {
+    case 0x8004667E: {  // FIONBIO
+      u_long v = arg_ptr ? xe::load_and_swap<uint32_t>(arg_ptr) : 0;
+      if (ioctlsocket(native_handle_, FIONBIO, &v) != 0) {
+        return X_STATUS_UNSUCCESSFUL;
+      }
+      nonblocking_ = v != 0;
+      return X_STATUS_SUCCESS;
+    }
+    case 0x4004667F: {  // FIONREAD
+      u_long n = 0;
+      if (ioctlsocket(native_handle_, FIONREAD, &n) != 0) {
+        return X_STATUS_UNSUCCESSFUL;
+      }
+      if (arg_ptr) {
+        xe::store_and_swap<uint32_t>(arg_ptr, static_cast<uint32_t>(n));
+      }
+      return X_STATUS_SUCCESS;
+    }
+    default: {
+      int ret = ioctlsocket(native_handle_, cmd, (u_long*)arg_ptr);
+      if (ret < 0) {
+        return X_STATUS_UNSUCCESSFUL;
+      }
+      return X_STATUS_SUCCESS;
+    }
   }
-
-  return X_STATUS_SUCCESS;
 #elif XE_PLATFORM_LINUX
   // XeniaDestiny (Linux): FIONBIO / FIONREAD (upstream always failed here, so
   // FIONBIO was never applied).
@@ -251,7 +303,7 @@ X_STATUS XSocket::Connect(N_XSOCKADDR* name, int name_len) {
   if (name->address_family == AF_INET && xam::xdr::ShouldFunnel(remote_ip_)) {
     int err = 0;
     if (type_ == SOCK_STREAM) {
-      err = xam::xdr::FunnelTcpConnect(static_cast<int>(native_handle_),
+      err = xam::xdr::FunnelTcpConnect(native_handle_, nonblocking_,
                                        remote_ip_, remote_port_, host,
                                        static_cast<int>(handle()));
     } else {
@@ -259,7 +311,7 @@ X_STATUS XSocket::Connect(N_XSOCKADDR* name, int name_len) {
       xam::xdr::StubUdpAddr(&sa);
       err = connect(native_handle_, reinterpret_cast<sockaddr*>(&sa),
                     sizeof(sa)) < 0
-                ? errno
+                ? xam::xdr::SockErr()
                 : 0;
       udp_funnel_peer_ = !err;
     }
@@ -274,13 +326,13 @@ X_STATUS XSocket::Connect(N_XSOCKADDR* name, int name_len) {
         .Num("errno", err)
         .Emit();
     if (err) {
-      errno = err;
+      xam::xdr::SetSockErr(err);
       return X_STATUS_UNSUCCESSFUL;
     }
     return X_STATUS_SUCCESS;
   }
   int ret = connect(native_handle_, (sockaddr*)name, name_len);
-  int e = ret < 0 ? errno : 0;
+  int e = ret < 0 ? xam::xdr::SockErr() : 0;
   xam::xdr::Event("socket", "connect")
       .Num("sock_id", handle())
       .Str("protocol", type_ == SOCK_STREAM ? "tcp" : "udp")
@@ -291,7 +343,7 @@ X_STATUS XSocket::Connect(N_XSOCKADDR* name, int name_len) {
       .Num("ret", ret)
       .Num("errno", e)
       .Emit();
-  errno = e;
+  xam::xdr::SetSockErr(e);
   if (ret < 0) {
     return X_STATUS_UNSUCCESSFUL;
   }
@@ -301,7 +353,7 @@ X_STATUS XSocket::Connect(N_XSOCKADDR* name, int name_len) {
 
 X_STATUS XSocket::Bind(N_XSOCKADDR_IN* name, int name_len) {
   int ret = bind(native_handle_, (sockaddr*)name, name_len);
-  int e = ret < 0 ? errno : 0;
+  int e = ret < 0 ? xam::xdr::SockErr() : 0;
   xam::xdr::Event("socket", "bind")  // XeniaDestiny: netlog
       .Num("sock_id", handle())
       .Str("local_ip", xam::xdr::IpToString(name->sin_addr))
@@ -309,7 +361,7 @@ X_STATUS XSocket::Bind(N_XSOCKADDR_IN* name, int name_len) {
       .Num("ret", ret)
       .Num("errno", e)
       .Emit();
-  errno = e;
+  xam::xdr::SetSockErr(e);
   if (ret < 0) {
     return X_STATUS_UNSUCCESSFUL;
   }
@@ -362,7 +414,7 @@ int XSocket::Recv(uint8_t* buf, uint32_t buf_len, uint32_t flags) {
   if (udp_funnel_peer_) {
     std::vector<uint8_t> tmp(buf_len + server_re::wire::udp_max_header);
     int ret = recv(native_handle_, reinterpret_cast<char*>(tmp.data()),
-                   tmp.size(), flags);
+                   static_cast<int>(tmp.size()), flags);
     if (ret <= 0) return ret;
     unsigned char ip[4];
     uint16_t port;
@@ -377,8 +429,8 @@ int XSocket::Recv(uint8_t* buf, uint32_t buf_len, uint32_t flags) {
     return static_cast<int>(n);
   }
   int ret = recv(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags);
-  int e = errno;
-  if (ret > 0 || (ret < 0 && e != EAGAIN)) {
+  int e = xam::xdr::SockErr();
+  if (ret > 0 || (ret < 0 && !xam::xdr::SockErrWouldBlock(e))) {
     xam::xdr::Event ev("socket", "recv");
     ev.Num("sock_id", handle()).Num("ret", ret);
     if (ret > 0) ev.Data(buf, ret); else ev.Num("errno", e);
@@ -386,7 +438,7 @@ int XSocket::Recv(uint8_t* buf, uint32_t buf_len, uint32_t flags) {
   } else if (ret == 0) {
     xam::xdr::Event("socket", "recv").Num("sock_id", handle()).Num("ret", 0).Emit();
   }
-  errno = e;
+  xam::xdr::SetSockErr(e);
   return ret;
 }
 
@@ -427,9 +479,9 @@ int XSocket::RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags,
     rbuf = tmp.data();
     rlen = tmp.size();
   }
-  int ret = recvfrom(native_handle_, reinterpret_cast<char*>(rbuf), rlen,
+  int ret = recvfrom(native_handle_, reinterpret_cast<char*>(rbuf), static_cast<int>(rlen),
                      flags, (sockaddr*)&nfrom, &nfromlen);
-  int e = errno;
+  int e = xam::xdr::SockErr();
   uint32_t src_ip = ntohl(nfrom.sin_addr.s_addr);
   uint16_t src_port = ntohs(nfrom.sin_port);
   if (stub && ret > 0) {
@@ -451,7 +503,7 @@ int XSocket::RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags,
     std::memcpy(buf, rbuf + off, n);
     ret = static_cast<int>(n);
   }
-  if (ret >= 0 || e != EAGAIN) {
+  if (ret >= 0 || !xam::xdr::SockErrWouldBlock(e)) {
     xam::xdr::Event ev("socket", "recvfrom");
     ev.Num("sock_id", handle())
         .Str("remote_ip", xam::xdr::IpToString(src_ip))
@@ -474,7 +526,7 @@ int XSocket::RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags,
     *from_len = nfromlen;
   }
 
-  errno = e;
+  xam::xdr::SetSockErr(e);
   return ret;
 }
 
@@ -489,7 +541,7 @@ int XSocket::Send(const uint8_t* buf, uint32_t buf_len, uint32_t flags) {
                                static_cast<uint16_t>(handle()),
                                xam::xdr::HostForIp(remote_ip_), buf, buf_len);
     int ret = send(native_handle_, reinterpret_cast<const char*>(pkt.data()),
-                   pkt.size(), flags | MSG_NOSIGNAL);
+                   static_cast<int>(pkt.size()), flags | MSG_NOSIGNAL);
     xam::xdr::Event("socket", "send")
         .Num("sock_id", handle())
         .Str("protocol", "udp")
@@ -500,12 +552,12 @@ int XSocket::Send(const uint8_t* buf, uint32_t buf_len, uint32_t flags) {
   }
   int ret = send(native_handle_, reinterpret_cast<const char*>(buf), buf_len,
                  flags | MSG_NOSIGNAL);
-  int e = errno;
+  int e = xam::xdr::SockErr();
   xam::xdr::Event ev("socket", "send");
   ev.Num("sock_id", handle()).Num("ret", ret).Data(buf, buf_len);
   if (ret < 0) ev.Num("errno", e);
   ev.Emit();
-  errno = e;
+  xam::xdr::SetSockErr(e);
   return ret;
 }
 
@@ -553,7 +605,7 @@ int XSocket::SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags,
     sockaddr_in sa;
     xam::xdr::StubUdpAddr(&sa);
     ret = sendto(native_handle_, reinterpret_cast<char*>(pkt.data()),
-                 pkt.size(), flags | MSG_NOSIGNAL, (sockaddr*)&sa, sizeof(sa));
+                 static_cast<int>(pkt.size()), flags | MSG_NOSIGNAL, (sockaddr*)&sa, sizeof(sa));
     if (ret >= 0) ret = static_cast<int>(buf_len);
     redirected = true;
   } else {
@@ -561,7 +613,7 @@ int XSocket::SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags,
                  flags | MSG_NOSIGNAL, to ? (sockaddr*)&nto : nullptr,
                  to ? sizeof(nto) : 0);
   }
-  int e = errno;
+  int e = xam::xdr::SockErr();
   xam::xdr::Event ev("socket", "sendto");
   ev.Num("sock_id", handle())
       .Str("protocol", proto_ == IPPROTO_VDP ? "vdp" : "udp")
@@ -573,7 +625,7 @@ int XSocket::SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags,
       .Data(buf, buf_len);
   if (ret < 0) ev.Num("errno", e);
   ev.Emit();
-  errno = e;
+  xam::xdr::SetSockErr(e);
   return ret;
 }
 

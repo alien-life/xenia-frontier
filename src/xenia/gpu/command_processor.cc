@@ -108,9 +108,15 @@ void XdrGpuOnSwap() {
   }
   if (!ctl_path.empty() && (g.frame % 15) == 0) {
     struct stat st;
-    if (::stat(ctl_path.c_str(), &st) == 0 &&
-        int64_t(st.st_mtime) * 1000000000 + st.st_mtim.tv_nsec != ctl_mtime) {
-      ctl_mtime = int64_t(st.st_mtime) * 1000000000 + st.st_mtim.tv_nsec;
+    auto mtime_ns = [](const struct stat& s) -> int64_t {
+#if XE_PLATFORM_WIN32
+      return int64_t(s.st_mtime) * 1000000000;  // Windows' stat: whole seconds
+#else
+      return int64_t(s.st_mtime) * 1000000000 + s.st_mtim.tv_nsec;
+#endif
+    };
+    if (::stat(ctl_path.c_str(), &st) == 0 && mtime_ns(st) != ctl_mtime) {
+      ctl_mtime = mtime_ns(st);
       if (FILE* f = std::fopen(ctl_path.c_str(), "r")) {
         char line[256];
         while (std::fgets(line, sizeof(line), f)) {

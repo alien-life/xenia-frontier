@@ -7,9 +7,13 @@
  ******************************************************************************
  */
 
+#include <cstring>
+#include <string>
+
 #include "xenia/base/debugging.h"
 #include "xenia/base/logging.h"
 #include "xenia/kernel/kernel_state.h"
+#include "xenia/kernel/xam/xdr_net.h"  // XeniaDestiny
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
 #include "xenia/kernel/xthread.h"
@@ -120,6 +124,37 @@ void HandleCppException(pointer_t<X_EXCEPTION_RECORD> record) {
       kernel_memory()->TranslateVirtual<x_s__CatchableTypeArray*>(
           throw_info->catchable_type_array_ptr);
 
+  // XeniaDestiny: name the guest's C++ exception before the break (the type
+  // names of its catchable types; TypeDescriptor = vftable, spare, name) and
+  // where it was thrown from, in the log and synchronously in the netlog (the
+  // process ends at the break, the async log may not get written).
+  std::string names;
+  if (catchable_types) {
+    int32_t n = catchable_types->number_catchable_types;
+    for (int32_t i = 0; i < n && i < 8; ++i) {
+      auto ct = kernel_memory()->TranslateVirtual<x_s__CatchableType*>(
+          catchable_types->catchable_type_ptrs[i]);
+      if (!ct || !ct->type_ptr) continue;
+      auto td = kernel_memory()->TranslateVirtual<const char*>(ct->type_ptr);
+      names += std::string(td + 8, strnlen(td + 8, 128));
+      names += ' ';
+    }
+  }
+  auto thread = XThread::GetCurrentThreadOrNull();
+  uint32_t lr = thread && thread->thread_state()
+                    ? uint32_t(thread->thread_state()->context()->lr)
+                    : 0;
+  std::string tname = thread ? thread->name() : std::string();
+  XELOGE("XDR: guest C++ exception: object {:08X} vftable {:08X} types [{}] thread '{}' lr {:08X}",
+         uint32_t(thrown_ptr), uint32_t(vftable_ptr), names, tname, lr);
+  xam::xdr::Event("guest", "cpp_exception")
+      .Hex("object", thrown_ptr)
+      .Hex("vftable", vftable_ptr)
+      .Str("types", names)
+      .Str("thread", tname)
+      .Hex("lr", lr)
+      .Emit();
+
   xe::debugging::Break();
 }
 
@@ -135,6 +170,31 @@ void RtlRaiseException_entry(pointer_t<X_EXCEPTION_RECORD> record) {
     }
   }
 
+  // XeniaDestiny: log any other exception the guest raises before the break
+  // (code, flags, address, parameters, thread, return address), also
+  // synchronously in the netlog.
+  {
+    auto thread = XThread::GetCurrentThreadOrNull();
+    uint32_t lr = thread && thread->thread_state()
+                      ? uint32_t(thread->thread_state()->context()->lr)
+                      : 0;
+    std::string tname = thread ? thread->name() : std::string();
+    uint32_t np = record->number_parameters;
+    std::string params;
+    for (uint32_t i = 0; i < np && i < 8; ++i) {
+      params += fmt::format("{:08X} ", uint32_t(record->exception_information[i]));
+    }
+    XELOGE("XDR: guest RtlRaiseException code {:08X} flags {:08X} address {:08X} params [{}] thread '{}' lr {:08X}",
+           uint32_t(record->code), uint32_t(record->exception_flags), uint32_t(record->exception_address), params, tname, lr);
+    xam::xdr::Event("guest", "raise_exception")
+        .Hex("code", uint32_t(record->code))
+        .Hex("flags", uint32_t(record->exception_flags))
+        .Hex("address", uint32_t(record->exception_address))
+        .Str("params", params)
+        .Str("thread", tname)
+        .Hex("lr", lr)
+        .Emit();
+  }
   // TODO(benvanik): unwinding.
   // This is going to suck.
   xe::debugging::Break();
