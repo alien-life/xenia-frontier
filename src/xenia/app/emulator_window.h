@@ -28,6 +28,8 @@
 namespace xe {
 namespace app {
 
+class NoticeOverlay;  // XeniaDestiny: xdr_notice_overlay.h
+
 class EmulatorWindow {
  public:
   enum : size_t {
@@ -148,6 +150,8 @@ class EmulatorWindow {
   EmulatorWindowListener window_listener_;
   std::unique_ptr<ui::Window> window_;
   std::unique_ptr<ui::ImGuiDrawer> imgui_drawer_;
+  // XeniaDestiny: the notice overlay (app/xdr_notice_overlay.h); created only when XDR_NOTICE is set. Declared after the drawer.
+  std::unique_ptr<NoticeOverlay> notice_overlay_;
   std::unique_ptr<DisplayConfigGameConfigLoadCallback>
       display_config_game_config_load_callback_;
   // Creation may fail, in this case immediate drawer UI must not be drawn.

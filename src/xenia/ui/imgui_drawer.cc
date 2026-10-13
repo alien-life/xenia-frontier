@@ -67,12 +67,56 @@ void ImGuiDrawer::AddDialog(ImGuiDialog* dialog) {
     // situation of removing the only dialog, then adding a dialog, from within
     // a dialog's Draw function, re-registering the ImGuiDrawer may result in
     // ImGui being drawn multiple times in the current frame.
-    window_->AddInputListener(this, z_order_);
+    // XeniaDestiny: the window input listener is attached by SyncInputListener, for dialogs that take input only.
     if (presenter_) {
       presenter_->AddUIDrawerFromUIThread(this, z_order_);
     }
   }
   dialogs_.push_back(dialog);
+  SyncInputListener();
+}
+
+void ImGuiDrawer::SyncInputListener() {
+  // XeniaDestiny: upstream attached the window input listener with the first dialog and detached it with the last. A passive overlay
+  // (ImGuiDialog::IsPassiveOverlay) must not take the mouse or keys, so the listener follows the dialogs that take input.
+  bool want = false;
+  for (ImGuiDialog* dialog : dialogs_) {
+    if (!dialog->IsPassiveOverlay()) {
+      want = true;
+      break;
+    }
+  }
+  if (want == input_listening_) {
+    return;
+  }
+  input_listening_ = want;
+  if (want) {
+    window_->AddInputListener(this, z_order_);
+  } else {
+    window_->RemoveInputListener(this);
+    // Clear all input since no input will be received anymore (see DetachIfLastDialogRemoved).
+    ClearInput();
+  }
+}
+
+bool ImGuiDrawer::AddFontsForXdrNotice() {
+  ImGuiIO& io = GetIO();
+  if (io.Fonts->TexReady || io.Fonts->Fonts.Size != 1) {
+    return false;
+  }
+  // The same face as the default font, at the sizes the notice overlay draws (Fonts[1..3]).
+  ImFontConfig font_config;
+  font_config.OversampleH = font_config.OversampleV = 1;
+  font_config.PixelSnapH = true;
+  static const ImWchar font_glyph_ranges[] = {
+      0x0020,
+      0x00FF,  // Basic Latin + Latin Supplement
+      0,
+  };
+  io.Fonts->AddFontFromMemoryCompressedBase85TTF(kProggyTinyCompressedDataBase85, 16.0f, &font_config, font_glyph_ranges);
+  io.Fonts->AddFontFromMemoryCompressedBase85TTF(kProggyTinyCompressedDataBase85, 24.0f, &font_config, font_glyph_ranges);
+  io.Fonts->AddFontFromMemoryCompressedBase85TTF(kProggyTinyCompressedDataBase85, 64.0f, &font_config, font_glyph_ranges);
+  return true;
 }
 
 void ImGuiDrawer::RemoveDialog(ImGuiDialog* dialog) {
@@ -552,13 +596,19 @@ void ImGuiDrawer::DetachIfLastDialogRemoved() {
   // only dialog, then adding a dialog, from within a dialog's Draw function,
   // re-registering the ImGuiDrawer may result in ImGui being drawn multiple
   // times in the current frame.
-  if (!dialogs_.empty() || IsDrawingDialogs()) {
+  if (IsDrawingDialogs()) {
+    return;
+  }
+  if (!dialogs_.empty()) {
+    // XeniaDestiny: only passive overlays may remain; then the window stops listening to this drawer.
+    SyncInputListener();
     return;
   }
   if (presenter_) {
     presenter_->RemoveUIDrawerFromUIThread(this);
   }
-  window_->RemoveInputListener(this);
+  // XeniaDestiny: SyncInputListener removes the window listener (upstream: window_->RemoveInputListener(this) and ClearInput()).
+  SyncInputListener();
   // Clear all input since no input will be received anymore, and when the
   // drawer becomes active again, it'd have an outdated input state otherwise
   // which will be persistent until new events actualize individual input
