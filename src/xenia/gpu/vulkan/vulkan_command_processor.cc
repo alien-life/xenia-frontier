@@ -680,6 +680,9 @@ bool VulkanCommandProcessor::SetupContext() {
   bool draw_resolution_scale_not_clamped =
       TextureCache::GetConfigDrawResolutionScale(draw_resolution_scale_x,
                                                  draw_resolution_scale_y);
+  // XeniaDestiny: the requested scale, for the one-time log line below.
+  uint32_t xdr_requested_scale_x = draw_resolution_scale_x;
+  uint32_t xdr_requested_scale_y = draw_resolution_scale_y;
   // Check if sparse binding is supported for resolution scaling
   bool has_sparse_binding = device_properties.sparseBinding &&
                             device_properties.sparseResidencyBuffer;
@@ -694,6 +697,10 @@ bool VulkanCommandProcessor::SetupContext() {
         "the emulator, reducing to {}x{}",
         draw_resolution_scale_x, draw_resolution_scale_y);
   }
+  // XeniaDestiny: one line per run proving the scale used (render presets).
+  XELOGI("XDR: draw resolution scale {}x{} (requested {}x{})",
+         draw_resolution_scale_x, draw_resolution_scale_y,
+         xdr_requested_scale_x, xdr_requested_scale_y);
 
   render_target_cache_ = std::make_unique<VulkanRenderTargetCache>(
       *register_file_, *memory_, trace_writer_, draw_resolution_scale_x,

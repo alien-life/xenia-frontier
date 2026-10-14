@@ -5310,6 +5310,11 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
       }
       for (auto it = current_transfer_invocations_.cbegin();
            it != current_transfer_invocations_.cend(); ++it) {
+        // XeniaDestiny: ctl xferskip (diagnostic, scaled only).
+        if (XdrGpu().xfer_skip_mask && IsDrawResolutionScaled() &&
+            (XdrGpu().xfer_skip_mask >> uint32_t(it->shader_key.mode) & 1)) {
+          continue;
+        }
         const TransferInvocation& transfer_invocation_first = *it;
         // Will be merging transfers from the same source into one mesh.
         auto it_merged_first = it, it_merged_last = it;

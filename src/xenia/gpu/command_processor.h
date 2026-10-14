@@ -68,6 +68,9 @@ struct XdrGpuState {
   // range contains it is read back (scaled bytes when scaled) into
   // <XDR_DUMP_DIR>/sbdump_<address>.bin (diagnostic, synchronous, one shot).
   uint32_t sb_dump_address = 0;
+  // XeniaDestiny: ctl xferskip=<mask> - skip render target ownership transfers
+  // whose TransferMode index bit is set (diagnostic bisection, scaled only).
+  uint32_t xfer_skip_mask = 0;
   uint32_t scale_diag_lines = 0;
   uint32_t viz_mode = 0;
   // Host-counted ZPD (EVENT_WRITE_ZPD) sample counts instead of the fake.

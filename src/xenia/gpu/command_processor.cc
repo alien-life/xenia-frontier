@@ -201,6 +201,9 @@ void XdrGpuOnSwap() {
             g.vtx_diag = uint32_t(value);
           } else if (k == "vtxkill") {
             g.vtx_kill = uint32_t(value);
+          } else if (k == "xferskip") {
+            g.xfer_skip_mask = uint32_t(value);
+            XELOGI("XDR: gpu ctl xferskip {:X}", g.xfer_skip_mask);
           } else if (k == "sbdump") {
             g.sb_dump_address = uint32_t(value);
           } else if (k == "scalediag") {
