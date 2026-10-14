@@ -3922,6 +3922,14 @@ void VulkanCommandProcessor::XdrRbkWriteGuest(uint32_t guest_address,
                   group_source + offset, texel_bytes);
     }
   }
+  // The write above went through the GPU write watches, which unmarked the
+  // range as resolution-scaled (TextureCache::ScaledResolveGlobalWatchCallback)
+  // so textures there would be loaded unscaled from the shared memory - stale,
+  // since scaled resolves only write the scaled buffer, and a frame or two
+  // later than the resolve, by which time the game may have resolved
+  // something else to the same pages (Destiny's UI bars at 13683000 vanished).
+  // The GPU's data stays the scaled copy: mark the range resolved again.
+  texture_cache_->MarkRangeAsResolved(guest_address, length);
 }
 
 // XeniaDestiny: async resolve readback - copy finished ring entries into
