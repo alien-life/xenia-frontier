@@ -557,12 +557,13 @@ class VulkanCommandProcessor : public CommandProcessor {
     uint8_t scale_x;
     uint8_t scale_y;
     uint8_t texel_log2;
+    bool keep_unscaled;
   };
   std::deque<XdrRbkPending> xdr_rbk_pending_;
   void XdrRbkHarvest();
   void XdrRbkWriteGuest(uint32_t guest_address, uint32_t length,
                         const void* source, uint32_t scale_x, uint32_t scale_y,
-                        uint32_t texel_log2);
+                        uint32_t texel_log2, bool keep_unscaled = false);
   VkBuffer xdr_rbk_buffer_ = VK_NULL_HANDLE;
   VkDeviceMemory xdr_rbk_memory_ = VK_NULL_HANDLE;
   uint32_t xdr_rbk_size_ = 0;

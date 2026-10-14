@@ -89,6 +89,10 @@ class TextureCache {
   virtual void BeginFrame();
 
   void MarkRangeAsResolved(uint32_t start_unscaled, uint32_t length_unscaled);
+  // XeniaDestiny: clears the resolution-scaled marks of the pages of a range
+  // (textures there are then created unscaled, from the shared memory).
+  void XdrUnmarkRangeScaledResolved(uint32_t start_unscaled,
+                                    uint32_t length_unscaled);
   // Ensures the memory backing the range in the scaled resolve address space is
   // allocated and returns whether it is.
   virtual bool EnsureScaledResolveMemoryCommitted(

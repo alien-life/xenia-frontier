@@ -303,6 +303,21 @@ void TextureCache::MarkRangeAsResolved(uint32_t start_unscaled,
   shared_memory().RangeWrittenByGpu(start_unscaled, length_unscaled);
 }
 
+void TextureCache::XdrUnmarkRangeScaledResolved(uint32_t start_unscaled,
+                                                uint32_t length_unscaled) {
+  if (!IsDrawResolutionScaled() || !length_unscaled) {
+    return;
+  }
+  start_unscaled &= 0x1FFFFFFF;
+  length_unscaled = std::min(length_unscaled, 0x20000000 - start_unscaled);
+  uint32_t page_first = start_unscaled >> 12;
+  uint32_t page_last = (start_unscaled + length_unscaled - 1) >> 12;
+  auto global_lock = global_critical_region_.Acquire();
+  for (uint32_t page = page_first; page <= page_last; ++page) {
+    scaled_resolve_pages_[page >> 5] &= ~(UINT32_C(1) << (page & 31));
+  }
+}
+
 uint32_t TextureCache::GuestToHostSwizzle(uint32_t guest_swizzle,
                                           uint32_t host_format_swizzle) {
   uint32_t host_swizzle = 0;

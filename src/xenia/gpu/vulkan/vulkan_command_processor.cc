@@ -3546,6 +3546,21 @@ bool VulkanCommandProcessor::IssueCopy() {
   bool xdr_rbk = xdr.resolve_readback_max && written_length &&
                  written_length <= xdr.resolve_readback_max &&
                  written_length <= (16u << 20);
+  // XeniaDestiny: resolves to 3D / array destinations (Destiny's colour
+  // grading LUT, 16 slices into a 16x16x16 volume) stay unscaled: a scaled
+  // volume LUT holds intermediate entries and its highlights turned cyan.
+  // The range is unmarked as scaled now (textures there load unscaled from the
+  // shared memory) and the scaled result is read back, reduced to one texel
+  // per guest texel and written to guest memory (then uploaded) - a frame or
+  // two late, which a LUT tolerates.
+  bool xdr_keep_unscaled = xdr_resolve_out.written_scaled &&
+                           xdr_resolve_out.copy_dest_info.copy_dest_array &&
+                           written_length;
+  if (xdr_keep_unscaled) {
+    texture_cache_->XdrUnmarkRangeScaledResolved(written_address,
+                                                 written_length);
+    xdr_rbk = written_length <= (1u << 20);
+  }
   // XeniaDestiny: with draw resolution scaling the resolve wrote the scaled
   // resolve buffer (the one current in the texture cache), not the shared
   // memory: copy the scaled bytes back and keep one host sample per guest texel
@@ -3647,6 +3662,7 @@ bool VulkanCommandProcessor::IssueCopy() {
         pending.scale_x = uint8_t(xdr_rbk_scale_x);
         pending.scale_y = uint8_t(xdr_rbk_scale_y);
         pending.texel_log2 = uint8_t(xdr_rbk_texel_log2);
+        pending.keep_unscaled = xdr_keep_unscaled;
       }
     }
   }
@@ -3721,6 +3737,7 @@ bool VulkanCommandProcessor::IssueCopy() {
   }
   // XeniaDestiny: ctl sbdump=<address> (diagnostic, synchronous, one shot).
   if (xdr.sb_dump_address && written_length &&
+      (!xdr.sb_dump_length || xdr.sb_dump_length == written_length) &&
       xdr.sb_dump_address >= written_address &&
       xdr.sb_dump_address - written_address < written_length) {
     uint32_t sb_address = xdr.sb_dump_address;
@@ -3839,7 +3856,7 @@ bool VulkanCommandProcessor::IssueCopy() {
                                                 &range);
           XdrRbkWriteGuest(written_address, written_length, rb_mapping,
                            xdr_rbk_scale_x, xdr_rbk_scale_y,
-                           xdr_rbk_texel_log2);
+                           xdr_rbk_texel_log2, xdr_keep_unscaled);
           rb_dfn.vkUnmapMemory(rb_device->device(), xdr_rbk_memory_);
           ++xdr.resolves_read_back;
           xdr.resolve_bytes_read_back += written_length;
@@ -3856,15 +3873,17 @@ bool VulkanCommandProcessor::IssueCopy() {
 // resolve buffer's layout (texture_address.xesli,
 // XeniaTextureGetResolutionScaledAddressing: each guest group of 128 bytes, 64
 // for 64 / 128bpp texels, is followed by its scale_x * scale_y host groups of the
-// same shape), and one host texel per guest texel is kept - the center one of
-// its scale_x x scale_y block, as xenia-canary's resolve_downscale.cs.xesl
-// with readback_resolve_half_pixel_offset. A pure relocation, so any format.
+// same shape), and one host texel per guest texel is kept - the top-left one
+// of its scale_x x scale_y block, as xenia-canary's resolve_downscale.cs.xesl
+// by default. A pure relocation, so any format. keep_unscaled: the range stays
+// unmarked as resolution-scaled (3D destinations, see IssueCopy).
 void VulkanCommandProcessor::XdrRbkWriteGuest(uint32_t guest_address,
                                               uint32_t length,
                                               const void* source,
                                               uint32_t scale_x,
                                               uint32_t scale_y,
-                                              uint32_t texel_log2) {
+                                              uint32_t texel_log2,
+                                              bool keep_unscaled) {
   uint8_t* dest = memory_->TranslatePhysical<uint8_t*>(guest_address);
   if (scale_x * scale_y <= 1) {
     std::memcpy(dest, source, length);
@@ -3877,7 +3896,10 @@ void VulkanCommandProcessor::XdrRbkWriteGuest(uint32_t guest_address,
   uint32_t group_blocks_y_log2 = 3 - std::min(texel_log2, uint32_t(2));
   uint32_t group_width_bytes_log2 = group_blocks_x_log2 + texel_log2;
   uint32_t texel_bytes = uint32_t(1) << texel_log2;
-  uint32_t sample_x = scale_x >> 1, sample_y = scale_y >> 1;
+  // The top-left host texel of each guest texel: for anything computed from
+  // the pixel position (ps_param_gen = floor(host position) / scale), that is
+  // exactly the guest texel's value (the centre one is half a texel off).
+  uint32_t sample_x = 0, sample_y = 0;
   size_t group_bytes_scaled = size_t(group_bytes) * scale_x * scale_y;
   uint32_t group_count = length >> group_log2;
   uint32_t group_texels = group_bytes >> texel_log2;
@@ -3929,7 +3951,9 @@ void VulkanCommandProcessor::XdrRbkWriteGuest(uint32_t guest_address,
   // later than the resolve, by which time the game may have resolved
   // something else to the same pages (Destiny's UI bars at 13683000 vanished).
   // The GPU's data stays the scaled copy: mark the range resolved again.
-  texture_cache_->MarkRangeAsResolved(guest_address, length);
+  if (!keep_unscaled) {
+    texture_cache_->MarkRangeAsResolved(guest_address, length);
+  }
 }
 
 // XeniaDestiny: async resolve readback - copy finished ring entries into
@@ -3960,7 +3984,8 @@ void VulkanCommandProcessor::XdrRbkHarvest() {
     XdrRbkWriteGuest(pending.guest_address, pending.length,
                      reinterpret_cast<const uint8_t*>(xdr_rbk_ring_mapping_) +
                          pending.ring_offset % kXdrRbkRingSize,
-                     pending.scale_x, pending.scale_y, pending.texel_log2);
+                     pending.scale_x, pending.scale_y, pending.texel_log2,
+                     pending.keep_unscaled);
     xdr_rbk_ring_tail_ =
         pending.ring_offset + xe::align(pending.copy_length, uint32_t(256));
     ++xdr.resolves_read_back;
