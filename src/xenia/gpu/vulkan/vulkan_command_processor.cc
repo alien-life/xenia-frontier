@@ -3560,6 +3560,15 @@ bool VulkanCommandProcessor::IssueCopy() {
     texture_cache_->XdrUnmarkRangeScaledResolved(written_address,
                                                  written_length);
     xdr_rbk = written_length <= (1u << 20);
+    static uint32_t xdr_keep_lines = 0;
+    if (xdr_keep_lines < 40) {
+      ++xdr_keep_lines;
+      XELOGI("XDR: 3D resolve kept unscaled {:08X} +{:X} still scaled {} rbk {}",
+             written_address, written_length,
+             int(texture_cache_->XdrIsRangeScaledResolved(written_address,
+                                                          written_length)),
+             int(xdr_rbk));
+    }
   }
   // XeniaDestiny: with draw resolution scaling the resolve wrote the scaled
   // resolve buffer (the one current in the texture cache), not the shared

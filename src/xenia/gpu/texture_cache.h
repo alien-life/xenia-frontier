@@ -93,6 +93,10 @@ class TextureCache {
   // (textures there are then created unscaled, from the shared memory).
   void XdrUnmarkRangeScaledResolved(uint32_t start_unscaled,
                                     uint32_t length_unscaled);
+  bool XdrIsRangeScaledResolved(uint32_t start_unscaled,
+                                uint32_t length_unscaled) {
+    return IsRangeScaledResolved(start_unscaled, length_unscaled);
+  }
   // Ensures the memory backing the range in the scaled resolve address space is
   // allocated and returns whether it is.
   virtual bool EnsureScaledResolveMemoryCommitted(
