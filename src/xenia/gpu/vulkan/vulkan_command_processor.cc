@@ -3500,6 +3500,7 @@ bool VulkanCommandProcessor::IssueCopy() {
         uint32_t(xdr_resolve_out.copy_dest_info.copy_dest_format)));
     uint32_t texel_log2 =
         xe::log2_floor(std::max(dest_format_info->bits_per_pixel >> 3, 1u));
+    // 128 bytes per scaled-addressing group up to 32bpp, 64 for 64 / 128bpp.
     uint32_t group_mask = (texel_log2 <= 2 ? 128u : 64u) - 1;
     uint32_t scale_x = texture_cache_->draw_resolution_scale_x();
     uint32_t scale_y = texture_cache_->draw_resolution_scale_y();
@@ -3507,7 +3508,7 @@ bool VulkanCommandProcessor::IssueCopy() {
     uint64_t buffer_base =
         texture_cache_->GetCurrentScaledResolveBufferBaseOffset();
     VkBuffer scaled_buffer = texture_cache_->GetCurrentScaledResolveBuffer();
-    if (texel_log2 <= 3 && !(written_address & group_mask) &&
+    if (texel_log2 <= 4 && !(written_address & group_mask) &&
         !(written_length & group_mask) && scaled_buffer != VK_NULL_HANDLE &&
         scaled_start >= buffer_base) {
       xdr_rbk = true;
@@ -3652,7 +3653,7 @@ bool VulkanCommandProcessor::IssueCopy() {
 // draw resolution scaling (scale_x * scale_y > 1), the source is the scaled
 // resolve buffer's layout (texture_address.xesli,
 // XeniaTextureGetResolutionScaledAddressing: each guest group of 128 bytes, 64
-// for 64bpp texels, is followed by its scale_x * scale_y host groups of the
+// for 64 / 128bpp texels, is followed by its scale_x * scale_y host groups of the
 // same shape), and one host texel per guest texel is kept - the center one of
 // its scale_x x scale_y block, as xenia-canary's resolve_downscale.cs.xesl
 // with readback_resolve_half_pixel_offset. A pure relocation, so any format.
@@ -3697,9 +3698,13 @@ void VulkanCommandProcessor::XdrRbkWriteGuest(uint32_t guest_address,
           px = (b & 3) | (((b >> 3) & 3) << 2);
           py = (b >> 2) & 1;
           break;
-        default:  // 64bpp: X0 Y0 X1
+        case 3:  // 64bpp: X0 Y0 X1
           px = (b & 1) | (((b >> 2) & 1) << 1);
           py = (b >> 1) & 1;
+          break;
+        default:  // 128bpp: Y0 X0 (Destiny's auto-exposure strips, X136)
+          px = (b >> 1) & 1;
+          py = b & 1;
           break;
       }
       uint32_t host_x = px * scale_x + sample_x;
