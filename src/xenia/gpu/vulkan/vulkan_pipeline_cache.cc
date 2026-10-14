@@ -9,6 +9,8 @@
 
 #include "xenia/gpu/vulkan/vulkan_pipeline_cache.h"
 
+#include "xenia/gpu/command_processor.h"  // XeniaDestiny: XdrGpu()
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -220,6 +222,24 @@ VulkanPipelineCache::GetCurrentPixelShaderModification(
     modification.pixel.param_gen_point =
         uint32_t(regs.Get<reg::VGT_DRAW_INITIATOR>().prim_type ==
                  xenos::PrimitiveType::kPointList);
+    // XeniaDestiny: integer PsParamGen position, with draw resolution
+    // scaling, for strip-shaped draws - a scissor at most XdrGpu().pg_int_rows
+    // guest rows tall (env XDR_PGINT, ctl pgint, default 32; 0 = off) into a
+    // render target at most 320 guest pixels wide: Destiny's colour-grading
+    // LUT (a 256x16 strip, 16x16 slices) and luminance strips. Not the bloom
+    // levels (39+ rows): with an integer position their host texels repeat
+    // the guest texel and the passes upsampling them draw steps (rings in the
+    // sun's glow, run 20261014T170941Z-e3-s3a). See param_gen_integer.
+    uint32_t pg_int_rows = XdrGpu().pg_int_rows;
+    if (pg_int_rows && (render_target_cache_.draw_resolution_scale_x() > 1 ||
+                        render_target_cache_.draw_resolution_scale_y() > 1) &&
+        regs.Get<reg::RB_SURFACE_INFO>().surface_pitch <= 320) {
+      draw_util::Scissor pg_scissor;
+      draw_util::GetScissor(regs, pg_scissor);
+      if (pg_scissor.extent[1] <= pg_int_rows) {
+        modification.pixel.param_gen_integer = 1;
+      }
+    }
   } else {
     modification.pixel.param_gen_enable = 0;
     modification.pixel.param_gen_interpolator = 0;

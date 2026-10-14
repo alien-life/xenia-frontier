@@ -2782,6 +2782,36 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
              active_pixel_shader() ? active_pixel_shader()->ucode_data_hash() : 0,
              uint32_t(prim_type), index_count, xdr_skip ? 1 : 0);
     }
+    // XeniaDestiny: ctl psconst - the pixel shader's float / fetch constants.
+    if (xg.ps_const_draws && active_pixel_shader() &&
+        (active_pixel_shader()->ucode_data_hash() & 0xFFFFFFFF) == xg.ps_const) {
+      --xg.ps_const_draws;
+      xg.ps_const_sd = true;
+      const RegisterFile& pc_regs = *register_file_;
+      auto pc_line = [&](uint32_t first, uint32_t count) {
+        std::string line;
+        for (uint32_t c = first; c < first + count; ++c) {
+          const float* v = reinterpret_cast<const float*>(
+              &pc_regs.values[XE_GPU_REG_SHADER_CONSTANT_256_X + c * 4]);
+          line += fmt::format(" c{}=({:g},{:g},{:g},{:g})", c, v[0], v[1], v[2],
+                              v[3]);
+        }
+        XELOGI("XDR: psconst frame {} ps {:016X}{}", xg.frame,
+               active_pixel_shader()->ucode_data_hash(), line);
+      };
+      for (uint32_t c = 0; c < 32; c += 8) {
+        pc_line(c, 8);
+      }
+      for (uint32_t c = 240; c < 256; c += 8) {
+        pc_line(c, 8);
+      }
+      for (uint32_t t = 0; t < 8; ++t) {
+        const uint32_t* f =
+            &pc_regs.values[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + t * 6];
+        XELOGI("XDR: psconst fetch {} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X}",
+               t, f[0], f[1], f[2], f[3], f[4], f[5]);
+      }
+    }
     if (xdr_skip) {
       return true;
     }
@@ -3221,8 +3251,12 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
                      normalized_depth_control, draw_resolution_scale_x,
                      draw_resolution_scale_y);
 
-  // XeniaDestiny: ctl scalediag=<frames> (diagnostic, capped).
-  if (XdrGpu().scale_diag_frames && XdrGpu().scale_diag_lines < 4000) {
+  // XeniaDestiny: ctl scalediag=<frames> (diagnostic, capped); also the draw
+  // a psconst matched.
+  bool xdr_sd_psconst = XdrGpu().ps_const_sd;
+  XdrGpu().ps_const_sd = false;
+  if (xdr_sd_psconst ||
+      (XdrGpu().scale_diag_frames && XdrGpu().scale_diag_lines < 4000)) {
     ++XdrGpu().scale_diag_lines;
     const VulkanRenderTargetCache::Framebuffer* sd_fb =
         render_target_cache_->last_update_framebuffer();
@@ -3553,7 +3587,11 @@ bool VulkanCommandProcessor::IssueCopy() {
   // shared memory) and the scaled result is read back, reduced to one texel
   // per guest texel and written to guest memory (then uploaded) - a frame or
   // two late, which a LUT tolerates.
-  bool xdr_keep_unscaled = xdr_resolve_out.written_scaled &&
+  // XeniaDestiny (2026-10-14, NOTES_E3): with ctl volunscaled (default 1),
+  // together with 3D textures never being scaled (TextureCache) and the
+  // shared memory copy invalidated after the readback (XdrRbkWriteGuest).
+  bool xdr_keep_unscaled = XdrGpu().vol_unscaled &&
+                           xdr_resolve_out.written_scaled &&
                            xdr_resolve_out.copy_dest_info.copy_dest_array &&
                            written_length;
   if (xdr_keep_unscaled) {
@@ -3762,7 +3800,8 @@ bool VulkanCommandProcessor::IssueCopy() {
   if (xdr.sb_dump_address && written_length &&
       (!xdr.sb_dump_length || xdr.sb_dump_length == written_length) &&
       xdr.sb_dump_address >= written_address &&
-      xdr.sb_dump_address - written_address < written_length) {
+      xdr.sb_dump_address - written_address < written_length &&
+      !(xdr.sb_dump_skip && xdr.sb_dump_skip--)) {
     uint32_t sb_address = xdr.sb_dump_address;
     xdr.sb_dump_address = 0;
     VkBuffer sb_source = shared_memory_->buffer();
@@ -4015,6 +4054,14 @@ void VulkanCommandProcessor::XdrRbkWriteGuest(uint32_t guest_address,
   // The GPU's data stays the scaled copy: mark the range resolved again.
   if (!keep_unscaled) {
     texture_cache_->MarkRangeAsResolved(guest_address, length);
+  } else {
+    // XeniaDestiny (NOTES_E3): the range stays unscaled, so textures there are
+    // loaded from the shared memory - whose GPU copy the scaled resolve marked
+    // GPU-written without writing it. Invalidate it so the next RequestRange
+    // (the next resolve to these pages, or the texture load) uploads what was
+    // just written; without this the LUT was black (run
+    // 20261014T162010Z-e3-s2d).
+    shared_memory_->MemoryInvalidationCallback(guest_address, length, true);
   }
 }
 

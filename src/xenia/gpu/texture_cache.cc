@@ -19,6 +19,7 @@
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/profiling.h"
+#include "xenia/gpu/command_processor.h"  // XeniaDestiny: XdrGpu()
 #include "xenia/gpu/gpu_flags.h"
 #include "xenia/gpu/register_file.h"
 #include "xenia/gpu/shared_memory.h"
@@ -601,8 +602,15 @@ void TextureCache::DestroyAllTextures(bool from_destructor) {
 
 TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
   // Check if the texture is a scaled resolve texture.
+  // XeniaDestiny: ctl volunscaled (default 1) - 3D textures are never
+  // resolution-scaled; their array resolves are kept unscaled and read back
+  // (VulkanCommandProcessor::IssueCopy). Otherwise a page of the volume marked
+  // by an unrelated 2D scaled resolve made Destiny's LUT scaled (FINDINGS
+  // X605).
   if (IsDrawResolutionScaled() && key.tiled &&
-      IsScaledResolveSupportedForFormat(key)) {
+      IsScaledResolveSupportedForFormat(key) &&
+      !(XdrGpu().vol_unscaled &&
+        key.dimension == xenos::DataDimension::k3D)) {
     texture_util::TextureGuestLayout scaled_resolve_guest_layout =
         key.GetGuestLayout();
     if ((scaled_resolve_guest_layout.base.level_data_extent_bytes &&

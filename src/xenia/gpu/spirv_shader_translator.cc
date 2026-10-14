@@ -2306,6 +2306,11 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
       param_gen_x = builder_->createBinOp(
           spv::OpFMul, type_float_, param_gen_x,
           builder_->makeFloatConstant(1.0f / float(draw_resolution_scale_x_)));
+      // XeniaDestiny: the guest pixel's integer position (param_gen_integer).
+      if (modification.pixel.param_gen_integer) {
+        param_gen_x = builder_->createUnaryBuiltinCall(
+            type_float_, ext_inst_glsl_std_450_, GLSLstd450Floor, param_gen_x);
+      }
     }
     if (!modification.pixel.param_gen_point) {
       assert_true(input_front_facing_ != spv::NoResult);
@@ -2347,6 +2352,11 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
       param_gen_y = builder_->createBinOp(
           spv::OpFMul, type_float_, param_gen_y,
           builder_->makeFloatConstant(1.0f / float(draw_resolution_scale_y_)));
+      // XeniaDestiny: the guest pixel's integer position (param_gen_integer).
+      if (modification.pixel.param_gen_integer) {
+        param_gen_y = builder_->createUnaryBuiltinCall(
+            type_float_, ext_inst_glsl_std_450_, GLSLstd450Floor, param_gen_y);
+      }
     }
     if (modification.pixel.param_gen_point) {
       param_gen_y = builder_->createUnaryOp(

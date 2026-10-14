@@ -78,6 +78,15 @@ class SpirvShaderTranslator : public ShaderTranslator {
       uint32_t param_gen_point : 1;
       // For host render targets - depth / stencil output mode.
       DepthStencilMode depth_stencil_mode : 3;
+      // XeniaDestiny: with draw resolution scaling, the PsParamGen pixel
+      // position is the guest pixel's (floor of host / scale, no fraction), so
+      // every host pixel of a guest pixel computes the 1x value. Set for
+      // strip-shaped draws (VulkanPipelineCache, pgint): Destiny's
+      // colour-grading LUT passes compute texel positions with floor / frac
+      // from it, and the fractional host position of every second host pixel
+      // read the neighbouring LUT slice (cyan highlights, over-bright picture
+      // at 2x / 3x, FINDINGS X605).
+      uint32_t param_gen_integer : 1;
     } pixel;
     uint64_t value = 0;
 
