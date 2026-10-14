@@ -251,6 +251,24 @@ void ExceptionHandler::Install(Handler fn, void* data) {
   assert_always("Too many exception handlers installed");
 }
 
+// XeniaDestiny: see exception_handler.h. Installs like Install, then moves the new
+// entry to slot 0 (the table is kept contiguous, so the new entry is the last one).
+void ExceptionHandler::InstallFirst(Handler fn, void* data) {
+  Install(fn, data);
+  size_t n = 0;
+  while (n < xe::countof(handlers_) && handlers_[n].first) {
+    ++n;
+  }
+  if (n == 0) {
+    return;
+  }
+  std::pair<ExceptionHandler::Handler, void*> entry = handlers_[n - 1];
+  for (size_t i = n - 1; i > 0; --i) {
+    handlers_[i] = handlers_[i - 1];
+  }
+  handlers_[0] = entry;
+}
+
 void ExceptionHandler::Uninstall(Handler fn, void* data) {
   for (size_t i = 0; i < xe::countof(handlers_); ++i) {
     if (handlers_[i].first == fn && handlers_[i].second == data) {

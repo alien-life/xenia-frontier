@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>  // XeniaDestiny: GFX-V (getenv)
 #include <memory>
 #include <string>
 #include <utility>
@@ -40,6 +41,7 @@ SpirvShaderTranslator::Features::Features(bool all)
       signed_zero_inf_nan_preserve_float32(all),
       denorm_flush_to_zero_float32(all),
       rounding_mode_rte_float32(all),
+      rounding_mode_rtz_float32(all),
       fragment_shader_sample_interlock(all),
       demote_to_helper_invocation(all) {}
 
@@ -62,6 +64,8 @@ SpirvShaderTranslator::Features::Features(
           vulkan_device->properties().shaderDenormFlushToZeroFloat32),
       rounding_mode_rte_float32(
           vulkan_device->properties().shaderRoundingModeRTEFloat32),
+      rounding_mode_rtz_float32(
+          vulkan_device->properties().shaderRoundingModeRTZFloat32),
       fragment_shader_sample_interlock(
           vulkan_device->properties().fragmentShaderSampleInterlock),
       demote_to_helper_invocation(
@@ -169,7 +173,8 @@ void SpirvShaderTranslator::StartTranslation() {
   if (features_.spirv_version < spv::Spv_1_4) {
     if (features_.signed_zero_inf_nan_preserve_float32 ||
         features_.denorm_flush_to_zero_float32 ||
-        features_.rounding_mode_rte_float32) {
+        features_.rounding_mode_rte_float32 ||
+        features_.rounding_mode_rtz_float32) {
       builder_->addExtension("SPV_KHR_float_controls");
     }
   }
@@ -761,7 +766,23 @@ std::vector<uint8_t> SpirvShaderTranslator::CompleteTranslation() {
     builder_->addExecutionMode(function_main_,
                                spv::ExecutionModeSignedZeroInfNanPreserve, 32);
   }
-  if (features_.rounding_mode_rte_float32) {
+  // XeniaDestiny: GFX-V (2026-10-13). The Xenos ALU rounds towards zero, and
+  // guest vertex shaders rely on it: Destiny's instanced vegetation computes
+  // the instance as floor(c85.x + (index + 0.5) / N), and with a base instance
+  // above 16384 and N above 512 the last vertex of an instance rounds UP to
+  // the next instance's integer under round-to-nearest-even (a stretched
+  // triangle from one plant to the next, research/gfx/NOTES_GFXV.md GFXV-11).
+  // Vertex shaders therefore use RTZ where the device supports it; env
+  // XDR_VS_RTZ=0 keeps upstream's RTE (read once, at the first translation).
+  static const bool xdr_vs_rtz = [] {
+    const char* e = std::getenv("XDR_VS_RTZ");
+    return !(e && e[0] == '0');
+  }();
+  if (is_vertex_shader() && xdr_vs_rtz && features_.rounding_mode_rtz_float32) {
+    builder_->addCapability(spv::CapabilityRoundingModeRTZ);
+    builder_->addExecutionMode(function_main_,
+                               spv::ExecutionModeRoundingModeRTZ, 32);
+  } else if (features_.rounding_mode_rte_float32) {
     builder_->addCapability(spv::CapabilityRoundingModeRTE);
     builder_->addExecutionMode(function_main_,
                                spv::ExecutionModeRoundingModeRTE, 32);

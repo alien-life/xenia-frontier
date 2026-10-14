@@ -1,0 +1,358 @@
+/**
+ * XeniaDestiny (PT2-A follow-up): see xdr_notice_player.h. The chain of addresses is the one destiny_re's tools/player_pos.py
+ * reads (locate(): controller -> handle -> player record -> object -> datum -> position, all big-endian guest words) and
+ * tools/xops/teleport.py writes (node+0x90 and node+0xB0, the NODE_POSITION_RANGE guard of tools/symbols.d/teleport.json).
+ * Guest memory is read and written with the same rules as xdr_pine's safe write (Resolve / TriggerCallbacks).
+ */
+#include "xenia/xdr_notice_player.h"
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "third_party/fmt/include/fmt/format.h"
+#include "xenia/base/byte_order.h"
+#include "xenia/base/mutex.h"
+#include "xenia/emulator.h"
+#include "xenia/memory.h"
+#include "xenia/xdr_xcall.h"
+
+namespace xe {
+namespace xdr_notice {
+namespace {
+
+// The 360 build (1.00, build 41375): tools/symbols_41375.json (VERIFIED rows LOCAL_PLAYERS_PTR, PLAYERS_PTR, OBJECTS, DATUMS; the
+// local handle offset is +0xD8 on 360, PS3 +0xE4). The record layout (0x27B0 per player, object at +0x644), the datum's +0x1C object
+// link and the datum array's +8 base / +0xC stride are the same words as destiny_re/tools/player_pos.py.
+constexpr uint32_t kLocalPlayersPtr = 0x835B9F40;  // *(ptr) + 0xD8 + 4 * controller: the local player handle
+constexpr uint32_t kLocalPlayerHandle = 0xD8;
+constexpr uint32_t kMaxControllers = 4;
+constexpr uint32_t kPlayersPtr = 0x835B9E78;       // *(*(ptr) + 4) + (handle & 0xFFFF) * 0x27B0: the player record
+constexpr uint32_t kPlayerSize = 0x27B0;
+constexpr uint32_t kPlayerObject = 0x644;          // the object handle (0xFFFFFFFF: not spawned)
+constexpr uint32_t kObjects = 0x83346A10;          // +8 base, +0xC stride, +0x24 mask
+constexpr uint32_t kObjDatum = 0x1C;
+constexpr uint32_t kDatumsBase = 0x83346718;       // DATUMS 0x83346710 + 8: datum = base + (handle & 0x1FFF) * stride
+constexpr uint32_t kDatumsStride = 0x8334671C;     // DATUMS + 0xC
+constexpr uint32_t kPos = 0xB0;                    // x, y, z real32 (the position)
+constexpr uint32_t kPosCopy = 0x90;                // the copy the physics reads back (both written together)
+constexpr uint32_t kNodeRangeStart = 0x43C00000;   // NODE_POSITION_RANGE (tools/symbols.d/teleport.json): the heap block the nodes live in
+constexpr uint32_t kNodeRangeSize = 0x100000;
+constexpr uint32_t kMinAddr = 0x10000;
+constexpr uint32_t kSafeTimeoutMs = 2000;
+constexpr double kHoldTolM = 3.0;                  // xy distance that counts as held (xops/teleport.py HOLD_TOL)
+constexpr double kMinVerifyM = 6.0;                // jumps shorter than this are not checked (MIN_VERIFY)
+constexpr int kTries = 3;
+constexpr int kSettleMs = 350;                     // SETTLE
+
+std::atomic<Emulator*> g_emulator{nullptr};
+
+// The same rules as xdr_pine's Resolve: a guest range that is readable (writable for a write), in one heap; a physical heap write
+// returns the physical alias and the heap, whose watch callbacks are then triggered.
+uint8_t* Resolve(Memory* memory, uint32_t addr, uint32_t n, bool write, PhysicalHeap** physical_heap, const char** why) {
+  *physical_heap = nullptr;
+  if (addr < kMinAddr || uint64_t(addr) + n > 0x100000000ull) {
+    *why = "address below 0x10000 or past 4 GB";
+    return nullptr;
+  }
+  uint32_t last = addr + n - 1;
+  BaseHeap* heap = memory->LookupHeap(addr);
+  if (!heap || heap != memory->LookupHeap(last)) {
+    *why = "no guest heap (or the access crosses heaps)";
+    return nullptr;
+  }
+  uint32_t protect_first = 0, protect_last = 0;
+  if (!heap->QueryProtect(addr, &protect_first) || !heap->QueryProtect(last, &protect_last)) {
+    *why = "page query failed";
+    return nullptr;
+  }
+  uint32_t need = write ? kMemoryProtectWrite : kMemoryProtectRead;
+  if (!(protect_first & need) || !(protect_last & need)) {
+    *why = write ? "page not writable" : "page not readable";
+    return nullptr;
+  }
+  if (write) {
+    switch (heap->heap_type()) {
+      case HeapType::kHostPhysical:
+        *why = "write into the host physical heap refused";
+        return nullptr;
+      case HeapType::kGuestPhysical: {
+        auto ph = static_cast<PhysicalHeap*>(heap);
+        uint32_t pa = ph->GetPhysicalAddress(addr);
+        if (pa == UINT32_MAX) {
+          *why = "no physical address";
+          return nullptr;
+        }
+        *physical_heap = ph;
+        return memory->TranslatePhysical<uint8_t*>(pa);
+      }
+      default:
+        break;
+    }
+  }
+  return memory->TranslateVirtual<uint8_t*>(addr);
+}
+
+// Game thread only (inside SubmitWork). Every access is checked.
+struct Mem {
+  Memory* memory;
+  std::string why;
+  bool U32(uint32_t addr, uint32_t* out) {
+    PhysicalHeap* ph = nullptr;
+    const char* w = "";
+    const uint8_t* p = Resolve(memory, addr, 4, false, &ph, &w);
+    if (!p) {
+      why = fmt::format("read {:08X}: {}", addr, w);
+      return false;
+    }
+    *out = xe::load_and_swap<uint32_t>(p);
+    return true;
+  }
+  bool F32(uint32_t addr, float* out) {
+    uint32_t v = 0;
+    if (!U32(addr, &v)) return false;
+    std::memcpy(out, &v, 4);
+    return true;
+  }
+  bool Vec(uint32_t addr, Vec3* out) {
+    float f[3];
+    for (int i = 0; i < 3; ++i) {
+      if (!F32(addr + 4 * i, &f[i])) return false;
+    }
+    out->x = f[0];
+    out->y = f[1];
+    out->z = f[2];
+    return true;
+  }
+  // one write of 12 bytes (x, y, z as big-endian real32) at addr
+  bool WriteVec(uint32_t addr, const Vec3& v) {
+    float f[3] = {float(v.x), float(v.y), float(v.z)};
+    PhysicalHeap* ph = nullptr;
+    const char* w = "";
+    uint8_t* p = Resolve(memory, addr, 12, true, &ph, &w);
+    if (!p) {
+      why = fmt::format("write {:08X}: {}", addr, w);
+      return false;
+    }
+    for (int i = 0; i < 3; ++i) {
+      uint32_t bits;
+      std::memcpy(&bits, &f[i], 4);
+      xe::store_and_swap<uint32_t>(p + 4 * i, bits);
+    }
+    if (ph) {
+      ph->TriggerCallbacks(xe::global_critical_region::AcquireDirect(), addr, 12, true, true);
+    }
+    return true;
+  }
+};
+
+struct Chain {
+  uint32_t datum = 0;
+  uint32_t controller = 0;
+  Vec3 pos, copy;
+};
+
+// -> true with `c` filled; false with `m.why` set.
+bool ReadChain(Mem& m, Chain* c) {
+  uint32_t table = 0;
+  if (!m.U32(kLocalPlayersPtr, &table) || table == 0) {
+    m.why = "no local player table (not in a game world yet)";
+    return false;
+  }
+  uint32_t handle = 0xFFFFFFFF;
+  for (uint32_t n = 0; n < kMaxControllers; ++n) {
+    uint32_t h = 0;
+    if (!m.U32(table + kLocalPlayerHandle + 4 * n, &h)) return false;
+    if (h != 0xFFFFFFFF) {
+      handle = h;
+      c->controller = n;
+      break;
+    }
+  }
+  if (handle == 0xFFFFFFFF) {
+    m.why = "no local player";
+    return false;
+  }
+  uint32_t players_base = 0, players = 0;
+  if (!m.U32(kPlayersPtr, &players_base) || !m.U32(players_base + 4, &players)) return false;
+  uint32_t rec = players + (handle & 0xFFFF) * kPlayerSize;
+  uint32_t obj_h = 0;
+  if (!m.U32(rec + kPlayerObject, &obj_h)) return false;
+  if (obj_h == 0xFFFFFFFF) {
+    m.why = "the player has no object (not spawned)";
+    return false;
+  }
+  uint32_t base = 0, stride = 0, mask = 0;
+  if (!m.U32(kObjects + 8, &base) || !m.U32(kObjects + 0xC, &stride) || !m.U32(kObjects + 0x24, &mask)) return false;
+  uint32_t orec = base + (obj_h & 0x1FFF) * stride;
+  uint32_t tail = 0;
+  if (!m.U32(orec + 8, &tail)) return false;
+  uint32_t obj = orec - (tail & mask);
+  uint32_t datum_h = 0;
+  if (!m.U32(obj + kObjDatum, &datum_h)) return false;
+  if (datum_h == 0xFFFFFFFF) {
+    m.why = "the object has no datum";
+    return false;
+  }
+  uint32_t db = 0, ds = 0;
+  if (!m.U32(kDatumsBase, &db) || !m.U32(kDatumsStride, &ds)) return false;
+  c->datum = db + (datum_h & 0x1FFF) * ds;
+  if (!m.Vec(c->datum + kPos, &c->pos) || !m.Vec(c->datum + kPosCopy, &c->copy)) return false;
+  return true;
+}
+
+double Dist3(const Vec3& a, const Vec3& b) {
+  return std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z));
+}
+double Dist2(const Vec3& a, const Vec3& b) { return std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)); }
+
+// Runs `work` at the safe point and waits for it. -> the rc (0 = ran). A timeout / no safe point is an error.
+uint32_t AtSafePoint(std::function<void()> work, uint32_t* wait_ms) {
+  xdr_xcall::CallResult rs;
+  xdr_xcall::SubmitWork(std::move(work), kSafeTimeoutMs, &rs);
+  if (wait_ms) *wait_ms = rs.wait_ms;
+  return rs.rc;
+}
+
+std::string RcText(uint32_t rc) {
+  switch (rc) {
+    case xdr_xcall::kRcNoSafePoint: return "no safe point (the PINE channel is not on: run with --pine xenia)";
+    case xdr_xcall::kRcDisabled: return "xcall is off (--pine xenia not on)";
+    case xdr_xcall::kRcTimeout: return "the game thread did not reach a safe point in time";
+    default: return fmt::format("safe point rc {}", rc);
+  }
+}
+
+}  // namespace
+
+void SetEmulator(Emulator* emulator) { g_emulator.store(emulator); }
+
+WhereResult Where() {
+  WhereResult out;
+  Emulator* emu = g_emulator.load();
+  if (!emu || !emu->memory()) {
+    out.why = "no emulator";
+    return out;
+  }
+  auto result = std::make_shared<Chain>();
+  auto ok = std::make_shared<bool>(false);
+  auto why = std::make_shared<std::string>();
+  Memory* memory = emu->memory();
+  uint32_t rc = AtSafePoint([memory, result, ok, why]() {
+    Mem m{memory, {}};
+    *ok = ReadChain(m, result.get());
+    *why = m.why;
+  }, nullptr);
+  if (rc != xdr_xcall::kRcOk) {
+    out.why = RcText(rc);
+    return out;
+  }
+  if (!*ok) {
+    out.why = *why;
+    return out;
+  }
+  out.ok = true;
+  out.pos = {result->pos.x, result->pos.y, result->pos.z};
+  out.datum = result->datum;
+  out.controller = int(result->controller);
+  return out;
+}
+
+TeleportResult Teleport(const Vec3& target, double max_m) {
+  TeleportResult out;
+  if (!std::isfinite(target.x) || !std::isfinite(target.y) || !std::isfinite(target.z)) {
+    out.why = "target is not finite";
+    return out;
+  }
+  Emulator* emu = g_emulator.load();
+  if (!emu || !emu->memory()) {
+    out.why = "no emulator";
+    return out;
+  }
+  Memory* memory = emu->memory();
+  for (int attempt = 1; attempt <= kTries; ++attempt) {
+    out.tries = attempt;
+    // 1. read, guard, write both copies at one safe point
+    auto chain = std::make_shared<Chain>();
+    auto ok = std::make_shared<bool>(false);
+    auto why = std::make_shared<std::string>();
+    auto guard_why = std::make_shared<std::string>();
+    auto wrote = std::make_shared<bool>(false);
+    Vec3 t = target;
+    double limit = max_m;
+    uint32_t rc = AtSafePoint([memory, chain, ok, why, guard_why, wrote, t, limit]() {
+      Mem m{memory, {}};
+      *ok = ReadChain(m, chain.get());
+      *why = m.why;
+      if (!*ok) return;
+      if (chain->datum < kNodeRangeStart || uint64_t(chain->datum) + 0x100 > uint64_t(kNodeRangeStart) + kNodeRangeSize) {
+        *guard_why = fmt::format("the player node 0x{:08X} is outside NODE_POSITION_RANGE (0x{:08X}+0x{:X})", chain->datum,
+                                 kNodeRangeStart, kNodeRangeSize);
+        return;
+      }
+      if (Dist3(chain->pos, chain->copy) > 0.05) {
+        *guard_why = "the node's position copies differ (layout changed or a move is in progress): nothing written";
+        return;
+      }
+      if (Dist3(chain->pos, t) > limit) {
+        *guard_why = fmt::format("the target is {:.0f} m away (limit {:.0f} m)", Dist3(chain->pos, t), limit);
+        return;
+      }
+      *wrote = m.WriteVec(chain->datum + kPosCopy, t) && m.WriteVec(chain->datum + kPos, t);
+      if (!*wrote) *guard_why = m.why;
+    }, nullptr);
+    if (rc != xdr_xcall::kRcOk) {
+      out.rc = rc;
+      out.why = RcText(rc);
+      return out;
+    }
+    out.rc = rc;
+    if (!*ok) {
+      out.why = *why;
+      return out;
+    }
+    if (!guard_why->empty()) {
+      out.why = *guard_why;
+      return out;
+    }
+    if (attempt == 1) {
+      out.before = {chain->pos.x, chain->pos.y, chain->pos.z};
+      out.distance = Dist3(out.before, target);
+    }
+    if (out.distance < kMinVerifyM) {
+      out.ok = true;
+      break;
+    }
+    // 2. the position must hold (the physics puts a snapped-back body where it was)
+    std::this_thread::sleep_for(std::chrono::milliseconds(kSettleMs));
+    WhereResult now = Where();
+    if (!now.ok) {
+      out.why = "read after the write failed: " + now.why;
+      return out;
+    }
+    if (Dist2(now.pos, target) <= kHoldTolM) {
+      out.ok = true;
+      out.after = now.pos;
+      return out;
+    }
+    out.why = fmt::format("the position did not hold after write %d (now %.1f %.1f %.1f)", attempt, now.pos.x, now.pos.y, now.pos.z);
+    out.after = now.pos;
+  }
+  if (!out.ok) {
+    out.why = out.why.empty() ? "the position did not hold" : out.why;
+    return out;
+  }
+  WhereResult fin = Where();
+  if (fin.ok) out.after = fin.pos;
+  return out;
+}
+
+}  // namespace xdr_notice
+}  // namespace xe

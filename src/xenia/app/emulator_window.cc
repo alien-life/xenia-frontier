@@ -29,6 +29,11 @@
 #include "xenia/base/threading.h"
 #include "xenia/cpu/processor.h"
 #include "xenia/emulator.h"
+#include "xenia/app/xdr_notice_overlay.h"  // XeniaDestiny: notice overlay
+#include "xenia/kernel/kernel_state.h"    // XeniaDestiny: the player's XUID for the notice client
+#include "xenia/kernel/xam/user_profile.h"
+#include "xenia/xdr_notice.h"
+#include "xenia/xdr_notice_player.h"  // XeniaDestiny: the player position for the notice channel
 #include "xenia/gpu/command_processor.h"
 #include "xenia/gpu/graphics_system.h"
 #include "xenia/ui/file_picker.h"
@@ -144,6 +149,14 @@ EmulatorWindow::EmulatorWindow(Emulator* emulator,
           std::make_unique<ui::ImGuiDrawer>(window_.get(), kZOrderImGui)),
       display_config_game_config_load_callback_(
           new DisplayConfigGameConfigLoadCallback(*emulator, *this)) {
+  // XeniaDestiny: the notice overlay and its client, only when XDR_NOTICE is set (nothing is created otherwise).
+  if (xdr_notice::Enabled()) {
+    imgui_drawer_->AddFontsForXdrNotice();
+    notice_overlay_ = std::make_unique<NoticeOverlay>(imgui_drawer_.get(), app_context_);
+    xdr_notice::SetEmulator(emulator_);  // XeniaDestiny (PT2-A follow-up): "where" / "teleport" requests read the player
+    xdr_notice::Start();
+  }
+
   base_title_ = kBaseTitle +
 #ifdef DEBUG
 #if _NO_DEBUG_HEAP == 1
@@ -173,6 +186,7 @@ std::unique_ptr<EmulatorWindow> EmulatorWindow::Create(
 }
 
 EmulatorWindow::~EmulatorWindow() {
+  xdr_notice::Stop();  // XeniaDestiny: no-op unless XDR_NOTICE started it
   // Notify the ImGui drawer that the immediate drawer is being destroyed.
   ShutdownGraphicsSystemPresenterPainting();
 }
@@ -220,6 +234,10 @@ void EmulatorWindow::ShutdownGraphicsSystemPresenterPainting() {
 
 void EmulatorWindow::OnEmulatorInitialized() {
   emulator_initialized_ = true;
+  // XeniaDestiny: the notice client says hello with the guest's XUID (the key the server's accounts use).
+  if (xdr_notice::Enabled() && emulator_->kernel_state() && emulator_->kernel_state()->user_profile()) {
+    xdr_notice::SetPlayer(emulator_->kernel_state()->user_profile()->xuid());
+  }
   window_->SetMainMenuEnabled(true);
   // When the user can see that the emulator isn't initializing anymore (the
   // menu isn't disabled), enter fullscreen if requested.

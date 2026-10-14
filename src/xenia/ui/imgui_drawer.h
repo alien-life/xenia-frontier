@@ -42,6 +42,10 @@ class ImGuiDrawer : public WindowInputListener, public UIDrawer {
   void AddDialog(ImGuiDialog* dialog);
   void RemoveDialog(ImGuiDialog* dialog);
 
+  // XeniaDestiny: adds the three atlas fonts of the notice overlay (xdr_notice_overlay.cc; sizes 16, 24, 64 px after
+  // the default one) when the atlas is not built yet. false when it is built (then the overlay uses the default font).
+  bool AddFontsForXdrNotice();
+
   // SetPresenter may be called from the destructor.
   void SetPresenter(Presenter* new_presenter);
   void SetImmediateDrawer(ImmediateDrawer* new_immediate_drawer);
@@ -78,6 +82,8 @@ class ImGuiDrawer : public WindowInputListener, public UIDrawer {
 
   bool IsDrawingDialogs() const { return dialog_loop_next_index_ != SIZE_MAX; }
   void DetachIfLastDialogRemoved();
+  // XeniaDestiny: the window input listener is attached while a dialog that takes input is attached.
+  void SyncInputListener();
 
   std::optional<ImGuiKey> VirtualKeyToImGuiKey(VirtualKey vkey);
 
@@ -110,6 +116,8 @@ class ImGuiDrawer : public WindowInputListener, public UIDrawer {
   // reset (for instance, after releasing a touch), so it's not hovering over
   // anything.
   bool reset_mouse_position_after_next_frame_ = false;
+  // XeniaDestiny: whether window_ has this drawer as an input listener.
+  bool input_listening_ = false;
 
   double frame_time_tick_frequency_;
   uint64_t last_frame_time_ticks_;

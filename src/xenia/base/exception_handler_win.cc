@@ -104,6 +104,9 @@ LONG CALLBACK ExceptionHandlerCallback(PEXCEPTION_POINTERS ex_info) {
   return EXCEPTION_CONTINUE_SEARCH;
 }
 
+// XeniaDestiny: Windows has no front insertion here; appended like Install.
+void ExceptionHandler::InstallFirst(Handler fn, void* data) { Install(fn, data); }
+
 void ExceptionHandler::Install(Handler fn, void* data) {
   if (!veh_handle_) {
     veh_handle_ = AddVectoredExceptionHandler(1, ExceptionHandlerCallback);

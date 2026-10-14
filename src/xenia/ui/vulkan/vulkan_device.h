@@ -137,6 +137,8 @@ class VulkanDevice {
     bool shaderSignedZeroInfNanPreserveFloat32 = false;
     bool shaderDenormFlushToZeroFloat32 = false;
     bool shaderRoundingModeRTEFloat32 = false;
+    // XeniaDestiny: GFX-V (2026-10-13), the vertex shaders' round-towards-zero.
+    bool shaderRoundingModeRTZFloat32 = false;
 
     // VK_EXT_fragment_shader_interlock (#252)
 
