@@ -3556,6 +3556,29 @@ bool VulkanCommandProcessor::IssueCopy() {
   bool xdr_keep_unscaled = xdr_resolve_out.written_scaled &&
                            xdr_resolve_out.copy_dest_info.copy_dest_array &&
                            written_length;
+  // XeniaDestiny: small (<= 16 KB) float resolves - Destiny's luminance
+  // reduction down to the 1x1 / 32x1 auto-exposure textures - stay unscaled
+  // too: a scaled 1x1 is scale_x * scale_y host texels that each hold the
+  // average of only part of the view, and the passes that sample it (the sun,
+  // the shadow pass, the next reduction level) used one of them. Read back,
+  // averaged over each block (XdrRbkWriteGuest) and uploaded, a frame or two
+  // late per level (auto-exposure adapts over seconds).
+  if (xdr_resolve_out.written_scaled && written_length &&
+      written_length <= 0x4000) {
+    switch (xenos::TextureFormat(
+        uint32_t(xdr_resolve_out.copy_dest_info.copy_dest_format))) {
+      case xenos::TextureFormat::k_32_FLOAT:
+      case xenos::TextureFormat::k_32_32_FLOAT:
+      case xenos::TextureFormat::k_32_32_32_32_FLOAT:
+      case xenos::TextureFormat::k_16_FLOAT:
+      case xenos::TextureFormat::k_16_16_FLOAT:
+      case xenos::TextureFormat::k_16_16_16_16_FLOAT:
+        xdr_keep_unscaled = true;
+        break;
+      default:
+        break;
+    }
+  }
   if (xdr_keep_unscaled) {
     texture_cache_->XdrUnmarkRangeScaledResolved(written_address,
                                                  written_length);
@@ -3563,7 +3586,7 @@ bool VulkanCommandProcessor::IssueCopy() {
     static uint32_t xdr_keep_lines = 0;
     if (xdr_keep_lines < 40) {
       ++xdr_keep_lines;
-      XELOGI("XDR: 3D resolve kept unscaled {:08X} +{:X} still scaled {} rbk {}",
+      XELOGI("XDR: resolve kept unscaled {:08X} +{:X} still scaled {} rbk {}",
              written_address, written_length,
              int(texture_cache_->XdrIsRangeScaledResolved(written_address,
                                                           written_length)),
@@ -3614,6 +3637,11 @@ bool VulkanCommandProcessor::IssueCopy() {
            dest_format == xenos::TextureFormat::k_32_32_32_32_FLOAT) &&
           (dest_endian == 0 || dest_endian == 2)) {
         xdr_rbk_average_f32 = dest_endian == 2 ? 2 : 1;
+      } else if ((dest_format == xenos::TextureFormat::k_16_FLOAT ||
+                  dest_format == xenos::TextureFormat::k_16_16_FLOAT ||
+                  dest_format == xenos::TextureFormat::k_16_16_16_16_FLOAT) &&
+                 (dest_endian == 0 || dest_endian == 1)) {
+        xdr_rbk_average_f32 = dest_endian == 1 ? 4 : 3;
       }
     } else {
       static uint32_t xdr_rbk_skip_lines = 0;
@@ -3967,36 +3995,56 @@ void VulkanCommandProcessor::XdrRbkWriteGuest(uint32_t guest_address,
       };
       uint8_t* texel_dest = group_dest + (size_t(b) << texel_log2);
       if (average_f32) {
-        // Float32 components (1 / 2 / 4 per texel): the mean of the
+        // Float components (average_f32 1 / 2: float32 little-endian /
+        // 8in32; 3 / 4: float16 little-endian / 8in16): the mean of the
         // scale_x * scale_y host texels. Each host texel of a reduction pass
         // (Destiny's luminance chain down to 1x1) covers only its part of the
         // guest texel's footprint, so one of them is a partial average - the
         // auto-exposure read a corner of the view (2x / 3x over-exposed).
-        for (uint32_t c = 0; c < (texel_bytes >> 2); ++c) {
+        bool f16 = average_f32 >= 3;
+        uint32_t component_bytes = f16 ? 2 : 4;
+        for (uint32_t c = 0; c < texel_bytes / component_bytes; ++c) {
           double sum = 0.0;
           for (uint32_t sy = 0; sy < scale_y; ++sy) {
             for (uint32_t sx = 0; sx < scale_x; ++sx) {
-              uint32_t u;
-              std::memcpy(&u,
-                          group_source +
-                              host_offset(px * scale_x + sx, py * scale_y + sy) +
-                              c * 4,
-                          4);
-              if (average_f32 == 2) {
-                u = xe::byte_swap(u);
+              const uint8_t* p =
+                  group_source +
+                  host_offset(px * scale_x + sx, py * scale_y + sy) +
+                  c * component_bytes;
+              if (f16) {
+                uint16_t h;
+                std::memcpy(&h, p, 2);
+                if (average_f32 == 4) {
+                  h = xe::byte_swap(h);
+                }
+                sum += xe::xenos_half_to_float(h);
+              } else {
+                uint32_t u;
+                std::memcpy(&u, p, 4);
+                if (average_f32 == 2) {
+                  u = xe::byte_swap(u);
+                }
+                float f;
+                std::memcpy(&f, &u, 4);
+                sum += f;
               }
-              float f;
-              std::memcpy(&f, &u, 4);
-              sum += f;
             }
           }
           float mean = float(sum / double(scale_x * scale_y));
-          uint32_t u;
-          std::memcpy(&u, &mean, 4);
-          if (average_f32 == 2) {
-            u = xe::byte_swap(u);
+          if (f16) {
+            uint16_t h = xe::float_to_xenos_half(mean);
+            if (average_f32 == 4) {
+              h = xe::byte_swap(h);
+            }
+            std::memcpy(texel_dest + c * 2, &h, 2);
+          } else {
+            uint32_t u;
+            std::memcpy(&u, &mean, 4);
+            if (average_f32 == 2) {
+              u = xe::byte_swap(u);
+            }
+            std::memcpy(texel_dest + c * 4, &u, 4);
           }
-          std::memcpy(texel_dest + c * 4, &u, 4);
         }
         continue;
       }
