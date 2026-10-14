@@ -2446,11 +2446,17 @@ void VulkanPipelineCache::InitializeShaderStorage(
     std::vector<VulkanShader::VulkanTranslation*> failed_translations;
     std::atomic<size_t> translations_done_atomic(0);
     auto translation_thread_function = [&]() {
+      // XeniaDestiny: with the draw resolution scale, like shader_translator_
+      // (Initialize) - otherwise every shader loaded from the storage was
+      // translated for scale 1 (ps_param_gen not divided by the scale), which
+      // broke Destiny's half / quarter-resolution and lighting passes at 2x.
       SpirvShaderTranslator translator(
           SpirvShaderTranslator::Features(vulkan_device),
           render_target_cache_.msaa_2x_attachments_supported(),
           render_target_cache_.msaa_2x_no_attachments_supported(),
-          edram_fragment_shader_interlock);
+          edram_fragment_shader_interlock,
+          render_target_cache_.draw_resolution_scale_x(),
+          render_target_cache_.draw_resolution_scale_y());
       StringBuffer ucode_disasm_buffer;
       while (true) {
         size_t shader_index = next_shader_index.fetch_add(1);
