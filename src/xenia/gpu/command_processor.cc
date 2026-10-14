@@ -201,6 +201,8 @@ void XdrGpuOnSwap() {
             g.vtx_diag = uint32_t(value);
           } else if (k == "vtxkill") {
             g.vtx_kill = uint32_t(value);
+          } else if (k == "sbdump") {
+            g.sb_dump_address = uint32_t(value);
           } else if (k == "scalediag") {
             g.scale_diag_frames = uint32_t(value);
             g.scale_diag_lines = 0;

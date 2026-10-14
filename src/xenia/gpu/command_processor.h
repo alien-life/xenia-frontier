@@ -64,6 +64,10 @@ struct XdrGpuState {
   // resolution scaling (render target extent, viewport, scissor, textures and
   // whether they are resolution-scaled), capped (diagnostic).
   uint32_t scale_diag_frames = 0;
+  // XeniaDestiny: ctl sbdump=<guest address> - the next resolve whose written
+  // range contains it is read back (scaled bytes when scaled) into
+  // <XDR_DUMP_DIR>/sbdump_<address>.bin (diagnostic, synchronous, one shot).
+  uint32_t sb_dump_address = 0;
   uint32_t scale_diag_lines = 0;
   uint32_t viz_mode = 0;
   // Host-counted ZPD (EVENT_WRITE_ZPD) sample counts instead of the fake.

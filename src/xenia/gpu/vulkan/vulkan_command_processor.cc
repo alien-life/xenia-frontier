@@ -3643,6 +3643,79 @@ bool VulkanCommandProcessor::IssueCopy() {
       }
     }
   }
+  // XeniaDestiny: ctl sbdump=<address> (diagnostic, synchronous, one shot).
+  if (xdr.sb_dump_address && written_length &&
+      xdr.sb_dump_address >= written_address &&
+      xdr.sb_dump_address - written_address < written_length) {
+    uint32_t sb_address = xdr.sb_dump_address;
+    xdr.sb_dump_address = 0;
+    VkBuffer sb_source = shared_memory_->buffer();
+    VkDeviceSize sb_offset = written_address;
+    uint32_t sb_area = 1;
+    if (xdr_resolve_out.written_scaled) {
+      sb_area = texture_cache_->draw_resolution_scale_x() *
+                texture_cache_->draw_resolution_scale_y();
+      sb_source = texture_cache_->GetCurrentScaledResolveBuffer();
+      sb_offset = uint64_t(written_address) * sb_area -
+                  texture_cache_->GetCurrentScaledResolveBufferBaseOffset();
+    }
+    uint32_t sb_length = written_length * sb_area;
+    const ui::vulkan::VulkanDevice* const sb_device = GetVulkanDevice();
+    const ui::vulkan::VulkanDevice::Functions& sb_dfn = sb_device->functions();
+    VkBuffer sb_buffer = VK_NULL_HANDLE;
+    VkDeviceMemory sb_memory = VK_NULL_HANDLE;
+    const char* sb_dir = std::getenv("XDR_DUMP_DIR");
+    if (sb_dir && sb_source != VK_NULL_HANDLE &&
+        ui::vulkan::util::CreateDedicatedAllocationBuffer(
+            sb_device, sb_length, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            ui::vulkan::util::MemoryPurpose::kReadback, sb_buffer,
+            sb_memory) &&
+        BeginSubmission(true)) {
+      if (sb_area == 1) {
+        shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
+      }
+      SubmitBarriers(true);
+      VkBufferCopy* sb_region =
+          deferred_command_buffer_.CmdCopyBufferEmplace(sb_source, sb_buffer, 1);
+      sb_region->srcOffset = sb_offset;
+      sb_region->dstOffset = 0;
+      sb_region->size = sb_length;
+      PushBufferMemoryBarrier(sb_buffer, 0, VK_WHOLE_SIZE,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              VK_PIPELINE_STAGE_HOST_BIT,
+                              VK_ACCESS_TRANSFER_WRITE_BIT,
+                              VK_ACCESS_HOST_READ_BIT);
+      SubmitBarriers(true);
+      void* sb_mapping;
+      if (AwaitAllQueueOperationsCompletion() &&
+          sb_dfn.vkMapMemory(sb_device->device(), sb_memory, 0, VK_WHOLE_SIZE,
+                             0, &sb_mapping) == VK_SUCCESS) {
+        VkMappedMemoryRange range = {VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        range.memory = sb_memory;
+        range.size = VK_WHOLE_SIZE;
+        sb_dfn.vkInvalidateMappedMemoryRanges(sb_device->device(), 1, &range);
+        std::string sb_path =
+            fmt::format("{}/sbdump_{:08X}.bin", sb_dir, written_address);
+        if (FILE* f = std::fopen(sb_path.c_str(), "wb")) {
+          std::fwrite(sb_mapping, 1, sb_length, f);
+          std::fclose(f);
+        }
+        const RegisterFile& sb_regs = *register_file_;
+        XELOGI(
+            "XDR: sbdump {} for {:08X}: written {:08X} +{:X} scale area {} "
+            "dest_info {:08X} dest_pitch {:08X} copy_dest_base {:08X}",
+            sb_path, sb_address, written_address, written_length, sb_area,
+            xdr_resolve_out.copy_dest_info.value,
+            sb_regs[XE_GPU_REG_RB_COPY_DEST_PITCH],
+            sb_regs[XE_GPU_REG_RB_COPY_DEST_BASE]);
+        sb_dfn.vkUnmapMemory(sb_device->device(), sb_memory);
+      }
+    }
+    ui::vulkan::util::DestroyAndNullHandle(sb_dfn.vkDestroyBuffer,
+                                           sb_device->device(), sb_buffer);
+    ui::vulkan::util::DestroyAndNullHandle(sb_dfn.vkFreeMemory,
+                                           sb_device->device(), sb_memory);
+  }
   if (xdr_rbk) {
     const ui::vulkan::VulkanDevice* const rb_device = GetVulkanDevice();
     const ui::vulkan::VulkanDevice::Functions& rb_dfn = rb_device->functions();
