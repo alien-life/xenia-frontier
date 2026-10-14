@@ -3214,6 +3214,42 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
                      normalized_depth_control, draw_resolution_scale_x,
                      draw_resolution_scale_y);
 
+  // XeniaDestiny: ctl scalediag=<frames> (diagnostic, capped).
+  if (XdrGpu().scale_diag_frames && XdrGpu().scale_diag_lines < 4000) {
+    ++XdrGpu().scale_diag_lines;
+    const VulkanRenderTargetCache::Framebuffer* sd_fb =
+        render_target_cache_->last_update_framebuffer();
+    draw_util::Scissor sd_scissor;
+    draw_util::GetScissor(regs, sd_scissor);
+    std::string sd_tex;
+    uint32_t sd_mask = used_texture_mask, sd_i;
+    while (xe::bit_scan_forward(sd_mask, &sd_i)) {
+      sd_mask &= ~(uint32_t(1) << sd_i);
+      xenos::xe_gpu_texture_fetch_t f = regs.GetTextureFetch(sd_i);
+      sd_tex += fmt::format(" t{}:{:08X}:{}x{}:f{}:d{}:s{}", sd_i,
+                            uint32_t(f.base_address) << 12,
+                            uint32_t(f.size_2d.width) + 1,
+                            uint32_t(f.size_2d.height) + 1,
+                            uint32_t(f.format), uint32_t(f.dimension),
+                            int(texture_cache_->IsActiveTextureResolutionScaled(
+                                sd_i)));
+    }
+    XELOGI(
+        "XDR: sd draw surf {:08X} ci {:08X} di {:08X} fb {}x{} vp {},{} {}x{} "
+        "ndc {:.4f} {:.4f} {:.4f} {:.4f} sc {},{} {}x{} vte {:08X} prim {} "
+        "ps {:016X}{}",
+        regs[XE_GPU_REG_RB_SURFACE_INFO], regs[XE_GPU_REG_RB_COLOR_INFO],
+        regs[XE_GPU_REG_RB_DEPTH_INFO], sd_fb ? sd_fb->host_extent.width : 0,
+        sd_fb ? sd_fb->host_extent.height : 0, viewport_info.xy_offset[0],
+        viewport_info.xy_offset[1], viewport_info.xy_extent[0],
+        viewport_info.xy_extent[1], viewport_info.ndc_scale[0],
+        viewport_info.ndc_scale[1], viewport_info.ndc_offset[0],
+        viewport_info.ndc_offset[1], sd_scissor.offset[0], sd_scissor.offset[1],
+        sd_scissor.extent[0], sd_scissor.extent[1],
+        regs[XE_GPU_REG_PA_CL_VTE_CNTL], uint32_t(prim_type),
+        pixel_shader ? pixel_shader->ucode_data_hash() : 0, sd_tex);
+  }
+
   auto vgt_draw_initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
 
   // Whether to load the guest 32-bit (usually big-endian) vertex index
@@ -3472,6 +3508,23 @@ bool VulkanCommandProcessor::IssueCopy() {
   // CPU then sees what the GPU wrote, as on the console).
   XdrGpuState& xdr = XdrGpu();
   ++xdr.resolves;
+  if (xdr.scale_diag_frames && xdr.scale_diag_lines < 4000) {
+    ++xdr.scale_diag_lines;
+    const RegisterFile& sd_regs = *register_file_;
+    XELOGI(
+        "XDR: sd resolve {:08X} +{:X} scaled {} copy_ctl {:08X} dest_info "
+        "{:08X} dest_pitch {:08X} surf {:08X} ci {:08X} di {:08X} window "
+        "{:08X} {:08X} copy_dest_base {:08X}",
+        written_address, written_length, int(xdr_resolve_out.written_scaled),
+        sd_regs[XE_GPU_REG_RB_COPY_CONTROL],
+        sd_regs[XE_GPU_REG_RB_COPY_DEST_INFO],
+        sd_regs[XE_GPU_REG_RB_COPY_DEST_PITCH],
+        sd_regs[XE_GPU_REG_RB_SURFACE_INFO], sd_regs[XE_GPU_REG_RB_COLOR_INFO],
+        sd_regs[XE_GPU_REG_RB_DEPTH_INFO],
+        sd_regs[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL],
+        sd_regs[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR],
+        sd_regs[XE_GPU_REG_RB_COPY_DEST_BASE]);
+  }
   if (xdr.diag_frames_left) {
     const RegisterFile& rregs = *register_file_;
     XELOGI(

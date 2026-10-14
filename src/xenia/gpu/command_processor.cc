@@ -92,6 +92,10 @@ void XdrGpuOnSwap() {
   if (g.draw_map_frames) {  // XeniaDestiny: drawmap=<frames> countdown (GFX-V)
     --g.draw_map_frames;
   }
+  if (g.scale_diag_frames) {  // XeniaDestiny: scalediag=<frames> countdown
+    --g.scale_diag_frames;
+    XELOGI("XDR: sd swap frame {}", g.frame);
+  }
   if (g.diag_frames_left) {
     if (--g.diag_frames_left == 0) {
       XELOGI("XDR: framediag end at frame {}", g.frame);
@@ -197,6 +201,9 @@ void XdrGpuOnSwap() {
             g.vtx_diag = uint32_t(value);
           } else if (k == "vtxkill") {
             g.vtx_kill = uint32_t(value);
+          } else if (k == "scalediag") {
+            g.scale_diag_frames = uint32_t(value);
+            g.scale_diag_lines = 0;
           } else if (k == "trace") {
             g.trace_request = uint32_t(value);
           } else if (k == "drawmap") {

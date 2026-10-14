@@ -60,6 +60,11 @@ struct XdrGpuState {
   // XeniaDestiny: ctl trace=1 - one GPU frame trace (.xtr, Xenia's trace
   // format) into <XDR_DUMP_DIR>/gputrace at the next swap (diagnostic).
   uint32_t trace_request = 0;
+  // XeniaDestiny: ctl scalediag=<frames> - per draw / resolve lines for draw
+  // resolution scaling (render target extent, viewport, scissor, textures and
+  // whether they are resolution-scaled), capped (diagnostic).
+  uint32_t scale_diag_frames = 0;
+  uint32_t scale_diag_lines = 0;
   uint32_t viz_mode = 0;
   // Host-counted ZPD (EVENT_WRITE_ZPD) sample counts instead of the fake.
   uint32_t zpd_host = 0;
