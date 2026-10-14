@@ -3578,6 +3578,9 @@ bool VulkanCommandProcessor::IssueCopy() {
   VkDeviceSize xdr_rbk_source_offset = written_address;
   uint32_t xdr_rbk_copy_length = written_length;
   uint32_t xdr_rbk_scale_x = 1, xdr_rbk_scale_y = 1, xdr_rbk_texel_log2 = 0;
+  // 0: keep one host texel; 1 / 2: average float32 components, stored
+  // little-endian / byte-swapped (8in32).
+  uint32_t xdr_rbk_average_f32 = 0;
   if (xdr_rbk && xdr_resolve_out.written_scaled) {
     xdr_rbk = false;
     const FormatInfo* dest_format_info = FormatInfo::Get(xenos::TextureFormat(
@@ -3602,6 +3605,16 @@ bool VulkanCommandProcessor::IssueCopy() {
       xdr_rbk_scale_x = scale_x;
       xdr_rbk_scale_y = scale_y;
       xdr_rbk_texel_log2 = texel_log2;
+      xenos::TextureFormat dest_format = xenos::TextureFormat(
+          uint32_t(xdr_resolve_out.copy_dest_info.copy_dest_format));
+      uint32_t dest_endian =
+          uint32_t(xdr_resolve_out.copy_dest_info.copy_dest_endian);
+      if ((dest_format == xenos::TextureFormat::k_32_FLOAT ||
+           dest_format == xenos::TextureFormat::k_32_32_FLOAT ||
+           dest_format == xenos::TextureFormat::k_32_32_32_32_FLOAT) &&
+          (dest_endian == 0 || dest_endian == 2)) {
+        xdr_rbk_average_f32 = dest_endian == 2 ? 2 : 1;
+      }
     } else {
       static uint32_t xdr_rbk_skip_lines = 0;
       if (xdr_rbk_skip_lines < 20) {
@@ -3672,6 +3685,7 @@ bool VulkanCommandProcessor::IssueCopy() {
         pending.scale_y = uint8_t(xdr_rbk_scale_y);
         pending.texel_log2 = uint8_t(xdr_rbk_texel_log2);
         pending.keep_unscaled = xdr_keep_unscaled;
+        pending.average_f32 = uint8_t(xdr_rbk_average_f32);
       }
     }
   }
@@ -3865,7 +3879,8 @@ bool VulkanCommandProcessor::IssueCopy() {
                                                 &range);
           XdrRbkWriteGuest(written_address, written_length, rb_mapping,
                            xdr_rbk_scale_x, xdr_rbk_scale_y,
-                           xdr_rbk_texel_log2, xdr_keep_unscaled);
+                           xdr_rbk_texel_log2, xdr_keep_unscaled,
+                           xdr_rbk_average_f32);
           rb_dfn.vkUnmapMemory(rb_device->device(), xdr_rbk_memory_);
           ++xdr.resolves_read_back;
           xdr.resolve_bytes_read_back += written_length;
@@ -3892,7 +3907,8 @@ void VulkanCommandProcessor::XdrRbkWriteGuest(uint32_t guest_address,
                                               uint32_t scale_x,
                                               uint32_t scale_y,
                                               uint32_t texel_log2,
-                                              bool keep_unscaled) {
+                                              bool keep_unscaled,
+                                              uint32_t average_f32) {
   uint8_t* dest = memory_->TranslatePhysical<uint8_t*>(guest_address);
   if (scale_x * scale_y <= 1) {
     std::memcpy(dest, source, length);
@@ -3940,17 +3956,54 @@ void VulkanCommandProcessor::XdrRbkWriteGuest(uint32_t guest_address,
           py = b & 1;
           break;
       }
-      uint32_t host_x = px * scale_x + sample_x;
-      uint32_t host_y = py * scale_y + sample_y;
-      uint32_t host_group_index = (host_x >> group_blocks_x_log2) * scale_y +
-                                  (host_y >> group_blocks_y_log2);
-      uint32_t pos_x = host_x & ((uint32_t(1) << group_blocks_x_log2) - 1);
-      uint32_t pos_y = host_y & ((uint32_t(1) << group_blocks_y_log2) - 1);
-      uint32_t offset =
-          (host_group_index << (group_width_bytes_log2 + group_blocks_y_log2)) |
-          (pos_y << group_width_bytes_log2) | (pos_x << texel_log2);
-      std::memcpy(group_dest + (size_t(b) << texel_log2),
-                  group_source + offset, texel_bytes);
+      auto host_offset = [&](uint32_t host_x, uint32_t host_y) {
+        uint32_t host_group_index = (host_x >> group_blocks_x_log2) * scale_y +
+                                    (host_y >> group_blocks_y_log2);
+        uint32_t pos_x = host_x & ((uint32_t(1) << group_blocks_x_log2) - 1);
+        uint32_t pos_y = host_y & ((uint32_t(1) << group_blocks_y_log2) - 1);
+        return (host_group_index
+                << (group_width_bytes_log2 + group_blocks_y_log2)) |
+               (pos_y << group_width_bytes_log2) | (pos_x << texel_log2);
+      };
+      uint8_t* texel_dest = group_dest + (size_t(b) << texel_log2);
+      if (average_f32) {
+        // Float32 components (1 / 2 / 4 per texel): the mean of the
+        // scale_x * scale_y host texels. Each host texel of a reduction pass
+        // (Destiny's luminance chain down to 1x1) covers only its part of the
+        // guest texel's footprint, so one of them is a partial average - the
+        // auto-exposure read a corner of the view (2x / 3x over-exposed).
+        for (uint32_t c = 0; c < (texel_bytes >> 2); ++c) {
+          double sum = 0.0;
+          for (uint32_t sy = 0; sy < scale_y; ++sy) {
+            for (uint32_t sx = 0; sx < scale_x; ++sx) {
+              uint32_t u;
+              std::memcpy(&u,
+                          group_source +
+                              host_offset(px * scale_x + sx, py * scale_y + sy) +
+                              c * 4,
+                          4);
+              if (average_f32 == 2) {
+                u = xe::byte_swap(u);
+              }
+              float f;
+              std::memcpy(&f, &u, 4);
+              sum += f;
+            }
+          }
+          float mean = float(sum / double(scale_x * scale_y));
+          uint32_t u;
+          std::memcpy(&u, &mean, 4);
+          if (average_f32 == 2) {
+            u = xe::byte_swap(u);
+          }
+          std::memcpy(texel_dest + c * 4, &u, 4);
+        }
+        continue;
+      }
+      std::memcpy(texel_dest,
+                  group_source + host_offset(px * scale_x + sample_x,
+                                             py * scale_y + sample_y),
+                  texel_bytes);
     }
   }
   // The write above went through the GPU write watches, which unmarked the
@@ -3994,7 +4047,7 @@ void VulkanCommandProcessor::XdrRbkHarvest() {
                      reinterpret_cast<const uint8_t*>(xdr_rbk_ring_mapping_) +
                          pending.ring_offset % kXdrRbkRingSize,
                      pending.scale_x, pending.scale_y, pending.texel_log2,
-                     pending.keep_unscaled);
+                     pending.keep_unscaled, pending.average_f32);
     xdr_rbk_ring_tail_ =
         pending.ring_offset + xe::align(pending.copy_length, uint32_t(256));
     ++xdr.resolves_read_back;
