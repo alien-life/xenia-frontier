@@ -30,7 +30,9 @@ struct State {
   std::map<uint32_t, Spec> specs;
   std::mutex mutex;
   FILE* file = nullptr;
+  bool bt = false;  // XDR_TRACE_BT=1: guest back-chain walk on logged hits
   State() {
+    if (const char* b = std::getenv("XDR_TRACE_BT")) bt = (*b == '1');
     const char* env = std::getenv("XDR_TRACE_ADDRS");
     std::string list = env ? env : "";
     const char* st = std::getenv("XDR_PINE_SELFTEST");
@@ -78,6 +80,15 @@ uint64_t Hits(uint32_t addr) {
   return it == s.specs.end() ? 0 : it->second.hits;
 }
 
+void ResetCounters() {
+  State& s = S();
+  {
+    std::lock_guard<std::mutex> lock(s.mutex);
+    for (auto& kv : s.specs) kv.second.hits = 0;
+  }
+  XELOGI("XDR: trace counters reset");
+}
+
 uint64_t Hook(void* raw_context, uint64_t guest_address) {
   State& s = S();
   auto* ctx = reinterpret_cast<ppc::PPCContext*>(raw_context);
@@ -114,6 +125,28 @@ uint64_t Hook(void* raw_context, uint64_t guest_address) {
       line += "]";
     } else {
       line += " unreadable]";
+    }
+  }
+  if (s.bt) {
+    // Guest back chain: ra0 = lr; frame = r1; prev = *(frame); ra = *(prev - 8).
+    Memory* mem = ctx->processor ? ctx->processor->memory() : nullptr;
+    auto readable = [mem](uint32_t a) {
+      if (!mem || a < 0x10000 || a > 0xFFFFFFFCu) return false;
+      BaseHeap* heap = mem->LookupHeap(a);
+      uint32_t p = 0;
+      return heap && heap == mem->LookupHeap(a + 3) && heap->QueryProtect(a, &p) &&
+             (p & kMemoryProtectRead);
+    };
+    auto load = [mem](uint32_t a) {
+      return xe::load_and_swap<uint32_t>(mem->TranslateVirtual<const uint8_t*>(a));
+    };
+    line += fmt::format(" bt={:08X}", uint32_t(ctx->lr));
+    uint32_t sp = uint32_t(ctx->r[1]);
+    for (int i = 0; i < 16 && readable(sp); ++i) {
+      uint32_t prev = load(sp);
+      if (!prev || prev <= sp || prev - sp > 0x10000 || !readable(prev - 8)) break;
+      line += fmt::format(",{:08X}", load(prev - 8));
+      sp = prev;
     }
   }
   if (s.file) {

@@ -7,6 +7,7 @@
  ******************************************************************************
  */
 
+#include "xenia/cpu/xdr_trace.h"  // XeniaDestiny: ctl tracereset
 #include "xenia/cpu/xdr_wwatch.h"
 #include "xenia/gpu/command_processor.h"
 
@@ -210,6 +211,10 @@ void XdrGpuOnSwap() {
           } else if (k == "xferskip") {
             g.xfer_skip_mask = uint32_t(value);
             XELOGI("XDR: gpu ctl xferskip {:X}", g.xfer_skip_mask);
+          } else if (k == "tracereset") {
+            if (value) {
+              cpu::xdr_trace::ResetCounters();
+            }
           } else if (k == "sblen") {
             g.sb_dump_length = uint32_t(value);
           } else if (k == "edramdump") {
