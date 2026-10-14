@@ -57,6 +57,9 @@ class Shader;
 //   diag=<n>    per-draw / resolve / query log of the next n frames.
 //   psdepth=<0|1> vtxclamp=<0|1> vtxkill=<0|1> vtxdiag=<n>  see below.
 struct XdrGpuState {
+  // XeniaDestiny: ctl trace=1 - one GPU frame trace (.xtr, Xenia's trace
+  // format) into <XDR_DUMP_DIR>/gputrace at the next swap (diagnostic).
+  uint32_t trace_request = 0;
   uint32_t viz_mode = 0;
   // Host-counted ZPD (EVENT_WRITE_ZPD) sample counts instead of the fake.
   uint32_t zpd_host = 0;

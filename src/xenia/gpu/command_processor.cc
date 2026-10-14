@@ -197,6 +197,8 @@ void XdrGpuOnSwap() {
             g.vtx_diag = uint32_t(value);
           } else if (k == "vtxkill") {
             g.vtx_kill = uint32_t(value);
+          } else if (k == "trace") {
+            g.trace_request = uint32_t(value);
           } else if (k == "drawmap") {
             g.draw_map_frames = uint32_t(value);
             g.draw_map_lines = 0;
@@ -1152,6 +1154,14 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(RingBuffer* reader,
 
   IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
   XdrGpuOnSwap();  // XeniaDestiny
+  // XeniaDestiny: ctl trace=1 (one frame, written next to the ctl file).
+  if (XdrGpu().trace_request) {
+    XdrGpu().trace_request = 0;
+    if (const char* d = std::getenv("XDR_DUMP_DIR")) {
+      XELOGI("XDR: gpu frame trace requested at swap {}", counter_);
+      RequestFrameTrace(std::filesystem::path(d) / "gputrace");
+    }
+  }
 
   ++counter_;
   return true;
