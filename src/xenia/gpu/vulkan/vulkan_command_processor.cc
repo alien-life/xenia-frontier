@@ -3650,6 +3650,75 @@ bool VulkanCommandProcessor::IssueCopy() {
       }
     }
   }
+  // XeniaDestiny: ctl edramdump=<address> (diagnostic, synchronous, one shot).
+  if (xdr.edram_dump_address && written_length &&
+      xdr.edram_dump_address >= written_address &&
+      xdr.edram_dump_address - written_address < written_length) {
+    xdr.edram_dump_address = 0;
+    const ui::vulkan::VulkanDevice* const ed_device = GetVulkanDevice();
+    const ui::vulkan::VulkanDevice::Functions& ed_dfn = ed_device->functions();
+    VkDeviceSize ed_length =
+        VkDeviceSize(xenos::kEdramSizeBytes) *
+        texture_cache_->draw_resolution_scale_x() *
+        texture_cache_->draw_resolution_scale_y();
+    VkBuffer ed_buffer = VK_NULL_HANDLE;
+    VkDeviceMemory ed_memory = VK_NULL_HANDLE;
+    const char* ed_dir = std::getenv("XDR_DUMP_DIR");
+    if (ed_dir &&
+        ui::vulkan::util::CreateDedicatedAllocationBuffer(
+            ed_device, ed_length, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            ui::vulkan::util::MemoryPurpose::kReadback, ed_buffer,
+            ed_memory) &&
+        BeginSubmission(true)) {
+      VkBuffer ed_source = render_target_cache_->edram_buffer();
+      PushBufferMemoryBarrier(
+          ed_source, 0, VK_WHOLE_SIZE,
+          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+          VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
+          VK_ACCESS_TRANSFER_READ_BIT, VK_QUEUE_FAMILY_IGNORED,
+          VK_QUEUE_FAMILY_IGNORED, false);
+      SubmitBarriers(true);
+      VkBufferCopy* ed_region =
+          deferred_command_buffer_.CmdCopyBufferEmplace(ed_source, ed_buffer, 1);
+      ed_region->srcOffset = 0;
+      ed_region->dstOffset = 0;
+      ed_region->size = ed_length;
+      PushBufferMemoryBarrier(ed_source, 0, VK_WHOLE_SIZE,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                              VK_ACCESS_TRANSFER_READ_BIT, 0,
+                              VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                              false);
+      PushBufferMemoryBarrier(ed_buffer, 0, VK_WHOLE_SIZE,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              VK_PIPELINE_STAGE_HOST_BIT,
+                              VK_ACCESS_TRANSFER_WRITE_BIT,
+                              VK_ACCESS_HOST_READ_BIT);
+      SubmitBarriers(true);
+      void* ed_mapping;
+      if (AwaitAllQueueOperationsCompletion() &&
+          ed_dfn.vkMapMemory(ed_device->device(), ed_memory, 0, VK_WHOLE_SIZE,
+                             0, &ed_mapping) == VK_SUCCESS) {
+        VkMappedMemoryRange range = {VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        range.memory = ed_memory;
+        range.size = VK_WHOLE_SIZE;
+        ed_dfn.vkInvalidateMappedMemoryRanges(ed_device->device(), 1, &range);
+        std::string ed_path =
+            fmt::format("{}/edram_{:08X}.bin", ed_dir, written_address);
+        if (FILE* f = std::fopen(ed_path.c_str(), "wb")) {
+          std::fwrite(ed_mapping, 1, size_t(ed_length), f);
+          std::fclose(f);
+        }
+        XELOGI("XDR: edramdump {} after the resolve to {:08X}", ed_path,
+               written_address);
+        ed_dfn.vkUnmapMemory(ed_device->device(), ed_memory);
+      }
+    }
+    ui::vulkan::util::DestroyAndNullHandle(ed_dfn.vkDestroyBuffer,
+                                           ed_device->device(), ed_buffer);
+    ui::vulkan::util::DestroyAndNullHandle(ed_dfn.vkFreeMemory,
+                                           ed_device->device(), ed_memory);
+  }
   // XeniaDestiny: ctl sbdump=<address> (diagnostic, synchronous, one shot).
   if (xdr.sb_dump_address && written_length &&
       xdr.sb_dump_address >= written_address &&

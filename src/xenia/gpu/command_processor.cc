@@ -204,6 +204,8 @@ void XdrGpuOnSwap() {
           } else if (k == "xferskip") {
             g.xfer_skip_mask = uint32_t(value);
             XELOGI("XDR: gpu ctl xferskip {:X}", g.xfer_skip_mask);
+          } else if (k == "edramdump") {
+            g.edram_dump_address = uint32_t(value);
           } else if (k == "sbdump") {
             g.sb_dump_address = uint32_t(value);
           } else if (k == "scalediag") {

@@ -71,6 +71,10 @@ struct XdrGpuState {
   // XeniaDestiny: ctl xferskip=<mask> - skip render target ownership transfers
   // whose TransferMode index bit is set (diagnostic bisection, scaled only).
   uint32_t xfer_skip_mask = 0;
+  // XeniaDestiny: ctl edramdump=<guest address> - after the next resolve whose
+  // written range contains it, the whole host EDRAM buffer (scaled) into
+  // <XDR_DUMP_DIR>/edram_<address>.bin (diagnostic, one shot).
+  uint32_t edram_dump_address = 0;
   uint32_t scale_diag_lines = 0;
   uint32_t viz_mode = 0;
   // Host-counted ZPD (EVENT_WRITE_ZPD) sample counts instead of the fake.
