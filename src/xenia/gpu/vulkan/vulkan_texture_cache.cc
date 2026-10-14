@@ -944,9 +944,22 @@ VkImageView VulkanTextureCache::RequestSwapTexture(
 
 bool VulkanTextureCache::IsScaledResolveSupportedForFormat(
     TextureKey key) const {
-  // Check if the format has a valid host format pair, meaning we can handle it
+  // XeniaDestiny: as D3D12TextureCache - only formats whose load shader (the
+  // one LoadTextureDataFromResidentMemoryImpl picks for this key) has a scaled
+  // variant; otherwise a scaled texture could never be loaded.
   const HostFormatPair& host_format_pair = GetHostFormatPair(key);
-  return host_format_pair.format_unsigned.format != VK_FORMAT_UNDEFINED;
+  bool host_format_is_signed;
+  if (IsSignedVersionSeparateForFormat(key)) {
+    host_format_is_signed = bool(key.signed_separate);
+  } else {
+    host_format_is_signed =
+        host_format_pair.format_unsigned.load_shader == kLoadShaderIndexUnknown;
+  }
+  LoadShaderIndex load_shader =
+      host_format_is_signed ? host_format_pair.format_signed.load_shader
+                            : host_format_pair.format_unsigned.load_shader;
+  return load_shader != kLoadShaderIndexUnknown &&
+         load_pipelines_scaled_[load_shader] != VK_NULL_HANDLE;
 }
 
 bool VulkanTextureCache::IsSignedVersionSeparateForFormat(
@@ -2926,7 +2939,9 @@ bool VulkanTextureCache::EnsureScaledResolveMemoryCommitted(
         VkBufferCreateInfo buffer_create_info = {};
         buffer_create_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         buffer_create_info.size = new_buffer.size;
-        buffer_create_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        // XeniaDestiny: transfer source for the XdrGpu rbk readback.
+        buffer_create_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                   VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
         buffer_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
         VmaAllocationCreateInfo allocation_create_info = {};
@@ -3097,7 +3112,9 @@ bool VulkanTextureCache::InitializeSparseScaledResolve() {
     buffer_create_info.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
                                VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;
     buffer_create_info.size = kScaledResolveSparseBufferSize;
-    buffer_create_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    // XeniaDestiny: transfer source for the XdrGpu rbk readback.
+    buffer_create_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                               VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     buffer_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
     VkBuffer buffer;

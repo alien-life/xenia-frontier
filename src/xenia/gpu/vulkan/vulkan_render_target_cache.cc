@@ -1034,9 +1034,13 @@ bool VulkanRenderTargetCache::Resolve(const Memory& memory,
                                       VulkanSharedMemory& shared_memory,
                                       VulkanTextureCache& texture_cache,
                                       uint32_t& written_address_out,
-                                      uint32_t& written_length_out) {
+                                      uint32_t& written_length_out,
+                                      XdrResolveOut* xdr_out) {
   written_address_out = 0;
   written_length_out = 0;
+  if (xdr_out) {
+    *xdr_out = XdrResolveOut();
+  }
 
   bool draw_resolution_scaled = IsDrawResolutionScaled();
 
@@ -1046,6 +1050,11 @@ bool VulkanRenderTargetCache::Resolve(const Memory& memory,
           draw_resolution_scale_y(), IsFixedRG16TruncatedToMinus1To1(),
           IsFixedRGBA16TruncatedToMinus1To1(), resolve_info)) {
     return false;
+  }
+  if (xdr_out) {
+    // XeniaDestiny: the destination format normalized by GetResolveInfo (the
+    // one the written extent is calculated with), for the scaled readback.
+    xdr_out->copy_dest_info = resolve_info.copy_dest_info;
   }
 
   // Nothing to copy/clear.
@@ -1220,22 +1229,20 @@ bool VulkanRenderTargetCache::Resolve(const Memory& memory,
             VkBuffer scaled_buffer =
                 texture_cache.GetCurrentScaledResolveBuffer();
             if (scaled_buffer != VK_NULL_HANDLE) {
-              VkBufferMemoryBarrier buffer_barrier = {};
-              buffer_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-              // More specific: previous compute shader reads to compute shader
-              // write
-              buffer_barrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-              buffer_barrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-              buffer_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-              buffer_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-              buffer_barrier.buffer = scaled_buffer;
-              buffer_barrier.offset = 0;
-              buffer_barrier.size = VK_WHOLE_SIZE;
-
-              command_buffer.CmdVkPipelineBarrier(
-                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,  // From compute shader
-                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,  // To compute shader
-                  0, 0, nullptr, 1, &buffer_barrier, 0, nullptr);
+              // XeniaDestiny: through the command processor's barrier queue
+              // (submitted, with the render pass ended, by SubmitBarriers
+              // below) instead of a raw vkCmdPipelineBarrier, which could be
+              // recorded inside the render pass. Also orders after transfer
+              // reads (the XdrGpu rbk readback copies from this buffer).
+              command_processor_.PushBufferMemoryBarrier(
+                  scaled_buffer, 0, VK_WHOLE_SIZE,
+                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                      VK_PIPELINE_STAGE_TRANSFER_BIT,
+                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                  VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                      VK_ACCESS_TRANSFER_READ_BIT,
+                  VK_ACCESS_SHADER_WRITE_BIT, VK_QUEUE_FAMILY_IGNORED,
+                  VK_QUEUE_FAMILY_IGNORED, false);
             }
           }
           UseEdramBuffer(EdramBufferUsage::kComputeRead);
@@ -1273,20 +1280,16 @@ bool VulkanRenderTargetCache::Resolve(const Memory& memory,
             VkBuffer scaled_buffer =
                 texture_cache.GetCurrentScaledResolveBuffer();
             if (scaled_buffer != VK_NULL_HANDLE) {
-              VkBufferMemoryBarrier buffer_barrier = {};
-              buffer_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-              buffer_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-              buffer_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-              buffer_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-              buffer_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-              buffer_barrier.buffer = scaled_buffer;
-              buffer_barrier.offset = 0;
-              buffer_barrier.size = VK_WHOLE_SIZE;
-
-              command_buffer.CmdVkPipelineBarrier(
+              // XeniaDestiny: queued (see above); the readers are the texture
+              // load compute shaders and the XdrGpu rbk readback copy.
+              command_processor_.PushBufferMemoryBarrier(
+                  scaled_buffer, 0, VK_WHOLE_SIZE,
                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1,
-                  &buffer_barrier, 0, nullptr);
+                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                      VK_PIPELINE_STAGE_TRANSFER_BIT,
+                  VK_ACCESS_SHADER_WRITE_BIT,
+                  VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+                  VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, false);
             }
           }
 
@@ -1296,6 +1299,9 @@ bool VulkanRenderTargetCache::Resolve(const Memory& memory,
               resolve_info.copy_dest_extent_length);
           written_address_out = resolve_info.copy_dest_extent_start;
           written_length_out = resolve_info.copy_dest_extent_length;
+          if (xdr_out) {
+            xdr_out->written_scaled = scaled_buffer_ready;
+          }
           copied = true;
         }
       }

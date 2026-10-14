@@ -32,6 +32,7 @@
 #include "xenia/gpu/registers.h"
 #include "xenia/gpu/shader.h"
 #include "xenia/gpu/spirv_shader_translator.h"
+#include "xenia/gpu/texture_info.h"  // XeniaDestiny: scaled rbk texel size
 #include "xenia/gpu/vulkan/vulkan_pipeline_cache.h"
 #include "xenia/gpu/vulkan/vulkan_render_target_cache.h"
 #include "xenia/gpu/vulkan/vulkan_shader.h"
@@ -3459,8 +3460,10 @@ bool VulkanCommandProcessor::IssueCopy() {
   }
 
   uint32_t written_address, written_length;
+  VulkanRenderTargetCache::XdrResolveOut xdr_resolve_out;  // XeniaDestiny
   if (!render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_,
-                                     written_address, written_length)) {
+                                     written_address, written_length,
+                                     &xdr_resolve_out)) {
     return false;
   }
 
@@ -3483,8 +3486,51 @@ bool VulkanCommandProcessor::IssueCopy() {
   bool xdr_rbk = xdr.resolve_readback_max && written_length &&
                  written_length <= xdr.resolve_readback_max &&
                  written_length <= (16u << 20);
+  // XeniaDestiny: with draw resolution scaling the resolve wrote the scaled
+  // resolve buffer (the one current in the texture cache), not the shared
+  // memory: copy the scaled bytes back and keep one host sample per guest texel
+  // (XdrRbkDownscale) when writing guest memory.
+  VkBuffer xdr_rbk_source = shared_memory_->buffer();
+  VkDeviceSize xdr_rbk_source_offset = written_address;
+  uint32_t xdr_rbk_copy_length = written_length;
+  uint32_t xdr_rbk_scale_x = 1, xdr_rbk_scale_y = 1, xdr_rbk_texel_log2 = 0;
+  if (xdr_rbk && xdr_resolve_out.written_scaled) {
+    xdr_rbk = false;
+    const FormatInfo* dest_format_info = FormatInfo::Get(xenos::TextureFormat(
+        uint32_t(xdr_resolve_out.copy_dest_info.copy_dest_format)));
+    uint32_t texel_log2 =
+        xe::log2_floor(std::max(dest_format_info->bits_per_pixel >> 3, 1u));
+    uint32_t group_mask = (texel_log2 <= 2 ? 128u : 64u) - 1;
+    uint32_t scale_x = texture_cache_->draw_resolution_scale_x();
+    uint32_t scale_y = texture_cache_->draw_resolution_scale_y();
+    uint64_t scaled_start = uint64_t(written_address) * scale_x * scale_y;
+    uint64_t buffer_base =
+        texture_cache_->GetCurrentScaledResolveBufferBaseOffset();
+    VkBuffer scaled_buffer = texture_cache_->GetCurrentScaledResolveBuffer();
+    if (texel_log2 <= 3 && !(written_address & group_mask) &&
+        !(written_length & group_mask) && scaled_buffer != VK_NULL_HANDLE &&
+        scaled_start >= buffer_base) {
+      xdr_rbk = true;
+      xdr_rbk_source = scaled_buffer;
+      xdr_rbk_source_offset = scaled_start - buffer_base;
+      xdr_rbk_copy_length = written_length * scale_x * scale_y;
+      xdr_rbk_scale_x = scale_x;
+      xdr_rbk_scale_y = scale_y;
+      xdr_rbk_texel_log2 = texel_log2;
+    } else {
+      static uint32_t xdr_rbk_skip_lines = 0;
+      if (xdr_rbk_skip_lines < 20) {
+        ++xdr_rbk_skip_lines;
+        XELOGW(
+            "XDR: scaled resolve readback skipped: {:08X} +{:X} texel 2^{} "
+            "buffer {}",
+            written_address, written_length, texel_log2,
+            scaled_buffer != VK_NULL_HANDLE ? "ok" : "none");
+      }
+    }
+  }
   if (xdr_rbk && xdr.resolve_readback_async &&
-      written_length <= kXdrRbkRingSize / 4) {
+      xdr_rbk_copy_length <= kXdrRbkRingSize / 4) {
     xdr_rbk = false;
     const ui::vulkan::VulkanDevice* const rb_device = GetVulkanDevice();
     const ui::vulkan::VulkanDevice::Functions& rb_dfn = rb_device->functions();
@@ -3502,7 +3548,7 @@ bool VulkanCommandProcessor::IssueCopy() {
     }
     if (xdr_rbk_ring_mapping_) {
       // Contiguous space in the ring (skip the tail end if it doesn't fit).
-      uint32_t length_aligned = xe::align(written_length, uint32_t(256));
+      uint32_t length_aligned = xe::align(xdr_rbk_copy_length, uint32_t(256));
       uint64_t head = xdr_rbk_ring_head_;
       uint64_t offset_in_ring = head % kXdrRbkRingSize;
       if (offset_in_ring + length_aligned > kXdrRbkRingSize) {
@@ -3515,15 +3561,18 @@ bool VulkanCommandProcessor::IssueCopy() {
       if (head + length_aligned - xdr_rbk_ring_tail_ <= kXdrRbkRingSize &&
           BeginSubmission(true)) {
         xdr_rbk_ring_head_ = head + length_aligned;
-        shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
+        if (xdr_rbk_scale_x * xdr_rbk_scale_y <= 1) {
+          shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
+        }
         SubmitBarriers(true);
         VkBufferCopy* rb_region =
-            deferred_command_buffer_.CmdCopyBufferEmplace(
-                shared_memory_->buffer(), xdr_rbk_ring_, 1);
-        rb_region->srcOffset = written_address;
+            deferred_command_buffer_.CmdCopyBufferEmplace(xdr_rbk_source,
+                                                          xdr_rbk_ring_, 1);
+        rb_region->srcOffset = xdr_rbk_source_offset;
         rb_region->dstOffset = offset_in_ring;
-        rb_region->size = written_length;
-        PushBufferMemoryBarrier(xdr_rbk_ring_, offset_in_ring, written_length,
+        rb_region->size = xdr_rbk_copy_length;
+        PushBufferMemoryBarrier(xdr_rbk_ring_, offset_in_ring,
+                                xdr_rbk_copy_length,
                                 VK_PIPELINE_STAGE_TRANSFER_BIT,
                                 VK_PIPELINE_STAGE_HOST_BIT,
                                 VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -3533,20 +3582,24 @@ bool VulkanCommandProcessor::IssueCopy() {
         pending.ring_offset = head;
         pending.guest_address = written_address;
         pending.length = written_length;
+        pending.copy_length = xdr_rbk_copy_length;
+        pending.scale_x = uint8_t(xdr_rbk_scale_x);
+        pending.scale_y = uint8_t(xdr_rbk_scale_y);
+        pending.texel_log2 = uint8_t(xdr_rbk_texel_log2);
       }
     }
   }
   if (xdr_rbk) {
     const ui::vulkan::VulkanDevice* const rb_device = GetVulkanDevice();
     const ui::vulkan::VulkanDevice::Functions& rb_dfn = rb_device->functions();
-    if (xdr_rbk_size_ < written_length) {
+    if (xdr_rbk_size_ < xdr_rbk_copy_length) {
       ui::vulkan::util::DestroyAndNullHandle(rb_dfn.vkDestroyBuffer,
                                              rb_device->device(),
                                              xdr_rbk_buffer_);
       ui::vulkan::util::DestroyAndNullHandle(
           rb_dfn.vkFreeMemory, rb_device->device(), xdr_rbk_memory_);
       xdr_rbk_size_ = 0;
-      uint32_t size = std::max(written_length, uint32_t(64 << 10));
+      uint32_t size = std::max(xdr_rbk_copy_length, uint32_t(64 << 10));
       if (ui::vulkan::util::CreateDedicatedAllocationBuffer(
               rb_device, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
               ui::vulkan::util::MemoryPurpose::kReadback, xdr_rbk_buffer_,
@@ -3554,14 +3607,16 @@ bool VulkanCommandProcessor::IssueCopy() {
         xdr_rbk_size_ = size;
       }
     }
-    if (xdr_rbk_size_ >= written_length && BeginSubmission(true)) {
-      shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
+    if (xdr_rbk_size_ >= xdr_rbk_copy_length && BeginSubmission(true)) {
+      if (xdr_rbk_scale_x * xdr_rbk_scale_y <= 1) {
+        shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
+      }
       SubmitBarriers(true);
       VkBufferCopy* rb_region = deferred_command_buffer_.CmdCopyBufferEmplace(
-          shared_memory_->buffer(), xdr_rbk_buffer_, 1);
-      rb_region->srcOffset = written_address;
+          xdr_rbk_source, xdr_rbk_buffer_, 1);
+      rb_region->srcOffset = xdr_rbk_source_offset;
       rb_region->dstOffset = 0;
-      rb_region->size = written_length;
+      rb_region->size = xdr_rbk_copy_length;
       PushBufferMemoryBarrier(xdr_rbk_buffer_, 0, VK_WHOLE_SIZE,
                               VK_PIPELINE_STAGE_TRANSFER_BIT,
                               VK_PIPELINE_STAGE_HOST_BIT,
@@ -3579,8 +3634,9 @@ bool VulkanCommandProcessor::IssueCopy() {
           range.size = VK_WHOLE_SIZE;
           rb_dfn.vkInvalidateMappedMemoryRanges(rb_device->device(), 1,
                                                 &range);
-          std::memcpy(memory_->TranslatePhysical(written_address), rb_mapping,
-                      written_length);
+          XdrRbkWriteGuest(written_address, written_length, rb_mapping,
+                           xdr_rbk_scale_x, xdr_rbk_scale_y,
+                           xdr_rbk_texel_log2);
           rb_dfn.vkUnmapMemory(rb_device->device(), xdr_rbk_memory_);
           ++xdr.resolves_read_back;
           xdr.resolve_bytes_read_back += written_length;
@@ -3590,6 +3646,75 @@ bool VulkanCommandProcessor::IssueCopy() {
   }
 
   return true;
+}
+
+// XeniaDestiny: writes a resolve read back from the GPU to guest memory. With
+// draw resolution scaling (scale_x * scale_y > 1), the source is the scaled
+// resolve buffer's layout (texture_address.xesli,
+// XeniaTextureGetResolutionScaledAddressing: each guest group of 128 bytes, 64
+// for 64bpp texels, is followed by its scale_x * scale_y host groups of the
+// same shape), and one host texel per guest texel is kept - the center one of
+// its scale_x x scale_y block, as xenia-canary's resolve_downscale.cs.xesl
+// with readback_resolve_half_pixel_offset. A pure relocation, so any format.
+void VulkanCommandProcessor::XdrRbkWriteGuest(uint32_t guest_address,
+                                              uint32_t length,
+                                              const void* source,
+                                              uint32_t scale_x,
+                                              uint32_t scale_y,
+                                              uint32_t texel_log2) {
+  uint8_t* dest = memory_->TranslatePhysical<uint8_t*>(guest_address);
+  if (scale_x * scale_y <= 1) {
+    std::memcpy(dest, source, length);
+    return;
+  }
+  const uint8_t* source_bytes = static_cast<const uint8_t*>(source);
+  uint32_t group_log2 = texel_log2 <= 2 ? 7 : 6;
+  uint32_t group_bytes = uint32_t(1) << group_log2;
+  uint32_t group_blocks_x_log2 = texel_log2 >= 3 ? 5 - texel_log2 : 4;
+  uint32_t group_blocks_y_log2 = 3 - std::min(texel_log2, uint32_t(2));
+  uint32_t group_width_bytes_log2 = group_blocks_x_log2 + texel_log2;
+  uint32_t texel_bytes = uint32_t(1) << texel_log2;
+  uint32_t sample_x = scale_x >> 1, sample_y = scale_y >> 1;
+  size_t group_bytes_scaled = size_t(group_bytes) * scale_x * scale_y;
+  uint32_t group_count = length >> group_log2;
+  uint32_t group_texels = group_bytes >> texel_log2;
+  for (uint32_t group = 0; group < group_count; ++group) {
+    const uint8_t* group_source = source_bytes + group * group_bytes_scaled;
+    uint8_t* group_dest = dest + (size_t(group) << group_log2);
+    for (uint32_t b = 0; b < group_texels; ++b) {
+      // The guest texel's position in its group from the tiled address bits.
+      uint32_t px, py;
+      switch (texel_log2) {
+        case 0:  // X0 X1 X2 Y1 Y0 Y2 X3
+          px = (b & 7) | (((b >> 6) & 1) << 3);
+          py = ((b >> 4) & 1) | (((b >> 3) & 1) << 1) | (((b >> 5) & 1) << 2);
+          break;
+        case 1:  // X0 X1 X2 Y0 Y1 X3
+          px = (b & 7) | (((b >> 5) & 1) << 3);
+          py = (b >> 3) & 3;
+          break;
+        case 2:  // X0 X1 Y0 X2 X3
+          px = (b & 3) | (((b >> 3) & 3) << 2);
+          py = (b >> 2) & 1;
+          break;
+        default:  // 64bpp: X0 Y0 X1
+          px = (b & 1) | (((b >> 2) & 1) << 1);
+          py = (b >> 1) & 1;
+          break;
+      }
+      uint32_t host_x = px * scale_x + sample_x;
+      uint32_t host_y = py * scale_y + sample_y;
+      uint32_t host_group_index = (host_x >> group_blocks_x_log2) * scale_y +
+                                  (host_y >> group_blocks_y_log2);
+      uint32_t pos_x = host_x & ((uint32_t(1) << group_blocks_x_log2) - 1);
+      uint32_t pos_y = host_y & ((uint32_t(1) << group_blocks_y_log2) - 1);
+      uint32_t offset =
+          (host_group_index << (group_width_bytes_log2 + group_blocks_y_log2)) |
+          (pos_y << group_width_bytes_log2) | (pos_x << texel_log2);
+      std::memcpy(group_dest + (size_t(b) << texel_log2),
+                  group_source + offset, texel_bytes);
+    }
+  }
 }
 
 // XeniaDestiny: async resolve readback - copy finished ring entries into
@@ -3617,12 +3742,12 @@ void VulkanCommandProcessor::XdrRbkHarvest() {
       rb_dfn.vkInvalidateMappedMemoryRanges(rb_device->device(), 1, &range);
       invalidated = true;
     }
-    std::memcpy(memory_->TranslatePhysical(pending.guest_address),
-                reinterpret_cast<const uint8_t*>(xdr_rbk_ring_mapping_) +
-                    pending.ring_offset % kXdrRbkRingSize,
-                pending.length);
+    XdrRbkWriteGuest(pending.guest_address, pending.length,
+                     reinterpret_cast<const uint8_t*>(xdr_rbk_ring_mapping_) +
+                         pending.ring_offset % kXdrRbkRingSize,
+                     pending.scale_x, pending.scale_y, pending.texel_log2);
     xdr_rbk_ring_tail_ =
-        pending.ring_offset + xe::align(pending.length, uint32_t(256));
+        pending.ring_offset + xe::align(pending.copy_length, uint32_t(256));
     ++xdr.resolves_read_back;
     xdr.resolve_bytes_read_back += pending.length;
   }
@@ -3682,7 +3807,7 @@ void VulkanCommandProcessor::XdrVizHarvest() {
                                ? uint64_t(std::max(
                                      cvars::query_occlusion_fake_sample_count,
                                      0))
-                               : report.samples;
+                               : XdrZpdGuestSamples(report.samples);
           XdrZpdWrite(report.end_address, count);
           if (xdr_zpd_awaiting_) {
             --xdr_zpd_awaiting_;
@@ -3711,6 +3836,19 @@ void VulkanCommandProcessor::XdrVizHarvest() {
       XdrVizRetire(slot.instance, instance);
     }
   }
+}
+
+// XeniaDestiny: with draw resolution scaling, every guest pixel is
+// scale_x * scale_y host pixels, so host occlusion counts are that many times
+// the guest's. Rounded up, so a draw with any visible host sample stays visible.
+uint64_t VulkanCommandProcessor::XdrZpdGuestSamples(
+    uint64_t host_samples) const {
+  uint64_t scale_area = uint64_t(texture_cache_->draw_resolution_scale_x()) *
+                        texture_cache_->draw_resolution_scale_y();
+  if (scale_area <= 1) {
+    return host_samples;
+  }
+  return (host_samples + scale_area - 1) / scale_area;
 }
 
 void VulkanCommandProcessor::XdrZpdWrite(uint32_t address, uint64_t count) {
@@ -3755,7 +3893,7 @@ bool VulkanCommandProcessor::XdrZpdEvent(uint32_t address, bool is_end) {
     uint64_t count =
         report.fallback
             ? uint64_t(std::max(cvars::query_occlusion_fake_sample_count, 0))
-            : report.samples;
+            : XdrZpdGuestSamples(report.samples);
     XdrZpdWrite(address, count);
     xdr_zpd_reports_.erase(report_it);
     return true;

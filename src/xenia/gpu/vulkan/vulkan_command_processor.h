@@ -516,6 +516,7 @@ class VulkanCommandProcessor : public CommandProcessor {
   uint64_t xdr_zpd_next_report_ = 1;
   uint64_t xdr_zpd_current_ = 0;
   void XdrZpdWrite(uint32_t address, uint64_t count);
+  uint64_t XdrZpdGuestSamples(uint64_t host_samples) const;
   std::deque<XdrVizSlot> xdr_viz_slots_;
   struct XdrVizInstance {
     uint32_t id = 0;
@@ -551,9 +552,17 @@ class VulkanCommandProcessor : public CommandProcessor {
     uint64_t ring_offset;  // monotonic
     uint32_t guest_address;
     uint32_t length;
+    // Bytes in the ring (length x the scale area for a scaled resolve).
+    uint32_t copy_length;
+    uint8_t scale_x;
+    uint8_t scale_y;
+    uint8_t texel_log2;
   };
   std::deque<XdrRbkPending> xdr_rbk_pending_;
   void XdrRbkHarvest();
+  void XdrRbkWriteGuest(uint32_t guest_address, uint32_t length,
+                        const void* source, uint32_t scale_x, uint32_t scale_y,
+                        uint32_t texel_log2);
   VkBuffer xdr_rbk_buffer_ = VK_NULL_HANDLE;
   VkDeviceMemory xdr_rbk_memory_ = VK_NULL_HANDLE;
   uint32_t xdr_rbk_size_ = 0;
