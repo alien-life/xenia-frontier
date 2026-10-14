@@ -141,6 +141,12 @@ void XdrGpuOnSwap() {
               cpu::xdr_wwatch::Control(addr, len, g.wwatch_max);
               continue;
             }
+            // XeniaDestiny: skipps as an unsigned 64-bit hash (%lli clamps
+            // hashes >= 0x8000000000000000).
+            if (std::strcmp(xkey, "skipps") == 0) {
+              g.skip_ps = std::strtoull(xval, nullptr, 0);
+              continue;
+            }
             if (std::strcmp(xkey, "wwatch_n") == 0) {
               g.wwatch_max = uint32_t(std::strtoul(xval, nullptr, 0));
               continue;
