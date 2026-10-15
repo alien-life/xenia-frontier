@@ -9,12 +9,32 @@
 
 #include "xenia/hid/input_system.h"
 
+#include <atomic>
+#include <cstdlib>
+
 #include "xenia/base/profiling.h"
 #include "xenia/hid/hid_flags.h"
 #include "xenia/hid/input_driver.h"
 
 namespace xe {
 namespace hid {
+
+// XeniaDestiny (PT5-E1b): see XdrPadSample in input_system.h.
+namespace {
+std::atomic<uint16_t> g_xdr_buttons{0};
+std::atomic<uint64_t> g_xdr_seq{0};
+const bool g_xdr_record = [] {
+  const char* v = std::getenv("XDR_NOTICE");
+  return v != nullptr && *v != '\0';
+}();
+}  // namespace
+
+XdrPadSample XdrLastPadUser0() {
+  XdrPadSample out;
+  out.buttons = g_xdr_buttons.load(std::memory_order_relaxed);
+  out.seq = g_xdr_seq.load(std::memory_order_relaxed);
+  return out;
+}
 
 InputSystem::InputSystem(xe::ui::Window* window) : window_(window) {}
 
@@ -53,6 +73,11 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
       any_connected = true;
     }
     if (result == X_ERROR_SUCCESS) {
+      if (g_xdr_record && out_state && (user_index & 0xFF) == 0) {
+        // XeniaDestiny (PT5-E1b): the notice's hold prompt reads the X button of user 0 here (xdr_notice_overlay.cc).
+        g_xdr_buttons.store(static_cast<uint16_t>(out_state->gamepad.buttons), std::memory_order_relaxed);
+        g_xdr_seq.fetch_add(1, std::memory_order_relaxed);
+      }
       return result;
     }
   }

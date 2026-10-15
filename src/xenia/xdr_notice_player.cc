@@ -13,6 +13,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -53,6 +54,21 @@ constexpr int kTries = 3;
 constexpr int kSettleMs = 350;                     // SETTLE
 
 std::atomic<Emulator*> g_emulator{nullptr};
+
+// XeniaDestiny (PT5-E): the last position a safe-point read saw (Where, Teleport), for the overlay's marker distances. The overlay
+// must not read guest memory through Resolve every frame: QueryProtect takes the emulator's global critical region on the UI thread.
+std::mutex g_last_mu;
+Vec3 g_last_pos;
+std::chrono::steady_clock::time_point g_last_at;
+bool g_have_last = false;
+constexpr double kLastPosMaxAgeS = 3.0;
+
+void RememberPos(const Vec3& v) {
+  std::lock_guard<std::mutex> lock(g_last_mu);
+  g_last_pos = v;
+  g_last_at = std::chrono::steady_clock::now();
+  g_have_last = true;
+}
 
 // The same rules as xdr_pine's Resolve: a guest range that is readable (writable for a write), in one heap; a physical heap write
 // returns the physical alias and the heap, whose watch callbacks are then triggered.
@@ -221,6 +237,27 @@ uint32_t AtSafePoint(std::function<void()> work, uint32_t* wait_ms) {
   return rs.rc;
 }
 
+// XeniaDestiny (PT5-E1b): writes n bytes of `buf` at addr through Resolve (one range, every byte checked). Game thread only.
+bool WriteBytes(Memory* memory, uint32_t addr, const uint8_t* buf, uint32_t n, std::string* why) {
+  PhysicalHeap* ph = nullptr;
+  const char* w = "";
+  uint8_t* p = Resolve(memory, addr, n, true, &ph, &w);
+  if (!p) {
+    *why = fmt::format("write {:08X}+{}: {}", addr, n, w);
+    return false;
+  }
+  std::memcpy(p, buf, n);
+  if (ph) ph->TriggerCallbacks(xe::global_critical_region::AcquireDirect(), addr, n, true, true);
+  return true;
+}
+
+void PutU32BE(uint8_t* p, uint32_t v) {
+  p[0] = uint8_t(v >> 24);
+  p[1] = uint8_t(v >> 16);
+  p[2] = uint8_t(v >> 8);
+  p[3] = uint8_t(v);
+}
+
 std::string RcText(uint32_t rc) {
   switch (rc) {
     case xdr_xcall::kRcNoSafePoint: return "no safe point (the PINE channel is not on: run with --pine xenia)";
@@ -233,6 +270,178 @@ std::string RcText(uint32_t rc) {
 }  // namespace
 
 void SetEmulator(Emulator* emulator) { g_emulator.store(emulator); }
+
+bool PlayerPositionNow(Vec3* out) {
+  std::lock_guard<std::mutex> lock(g_last_mu);
+  if (!g_have_last) return false;
+  if (std::chrono::duration<double>(std::chrono::steady_clock::now() - g_last_at).count() > kLastPosMaxAgeS) return false;
+  *out = g_last_pos;
+  return true;
+}
+
+namespace {
+constexpr uint32_t kCamGlobal = 0x835BA060u;  // the camera global (CAMERA.md)
+constexpr uint32_t kCamEye = 0x0C, kCamFwd = 0x44, kCamUp = 0x50, kCamHfov = 0x2E0, kCamSize = 0x2E4;
+struct CamCache {
+  uint32_t g = 0;
+  bool valid = false;
+  std::chrono::steady_clock::time_point checked_at{};
+};
+CamCache g_cam;
+
+float LoadF32(const uint8_t* p) {
+  uint32_t bits = xe::load_and_swap<uint32_t>(p);
+  float f;
+  std::memcpy(&f, &bits, 4);
+  return f;
+}
+
+bool Vec3Ok(const double v[3], double lo, double hi) {
+  for (int k = 0; k < 3; ++k) {
+    if (!std::isfinite(v[k])) return false;
+  }
+  const double len = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+  return len >= lo && len <= hi;
+}
+}  // namespace
+
+bool ReadCameraState(CameraState* out) {
+  out->ok = false;
+  Emulator* emu = g_emulator.load();
+  if (!emu || !emu->memory()) return false;
+  Memory* memory = emu->memory();
+  const uint8_t* slot = memory->TranslateVirtual<const uint8_t*>(kCamGlobal);
+  if (!slot) return false;
+  const uint32_t g = xe::load_and_swap<uint32_t>(slot);
+  if (g < kMinAddr) return false;
+  const auto now = std::chrono::steady_clock::now();
+  // the checked path: when G changes, and at most once a second otherwise (a failed check is retried after a second)
+  if (g != g_cam.g || now - g_cam.checked_at >= std::chrono::seconds(1)) {
+    PhysicalHeap* ph = nullptr;
+    const char* why = "";
+    g_cam.valid = Resolve(memory, g, kCamSize, false, &ph, &why) != nullptr;
+    g_cam.g = g;
+    g_cam.checked_at = now;
+  }
+  if (!g_cam.valid) return false;
+  const uint8_t* base = memory->TranslateVirtual<const uint8_t*>(g);
+  if (!base) return false;
+  double eye[3], fwd[3], up[3];
+  for (int k = 0; k < 3; ++k) {
+    eye[k] = LoadF32(base + kCamEye + 4 * k);
+    fwd[k] = LoadF32(base + kCamFwd + 4 * k);
+    up[k] = LoadF32(base + kCamUp + 4 * k);
+  }
+  const double hfov = LoadF32(base + kCamHfov);
+  // reject anything that is not a camera: finite vectors of about unit length, a field of view between 5 and 140 degrees
+  if (!Vec3Ok(eye, 0.0, 1e6) || !Vec3Ok(fwd, 0.5, 1.5) || !Vec3Ok(up, 0.5, 1.5)) return false;
+  if (!std::isfinite(hfov) || hfov < 0.09 || hfov > 2.45) return false;
+  const double dot = fwd[0] * up[0] + fwd[1] * up[1] + fwd[2] * up[2];
+  if (std::fabs(dot) > 0.25) return false;
+  for (int k = 0; k < 3; ++k) {
+    out->eye[k] = eye[k];
+    out->fwd[k] = fwd[k];
+    out->up[k] = up[k];
+  }
+  out->hfov = hfov;
+  out->ok = true;
+  return true;
+}
+
+GhostResult SetGhostBoxes(const std::vector<std::array<double, 6>>& boxes, uint32_t addr) {
+  GhostResult out;
+  if (boxes.size() > kGhostLightMaxBoxes) {
+    out.why = fmt::format("{} boxes: the table holds {}", boxes.size(), kGhostLightMaxBoxes);
+    return out;
+  }
+  for (const auto& bx : boxes) {
+    for (double v : bx) {
+      if (!std::isfinite(v)) {
+        out.why = "a box has a value that is not finite";
+        return out;
+      }
+    }
+    if (!(bx[0] < bx[3] && bx[1] < bx[4] && bx[2] < bx[5])) {
+      out.why = "a box is not min < max on every axis";
+      return out;
+    }
+  }
+  const uint64_t bytes = 4 + 24ull * boxes.size();
+  if (addr < kGhostLightTab || uint64_t(addr) + bytes > kGhostLightEnd) {
+    out.why = fmt::format("address 0x{:08X} (+{} bytes) is outside the table 0x{:08X}..0x{:08X}", addr, bytes, kGhostLightTab,
+                          kGhostLightEnd);
+    return out;
+  }
+  Emulator* emu = g_emulator.load();
+  if (!emu || !emu->memory()) {
+    out.why = "no emulator";
+    return out;
+  }
+  Memory* memory = emu->memory();
+  auto ok = std::make_shared<bool>(false);
+  auto why = std::make_shared<std::string>();
+  auto verified = std::make_shared<bool>(false);
+  auto count_back = std::make_shared<uint32_t>(0);
+  std::vector<std::array<double, 6>> copy = boxes;
+  uint32_t rc = AtSafePoint([memory, ok, why, verified, count_back, copy, addr]() {
+    std::string err;
+    uint8_t zero[4] = {0, 0, 0, 0};
+    // count 0 first (no box is on while the rest is written), then the boxes, then the count
+    if (!WriteBytes(memory, addr, zero, 4, &err)) {
+      *why = err;
+      return;
+    }
+    std::vector<uint8_t> body(24 * copy.size());
+    for (size_t i = 0; i < copy.size(); ++i) {
+      for (int k = 0; k < 6; ++k) {
+        float f = float(copy[i][k]);
+        uint32_t bits;
+        std::memcpy(&bits, &f, 4);
+        PutU32BE(&body[24 * i + 4 * k], bits);
+      }
+    }
+    if (!body.empty() && !WriteBytes(memory, addr + 4, body.data(), uint32_t(body.size()), &err)) {
+      *why = err;
+      return;
+    }
+    uint8_t cnt[4];
+    PutU32BE(cnt, uint32_t(copy.size()));
+    if (!WriteBytes(memory, addr, cnt, 4, &err)) {
+      *why = err;
+      return;
+    }
+    // read back: the count, and the first box's first word
+    PhysicalHeap* ph = nullptr;
+    const char* w = "";
+    const uint8_t* p = Resolve(memory, addr, 4 + (copy.empty() ? 0 : 24), false, &ph, &w);
+    if (!p) {
+      *why = std::string("read back: ") + w;
+      return;
+    }
+    *count_back = xe::load_and_swap<uint32_t>(p);
+    bool same = *count_back == copy.size();
+    if (same && !copy.empty()) {
+      float f = float(copy[0][0]);
+      uint32_t bits;
+      std::memcpy(&bits, &f, 4);
+      same = xe::load_and_swap<uint32_t>(p + 4) == bits;
+    }
+    *verified = same;
+    *ok = true;
+  }, nullptr);
+  if (rc != xdr_xcall::kRcOk) {
+    out.why = RcText(rc);
+    return out;
+  }
+  if (!*ok) {
+    out.why = *why;
+    return out;
+  }
+  out.ok = true;
+  out.count = uint32_t(copy.size());
+  out.verified = *verified;
+  return out;
+}
 
 WhereResult Where() {
   WhereResult out;
@@ -260,6 +469,7 @@ WhereResult Where() {
   }
   out.ok = true;
   out.pos = {result->pos.x, result->pos.y, result->pos.z};
+  RememberPos(out.pos);
   out.datum = result->datum;
   out.controller = int(result->controller);
   return out;
