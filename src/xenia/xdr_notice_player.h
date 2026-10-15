@@ -27,6 +27,7 @@ struct WhereResult {
   Vec3 pos;
   uint32_t datum = 0;
   int controller = -1;
+  std::string check;  // PT5-F: the camera cross-check of the chain: agree | third_person | unchecked (a stale read is ok = false)
 };
 
 struct TeleportResult {

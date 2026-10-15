@@ -320,6 +320,16 @@ std::string Esc(const std::string& s) {
   return out;
 }
 
+// XeniaDestiny (PT5-F): what the "where" log has already said (see HandlePlayerRequest). Client thread only.
+struct WhereLogState {
+  bool have_ok = false;
+  double x = 0, y = 0, z = 0;
+  std::string check;
+  long long ok_n = 0;
+  long long fail_n = 0;
+  std::string fail_why;
+};
+
 // XeniaDestiny (PT2-A follow-up): the server's "where" (the local player's position) and "teleport" (the local player to x, y, z),
 // each answered with one "reply" line. Runs on the client thread; the game-side work is at the xcall safe point (xdr_notice_player.cc).
 void HandlePlayerRequest(sock_t fd, const std::string& type, const std::map<std::string, Value>& m) {
@@ -327,13 +337,32 @@ void HandlePlayerRequest(sock_t fd, const std::string& type, const std::map<std:
   if (type == "where") {
     WhereResult r = Where();
     std::string line;
+    // XeniaDestiny (PT5-F): the server polls "where" every 0.4 s, so the log says what changed, not every reply: the first reply, a
+    // change of the failure text or of the camera check, a move of more than 1 m, and every 50th success / 20th failure.
+    static WhereLogState wl;
     if (r.ok) {
-      line = fmt::format("{{\"reply\":\"where\",\"req\":{},\"ok\":true,\"x\":{:.3f},\"y\":{:.3f},\"z\":{:.3f},\"datum\":\"0x{:08X}\",\"controller\":{}}}\n",
-                         req, r.pos.x, r.pos.y, r.pos.z, r.datum, r.controller);
-      Log(fmt::format("where req={} ok=true pos=({:.2f},{:.2f},{:.2f}) datum=0x{:08X}", req, r.pos.x, r.pos.y, r.pos.z, r.datum));
+      line = fmt::format("{{\"reply\":\"where\",\"req\":{},\"ok\":true,\"x\":{:.3f},\"y\":{:.3f},\"z\":{:.3f},\"datum\":\"0x{:08X}\",\"controller\":{},\"check\":\"{}\"}}\n",
+                         req, r.pos.x, r.pos.y, r.pos.z, r.datum, r.controller, r.check);
+      const bool moved = !wl.have_ok || std::hypot(r.pos.x - wl.x, r.pos.y - wl.y) > 1.0 || std::fabs(r.pos.z - wl.z) > 1.0;
+      ++wl.ok_n;
+      wl.fail_n = 0;
+      wl.fail_why.clear();
+      if (moved || r.check != wl.check || wl.ok_n % 50 == 0) {
+        Log(fmt::format("where req={} ok=true pos=({:.2f},{:.2f},{:.2f}) datum=0x{:08X} check={} n={}", req, r.pos.x, r.pos.y, r.pos.z, r.datum,
+                        r.check, wl.ok_n));
+      }
+      wl.have_ok = true;
+      wl.x = r.pos.x;
+      wl.y = r.pos.y;
+      wl.z = r.pos.z;
+      wl.check = r.check;
     } else {
       line = fmt::format("{{\"reply\":\"where\",\"req\":{},\"ok\":false,\"why\":\"{}\"}}\n", req, Esc(r.why));
-      Log(fmt::format("where req={} ok=false why={}", req, r.why));
+      ++wl.fail_n;
+      if (r.why != wl.fail_why || wl.fail_n % 20 == 1) {
+        Log(fmt::format("where req={} ok=false why={} (failures in a row: {})", req, r.why, wl.fail_n));
+      }
+      wl.fail_why = r.why;
     }
     SendAll(fd, line);
     return;

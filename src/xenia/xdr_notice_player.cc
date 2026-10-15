@@ -229,6 +229,56 @@ double Dist3(const Vec3& a, const Vec3& b) {
 }
 double Dist2(const Vec3& a, const Vec3& b) { return std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)); }
 
+// XeniaDestiny (PT5-F, 2026-10-15): the camera cross-check of the chain. The camera global G = *(0x835BA060) holds the eye at G+0x0C
+// and the forward vector at G+0x44; on foot the eye is the feet + (0, 0, 1.65) (research/playtest/pt5_e1a/CAMERA.md). The same rule as
+// tools/xops/teleport.py classify(): agree (within 3 m), third_person (a camera behind the player: the feet ahead of the eye along its
+// forward, lateral <= 1.5 m), else stale. A stale chain is never answered (where) nor written (teleport). Read at the safe point, with
+// the chain's own words. Runs on the game thread only.
+constexpr uint32_t kEyeGlobal = 0x835BA060u;
+constexpr uint32_t kEyeOff = 0x0C, kFwdOff = 0x44;
+constexpr double kAgreeM = 3.0;
+constexpr double kEyeDropM = 1.65;
+
+struct Eye {
+  bool ok = false;
+  Vec3 eye, fwd;
+};
+
+// -> the eye and forward of the camera global; ok = false when G is not a camera (or does not read).
+bool ReadEye(Mem& m, Eye* e) {
+  uint32_t g = 0;
+  if (!m.U32(kEyeGlobal, &g) || g < kMinAddr) return false;
+  Vec3 eye, fwd;
+  if (!m.Vec(g + kEyeOff, &eye) || !m.Vec(g + kFwdOff, &fwd)) return false;
+  const double n = std::sqrt(fwd.x * fwd.x + fwd.y * fwd.y + fwd.z * fwd.z);
+  if (!std::isfinite(eye.x) || !std::isfinite(eye.y) || !std::isfinite(eye.z) || !(n > 0.5 && n < 1.5)) return false;
+  e->eye = eye;
+  e->fwd = fwd;
+  e->ok = true;
+  return true;
+}
+
+// "agree" | "third_person" | "stale" | "unchecked" (no camera). `detail` gets the numbers of a stale verdict.
+const char* CheckChain(const Vec3& pos, const Eye& e, std::string* detail) {
+  if (!e.ok) return "unchecked";
+  const double fx = e.eye.x, fy = e.eye.y, fz = e.eye.z - kEyeDropM;
+  const double vx = pos.x - fx, vy = pos.y - fy, vz = pos.z - fz;
+  const double dxy = std::sqrt(vx * vx + vy * vy);
+  if (dxy <= kAgreeM && std::fabs(vz) <= kAgreeM) return "agree";
+  const double fh = std::sqrt(e.fwd.x * e.fwd.x + e.fwd.y * e.fwd.y);
+  if (fh > 1e-3) {
+    const double ux = e.fwd.x / fh, uy = e.fwd.y / fh;
+    const double along = vx * ux + vy * uy;
+    const double lateral = std::sqrt((vx - along * ux) * (vx - along * ux) + (vy - along * uy) * (vy - along * uy));
+    if (along >= 0.5 && along <= 8.0 && lateral <= 1.5 && std::fabs(vz) <= kAgreeM) return "third_person";
+  }
+  if (detail) {
+    *detail = fmt::format("the chain reads ({:.2f},{:.2f},{:.2f}) but the camera's feet are ({:.2f},{:.2f},{:.2f}) ({:.2f} m in xy, dz {:.2f})",
+                          pos.x, pos.y, pos.z, fx, fy, fz, dxy, vz);
+  }
+  return "stale";
+}
+
 // Runs `work` at the safe point and waits for it. -> the rc (0 = ran). A timeout / no safe point is an error.
 uint32_t AtSafePoint(std::function<void()> work, uint32_t* wait_ms) {
   xdr_xcall::CallResult rs;
@@ -453,11 +503,17 @@ WhereResult Where() {
   auto result = std::make_shared<Chain>();
   auto ok = std::make_shared<bool>(false);
   auto why = std::make_shared<std::string>();
+  auto check = std::make_shared<std::string>();
+  auto detail = std::make_shared<std::string>();
   Memory* memory = emu->memory();
-  uint32_t rc = AtSafePoint([memory, result, ok, why]() {
+  uint32_t rc = AtSafePoint([memory, result, ok, why, check, detail]() {
     Mem m{memory, {}};
     *ok = ReadChain(m, result.get());
     *why = m.why;
+    if (!*ok) return;
+    Eye e;
+    ReadEye(m, &e);
+    *check = CheckChain(result->pos, e, detail.get());
   }, nullptr);
   if (rc != xdr_xcall::kRcOk) {
     out.why = RcText(rc);
@@ -467,7 +523,13 @@ WhereResult Where() {
     out.why = *why;
     return out;
   }
+  if (*check == "stale") {
+    out.why = "stale: " + *detail + " (PT5-F: not answered)";
+    out.check = "stale";
+    return out;
+  }
   out.ok = true;
+  out.check = *check;
   out.pos = {result->pos.x, result->pos.y, result->pos.z};
   RememberPos(out.pos);
   out.datum = result->datum;
@@ -502,6 +564,13 @@ TeleportResult Teleport(const Vec3& target, double max_m) {
       *ok = ReadChain(m, chain.get());
       *why = m.why;
       if (!*ok) return;
+      Eye e;
+      ReadEye(m, &e);
+      std::string detail;
+      if (std::string(CheckChain(chain->pos, e, &detail)) == "stale") {
+        *guard_why = detail + "; nothing written (PT5-F)";
+        return;
+      }
       if (chain->datum < kNodeRangeStart || uint64_t(chain->datum) + 0x100 > uint64_t(kNodeRangeStart) + kNodeRangeSize) {
         *guard_why = fmt::format("the player node 0x{:08X} is outside NODE_POSITION_RANGE (0x{:08X}+0x{:X})", chain->datum,
                                  kNodeRangeStart, kNodeRangeSize);
