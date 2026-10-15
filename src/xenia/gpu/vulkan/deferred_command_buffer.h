@@ -109,6 +109,20 @@ class DeferredCommandBuffer {
     args.pipeline = pipeline;
   }
 
+  // XeniaDestiny: binds the pipeline whose VkPipeline is at pipeline_handle
+  // when the buffer is executed (VulkanPipelineCache::ConfigurePipeline's
+  // deferred creation handle - it may still be being created now). If it holds
+  // VK_NULL_HANDLE then (the creation failed), the draws until the next
+  // graphics pipeline bind are skipped.
+  void CmdXdrBindPipelineHandle(VkPipelineBindPoint pipeline_bind_point,
+                                const VkPipeline* pipeline_handle) {
+    auto& args = *reinterpret_cast<ArgsXdrBindPipelineHandle*>(
+        WriteCommand(Command::kXdrBindPipelineHandle,
+                     sizeof(ArgsXdrBindPipelineHandle)));
+    args.pipeline_bind_point = pipeline_bind_point;
+    args.pipeline_handle = pipeline_handle;
+  }
+
   void CmdVkBindVertexBuffers(uint32_t first_binding, uint32_t binding_count,
                               const VkBuffer* buffers,
                               const VkDeviceSize* offsets) {
@@ -430,6 +444,7 @@ class DeferredCommandBuffer {
     kVkSetStencilReference,
     kVkSetStencilWriteMask,
     kVkSetViewport,
+    kXdrBindPipelineHandle,  // XeniaDestiny
   };
 
   struct CommandHeader {
@@ -475,6 +490,12 @@ class DeferredCommandBuffer {
   struct ArgsVkBindPipeline {
     VkPipelineBindPoint pipeline_bind_point;
     VkPipeline pipeline;
+  };
+
+  // XeniaDestiny
+  struct ArgsXdrBindPipelineHandle {
+    VkPipelineBindPoint pipeline_bind_point;
+    const VkPipeline* pipeline_handle;
   };
 
   struct ArgsVkBindVertexBuffers {

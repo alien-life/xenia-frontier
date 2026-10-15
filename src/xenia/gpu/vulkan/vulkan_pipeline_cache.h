@@ -77,6 +77,9 @@ class VulkanPipelineCache {
                                uint32_t title_id, bool blocking);
   void ShutdownShaderStorage();
   // Requests flushing of the storage files written since the last call.
+  // XeniaDestiny: also creates the pipelines still queued for the creation
+  // threads and waits until all of them exist - must be called before the
+  // deferred command buffer that binds them is executed.
   void EndSubmission();
 
   VulkanShader* LoadShader(xenos::ShaderType shader_type,
@@ -101,7 +104,12 @@ class VulkanPipelineCache {
 
   bool EnsureShadersTranslated(VulkanShader::VulkanTranslation* vertex_shader,
                                VulkanShader::VulkanTranslation* pixel_shader);
-  // TODO(Triang3l): Return a deferred creation handle.
+  // XeniaDestiny: returns a deferred creation handle, as the Direct3D 12
+  // backend does - the address of the pipeline's VkPipeline, which a creation
+  // thread may still be writing. It must only be dereferenced after
+  // EndSubmission (DeferredCommandBuffer::CmdXdrBindPipelineHandle), and holds
+  // VK_NULL_HANDLE then if the creation failed. The address stays valid until
+  // Shutdown.
   bool ConfigurePipeline(
       VulkanShader::VulkanTranslation* vertex_shader,
       VulkanShader::VulkanTranslation* pixel_shader,
@@ -109,7 +117,7 @@ class VulkanPipelineCache {
       reg::RB_DEPTHCONTROL normalized_depth_control,
       uint32_t normalized_color_mask,
       VulkanRenderTargetCache::RenderPassKey render_pass_key,
-      VkPipeline& pipeline_out,
+      const VkPipeline*& pipeline_handle_out,
       const PipelineLayoutProvider*& pipeline_layout_out);
 
  private:
@@ -337,6 +345,16 @@ class VulkanPipelineCache {
   bool EnsurePipelineCreated(
       const PipelineCreationArguments& creation_arguments);
 
+  // XeniaDestiny: pipelines first needed by a draw are created on these
+  // threads (--vulkan_pipeline_creation_threads) while the command processor
+  // keeps recording, and EndSubmission waits for them - instead of one
+  // vkCreateGraphicsPipelines after another on the command processor thread,
+  // which stalled the first frame of new content for seconds (FINDINGS X598:
+  // 345 pipelines, ~20 s, and the game's main-loop watchdog halted it).
+  // Modeled on the Direct3D 12 PipelineCache's creation threads.
+  void CreationThread(size_t thread_index);
+  void CreateQueuedPipelinesOnProcessorThread();
+
   VulkanCommandProcessor& command_processor_;
   const RegisterFile& register_file_;
   VulkanRenderTargetCache& render_target_cache_;
@@ -404,6 +422,32 @@ class VulkanPipelineCache {
   bool storage_write_flush_pipelines_ = false;
   bool storage_write_thread_shutdown_ = false;
   std::unique_ptr<xe::threading::Thread> storage_write_thread_;
+
+  // XeniaDestiny: pipeline creation threads (see CreationThread).
+  std::mutex creation_request_lock_;
+  std::condition_variable creation_request_cond_;
+  // Protected with creation_request_lock_, notify_one creation_request_cond_
+  // when set.
+  std::deque<PipelineCreationArguments> creation_queue_;
+  // Number of threads that are currently creating a pipeline - incremented
+  // when a pipeline is dequeued (the completion event can't be triggered before
+  // this is zero). Protected with creation_request_lock_.
+  size_t creation_threads_busy_ = 0;
+  // Manual-reset event set when the last queued pipeline is created and there
+  // are no more pipelines to create. This is triggered by the thread creating
+  // the last pipeline.
+  std::unique_ptr<xe::threading::Event> creation_completion_event_;
+  // Whether setting the event on completion is queued. Protected with
+  // creation_request_lock_, notify_one creation_request_cond_ when set.
+  bool creation_completion_set_event_ = false;
+  // Creation threads with this index or above need to be stopped as soon as
+  // possible. Protected with creation_request_lock_, notify_all
+  // creation_request_cond_ when set.
+  size_t creation_threads_shutdown_from_ = SIZE_MAX;
+  std::vector<std::unique_ptr<xe::threading::Thread>> creation_threads_;
+  // Pipelines queued since the last EndSubmission (command processor thread),
+  // for the "XDR: pipelines" log line.
+  uint32_t creation_queued_in_submission_ = 0;
 };
 
 }  // namespace vulkan
