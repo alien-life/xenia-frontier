@@ -19,8 +19,10 @@
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/profiling.h"
+#include "xenia/gpu/command_processor.h"  // XeniaDestiny: XdrGpu()
 #include "xenia/gpu/gpu_flags.h"
 #include "xenia/gpu/register_file.h"
+#include "xenia/gpu/shared_memory.h"
 #include "xenia/gpu/texture_info.h"
 #include "xenia/gpu/texture_util.h"
 #include "xenia/gpu/xenos.h"
@@ -29,10 +31,10 @@ DEFINE_int32(
     draw_resolution_scale_x, 1,
     "Integer pixel width scale used for scaling the rendering resolution "
     "opaquely to the game.\n"
-    "1, 2 and 3 may be supported, but support of anything above 1 depends on "
-    "the device properties, such as whether it supports sparse binding / tiled "
-    "resources, the number of virtual address bits per resource, and other "
-    "factors.\n"
+    "Values from 1 to 7 may be supported, depending on device capabilities. "
+    "Requires sparse binding (Vulkan) or tiled resources (D3D12) for scales "
+    "above 1x1. The emulator will automatically clamp to the maximum supported "
+    "scale if the requested value exceeds device limits.\n"
     "Various effects and parts of game rendering pipelines may work "
     "incorrectly as pixels become ambiguous from the game's perspective and "
     "because half-pixel offset (which normally doesn't affect coverage when "
@@ -69,6 +71,10 @@ DEFINE_uint32(
     "textures - so with 2x2 resolution scaling, the soft limit will be 360 + "
     "96 MB, and with 3x3, it will be 360 + 216 MB.",
     "GPU");
+DEFINE_bool(tiled_shared_memory, true,
+            "Enable tiled/sparse resources for efficient large address space "
+            "support. Disable for graphics debugger compatibility.",
+            "GPU");
 
 namespace xe {
 namespace gpu {
@@ -157,6 +163,43 @@ bool TextureCache::GetConfigDrawResolutionScale(uint32_t& x_out,
   x_out = clamped_x;
   y_out = clamped_y;
   return clamped_x == config_x && clamped_y == config_y;
+}
+
+bool TextureCache::ClampDrawResolutionScaleToMaxSupported(
+    uint32_t& scale_x, uint32_t& scale_y, bool sparse_bind_supported,
+    uint32_t virtual_address_bits_per_resource) {
+  // Without sparse/tiled resource support, resolution scaling is not possible
+  // because the scaled address space exceeds what simple buffers can handle.
+  if (!sparse_bind_supported) {
+    bool was_clamped = scale_x > 1 || scale_y > 1;
+    scale_x = 1;
+    scale_y = 1;
+    return !was_clamped;
+  }
+
+  // With sparse binding, limit based on virtual address space if specified.
+  bool was_clamped = false;
+  if (virtual_address_bits_per_resource > 0) {
+    while (scale_x > 1 || scale_y > 1) {
+      uint64_t highest_scaled_address =
+          uint64_t(SharedMemory::kBufferSize) * (scale_x * scale_y) - 1;
+      if (uint32_t(64) - xe::lzcnt(highest_scaled_address) <=
+          virtual_address_bits_per_resource) {
+        break;
+      }
+      // When reducing from a square size, prefer decreasing the horizontal
+      // resolution as vertical resolution difference is visible more clearly in
+      // perspective.
+      was_clamped = true;
+      if (scale_x >= scale_y) {
+        --scale_x;
+      } else {
+        --scale_y;
+      }
+    }
+  }
+
+  return !was_clamped;
 }
 
 void TextureCache::ClearCache() { DestroyAllTextures(); }
@@ -259,6 +302,21 @@ void TextureCache::MarkRangeAsResolved(uint32_t start_unscaled,
   // Invalidate textures. Toggling individual textures between scaled and
   // unscaled also relies on invalidation through shared memory.
   shared_memory().RangeWrittenByGpu(start_unscaled, length_unscaled);
+}
+
+void TextureCache::XdrUnmarkRangeScaledResolved(uint32_t start_unscaled,
+                                                uint32_t length_unscaled) {
+  if (!IsDrawResolutionScaled() || !length_unscaled) {
+    return;
+  }
+  start_unscaled &= 0x1FFFFFFF;
+  length_unscaled = std::min(length_unscaled, 0x20000000 - start_unscaled);
+  uint32_t page_first = start_unscaled >> 12;
+  uint32_t page_last = (start_unscaled + length_unscaled - 1) >> 12;
+  auto global_lock = global_critical_region_.Acquire();
+  for (uint32_t page = page_first; page <= page_last; ++page) {
+    scaled_resolve_pages_[page >> 5] &= ~(UINT32_C(1) << (page & 31));
+  }
 }
 
 uint32_t TextureCache::GuestToHostSwizzle(uint32_t guest_swizzle,
@@ -544,8 +602,15 @@ void TextureCache::DestroyAllTextures(bool from_destructor) {
 
 TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
   // Check if the texture is a scaled resolve texture.
+  // XeniaDestiny: ctl volunscaled (default 1) - 3D textures are never
+  // resolution-scaled; their array resolves are kept unscaled and read back
+  // (VulkanCommandProcessor::IssueCopy). Otherwise a page of the volume marked
+  // by an unrelated 2D scaled resolve made Destiny's LUT scaled (FINDINGS
+  // X605).
   if (IsDrawResolutionScaled() && key.tiled &&
-      IsScaledResolveSupportedForFormat(key)) {
+      IsScaledResolveSupportedForFormat(key) &&
+      !(XdrGpu().vol_unscaled &&
+        key.dimension == xenos::DataDimension::k3D)) {
     texture_util::TextureGuestLayout scaled_resolve_guest_layout =
         key.GetGuestLayout();
     if ((scaled_resolve_guest_layout.base.level_data_extent_bytes &&
@@ -877,6 +942,13 @@ void TextureCache::ScaledResolveGlobalWatchCallback(
   uint32_t resolve_l2_block_last = resolve_block_last >> 6;
   for (uint32_t i = resolve_l2_block_first; i <= resolve_l2_block_last; ++i) {
     uint64_t resolve_l2_block = scaled_resolve_pages_l2_[i];
+    // Pre-mask to only process blocks within the write range.
+    if (i == resolve_l2_block_first) {
+      resolve_l2_block &= ~((UINT64_C(1) << (resolve_block_first & 63)) - 1);
+    }
+    if (i == resolve_l2_block_last && (resolve_block_last & 63) != 63) {
+      resolve_l2_block &= (UINT64_C(1) << ((resolve_block_last & 63) + 1)) - 1;
+    }
     uint32_t resolve_block_relative_index;
     while (
         xe::bit_scan_forward(resolve_l2_block, &resolve_block_relative_index)) {

@@ -9,6 +9,8 @@
 
 #include "xenia/gpu/vulkan/vulkan_pipeline_cache.h"
 
+#include "xenia/gpu/command_processor.h"  // XeniaDestiny: XdrGpu()
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -23,6 +25,7 @@
 #include "xenia/base/assert.h"
 #include "xenia/base/byte_order.h"
 #include "xenia/base/clock.h"
+#include "xenia/base/cvar.h"
 #include "xenia/base/filesystem.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
@@ -41,6 +44,16 @@
 #include "xenia/gpu/vulkan/vulkan_shader.h"
 #include "xenia/gpu/xenos.h"
 #include "xenia/ui/vulkan/vulkan_util.h"
+
+// XeniaDestiny: as d3d12_pipeline_creation_threads.
+DEFINE_int32(
+    vulkan_pipeline_creation_threads, -1,
+    "Number of threads used for graphics pipeline creation. -1 to calculate "
+    "automatically (75% of logical CPU cores), a positive number to specify "
+    "the number of threads explicitly (up to the number of logical CPU cores), "
+    "0 to create each pipeline on the GPU command processor thread when a draw "
+    "first needs it.",
+    "Vulkan");
 
 namespace xe {
 namespace gpu {
@@ -70,7 +83,9 @@ bool VulkanPipelineCache::Initialize() {
       SpirvShaderTranslator::Features(vulkan_device),
       render_target_cache_.msaa_2x_attachments_supported(),
       render_target_cache_.msaa_2x_no_attachments_supported(),
-      edram_fragment_shader_interlock);
+      edram_fragment_shader_interlock,
+      render_target_cache_.draw_resolution_scale_x(),
+      render_target_cache_.draw_resolution_scale_y());
 
   if (edram_fragment_shader_interlock) {
     std::vector<uint8_t> depth_only_fragment_shader_code =
@@ -89,6 +104,39 @@ bool VulkanPipelineCache::Initialize() {
     }
   }
 
+  // XeniaDestiny: pipeline creation threads, as in the Direct3D 12 backend.
+  creation_threads_busy_ = 0;
+  creation_completion_event_ =
+      xe::threading::Event::CreateManualResetEvent(true);
+  assert_not_null(creation_completion_event_);
+  creation_completion_set_event_ = false;
+  creation_threads_shutdown_from_ = SIZE_MAX;
+  creation_queued_in_submission_ = 0;
+  if (cvars::vulkan_pipeline_creation_threads != 0) {
+    uint32_t logical_processor_count = xe::threading::logical_processor_count();
+    if (!logical_processor_count) {
+      // Pick some reasonable amount if couldn't determine the number of cores.
+      logical_processor_count = 6;
+    }
+    size_t creation_thread_count;
+    if (cvars::vulkan_pipeline_creation_threads < 0) {
+      creation_thread_count =
+          std::max(logical_processor_count * 3 / 4, uint32_t(1));
+    } else {
+      creation_thread_count =
+          std::min(uint32_t(cvars::vulkan_pipeline_creation_threads),
+                   logical_processor_count);
+    }
+    for (size_t i = 0; i < creation_thread_count; ++i) {
+      std::unique_ptr<xe::threading::Thread> creation_thread =
+          xe::threading::Thread::Create({}, [this, i]() { CreationThread(i); });
+      assert_not_null(creation_thread);
+      creation_thread->set_name("Vulkan Pipelines");
+      creation_threads_.push_back(std::move(creation_thread));
+    }
+  }
+  XELOGI("XDR: pipelines: {} creation threads", creation_threads_.size());
+
   return true;
 }
 
@@ -97,6 +145,22 @@ void VulkanPipelineCache::Shutdown() {
       command_processor_.GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
+
+  // XeniaDestiny: shut down the creation threads before destroying the
+  // pipelines since they may be creating them (the queue is dropped).
+  if (!creation_threads_.empty()) {
+    {
+      std::lock_guard<std::mutex> lock(creation_request_lock_);
+      creation_threads_shutdown_from_ = 0;
+    }
+    creation_request_cond_.notify_all();
+    for (size_t i = 0; i < creation_threads_.size(); ++i) {
+      xe::threading::Wait(creation_threads_[i].get(), false);
+    }
+    creation_threads_.clear();
+  }
+  creation_queue_.clear();
+  creation_completion_event_.reset();
 
   // XeniaDestiny: stop the storage writer before the shaders it may be writing
   // are destroyed.
@@ -218,6 +282,24 @@ VulkanPipelineCache::GetCurrentPixelShaderModification(
     modification.pixel.param_gen_point =
         uint32_t(regs.Get<reg::VGT_DRAW_INITIATOR>().prim_type ==
                  xenos::PrimitiveType::kPointList);
+    // XeniaDestiny: integer PsParamGen position, with draw resolution
+    // scaling, for strip-shaped draws - a scissor at most XdrGpu().pg_int_rows
+    // guest rows tall (env XDR_PGINT, ctl pgint, default 32; 0 = off) into a
+    // render target at most 320 guest pixels wide: Destiny's colour-grading
+    // LUT (a 256x16 strip, 16x16 slices) and luminance strips. Not the bloom
+    // levels (39+ rows): with an integer position their host texels repeat
+    // the guest texel and the passes upsampling them draw steps (rings in the
+    // sun's glow, run 20261014T170941Z-e3-s3a). See param_gen_integer.
+    uint32_t pg_int_rows = XdrGpu().pg_int_rows;
+    if (pg_int_rows && (render_target_cache_.draw_resolution_scale_x() > 1 ||
+                        render_target_cache_.draw_resolution_scale_y() > 1) &&
+        regs.Get<reg::RB_SURFACE_INFO>().surface_pitch <= 320) {
+      draw_util::Scissor pg_scissor;
+      draw_util::GetScissor(regs, pg_scissor);
+      if (pg_scissor.extent[1] <= pg_int_rows) {
+        modification.pixel.param_gen_integer = 1;
+      }
+    }
   } else {
     modification.pixel.param_gen_enable = 0;
     modification.pixel.param_gen_interpolator = 0;
@@ -286,7 +368,7 @@ bool VulkanPipelineCache::ConfigurePipeline(
     reg::RB_DEPTHCONTROL normalized_depth_control,
     uint32_t normalized_color_mask,
     VulkanRenderTargetCache::RenderPassKey render_pass_key,
-    VkPipeline& pipeline_out,
+    const VkPipeline*& pipeline_handle_out,
     const PipelineLayoutProvider*& pipeline_layout_out) {
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
@@ -304,15 +386,17 @@ bool VulkanPipelineCache::ConfigurePipeline(
           description)) {
     return false;
   }
+  // XeniaDestiny: the handle, not the VkPipeline - a creation thread may still
+  // be writing it.
   if (last_pipeline_ && last_pipeline_->first == description) {
-    pipeline_out = last_pipeline_->second.pipeline;
+    pipeline_handle_out = &last_pipeline_->second.pipeline;
     pipeline_layout_out = last_pipeline_->second.pipeline_layout;
     return true;
   }
   auto it = pipelines_.find(description);
   if (it != pipelines_.end()) {
     last_pipeline_ = &*it;
-    pipeline_out = it->second.pipeline;
+    pipeline_handle_out = &it->second.pipeline;
     pipeline_layout_out = it->second.pipeline_layout;
     return true;
   }
@@ -333,11 +417,25 @@ bool VulkanPipelineCache::ConfigurePipeline(
   auto& pipeline =
       *pipelines_.emplace(description, Pipeline(pipeline_layout)).first;
   creation_arguments.pipeline = &pipeline;
-  if (!EnsurePipelineCreated(creation_arguments)) {
+  if (!creation_threads_.empty()) {
+    // XeniaDestiny: submit the pipeline for creation to any available thread;
+    // EndSubmission waits for it before the draws binding it are executed. The
+    // map's nodes don't move, so the handle and the creation arguments stay
+    // valid while other pipelines are added.
+    {
+      std::lock_guard<std::mutex> lock(creation_request_lock_);
+      creation_queue_.push_back(creation_arguments);
+    }
+    creation_request_cond_.notify_one();
+    ++creation_queued_in_submission_;
+  } else if (!EnsurePipelineCreated(creation_arguments)) {
     return false;
   }
-  StorePipeline(description);  // XeniaDestiny
-  pipeline_out = pipeline.second.pipeline;
+  // XeniaDestiny: stored when requested, as Direct3D 12 does - a description
+  // whose creation fails is dropped again by the next storage load.
+  StorePipeline(description);
+  last_pipeline_ = &pipeline;
+  pipeline_handle_out = &pipeline.second.pipeline;
   pipeline_layout_out = pipeline_layout;
   return true;
 }
@@ -2444,11 +2542,17 @@ void VulkanPipelineCache::InitializeShaderStorage(
     std::vector<VulkanShader::VulkanTranslation*> failed_translations;
     std::atomic<size_t> translations_done_atomic(0);
     auto translation_thread_function = [&]() {
+      // XeniaDestiny: with the draw resolution scale, like shader_translator_
+      // (Initialize) - otherwise every shader loaded from the storage was
+      // translated for scale 1 (ps_param_gen not divided by the scale), which
+      // broke Destiny's half / quarter-resolution and lighting passes at 2x.
       SpirvShaderTranslator translator(
           SpirvShaderTranslator::Features(vulkan_device),
           render_target_cache_.msaa_2x_attachments_supported(),
           render_target_cache_.msaa_2x_no_attachments_supported(),
-          edram_fragment_shader_interlock);
+          edram_fragment_shader_interlock,
+          render_target_cache_.draw_resolution_scale_x(),
+          render_target_cache_.draw_resolution_scale_y());
       StringBuffer ucode_disasm_buffer;
       while (true) {
         size_t shader_index = next_shader_index.fetch_add(1);
@@ -2699,6 +2803,98 @@ void VulkanPipelineCache::EndSubmission() {
     storage_write_request_cond_.notify_one();
     shader_storage_file_flush_needed_ = false;
     pipeline_storage_file_flush_needed_ = false;
+  }
+  if (!creation_threads_.empty() && creation_queued_in_submission_) {
+    // XeniaDestiny: as the Direct3D 12 backend - help with what's left in the
+    // queue, then await the creation of all queued pipelines.
+    uint64_t wait_start = xe::Clock::QueryHostTickCount();
+    CreateQueuedPipelinesOnProcessorThread();
+    bool await_creation_completion_event;
+    {
+      std::lock_guard<std::mutex> lock(creation_request_lock_);
+      // The creation queue is already empty (the processor thread worked on
+      // creating the leftover pipelines), so only check if there are threads
+      // with pipelines currently being created.
+      await_creation_completion_event = creation_threads_busy_ != 0;
+      if (await_creation_completion_event) {
+        creation_completion_event_->Reset();
+        creation_completion_set_event_ = true;
+      }
+    }
+    if (await_creation_completion_event) {
+      creation_request_cond_.notify_one();
+      xe::threading::Wait(creation_completion_event_.get(), false);
+    }
+    uint64_t wait_ms = (xe::Clock::QueryHostTickCount() - wait_start) * 1000 /
+                       xe::Clock::QueryHostTickFrequency();
+    if (wait_ms >= 50) {
+      XELOGI(
+          "XDR: pipelines: {} queued in the submission, its end waited {} ms "
+          "for them ({} threads)",
+          creation_queued_in_submission_, wait_ms, creation_threads_.size());
+    }
+    creation_queued_in_submission_ = 0;
+  }
+}
+
+// XeniaDestiny: as PipelineCache::CreationThread of the Direct3D 12 backend.
+void VulkanPipelineCache::CreationThread(size_t thread_index) {
+  while (true) {
+    PipelineCreationArguments pipeline_to_create;
+
+    // Check if need to shut down or set the completion event and dequeue the
+    // pipeline if there is any.
+    {
+      std::unique_lock<std::mutex> lock(creation_request_lock_);
+      if (thread_index >= creation_threads_shutdown_from_ ||
+          creation_queue_.empty()) {
+        if (creation_completion_set_event_ && creation_threads_busy_ == 0) {
+          // Last pipeline in the queue created - signal the event if requested.
+          creation_completion_set_event_ = false;
+          creation_completion_event_->Set();
+        }
+        if (thread_index >= creation_threads_shutdown_from_) {
+          return;
+        }
+        creation_request_cond_.wait(lock);
+        continue;
+      }
+      // Take the pipeline from the queue and increment the busy thread count
+      // until the pipeline is created - other threads must be able to dequeue
+      // requests, but can't set the completion event until the pipelines are
+      // fully created (rather than just started creating).
+      pipeline_to_create = creation_queue_.front();
+      creation_queue_.pop_front();
+      ++creation_threads_busy_;
+    }
+
+    // Writes only the VkPipeline of its own entry (VK_NULL_HANDLE stays there
+    // if the creation fails; the draws binding it are skipped then).
+    EnsurePipelineCreated(pipeline_to_create);
+
+    // Pipeline created - the thread is not busy anymore, safe to set the
+    // completion event if needed (at the next iteration, or in some other
+    // thread).
+    {
+      std::lock_guard<std::mutex> lock(creation_request_lock_);
+      --creation_threads_busy_;
+    }
+  }
+}
+
+void VulkanPipelineCache::CreateQueuedPipelinesOnProcessorThread() {
+  assert_false(creation_threads_.empty());
+  while (true) {
+    PipelineCreationArguments pipeline_to_create;
+    {
+      std::lock_guard<std::mutex> lock(creation_request_lock_);
+      if (creation_queue_.empty()) {
+        break;
+      }
+      pipeline_to_create = creation_queue_.front();
+      creation_queue_.pop_front();
+    }
+    EnsurePipelineCreated(pipeline_to_create);
   }
 }
 

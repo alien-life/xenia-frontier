@@ -108,7 +108,12 @@ void NoticeDialog::OnDraw(ImGuiIO& io) {
 
   const float w = io.DisplaySize.x;
   const float h = io.DisplaySize.y;
-  const float s = std::min(2.5f, std::max(0.6f, h / 720.0f));
+  // XeniaDestiny (render presets): up to 3.0 (2160p); above 720 in quarter
+  // steps so a preset always gets the same font sizes (1080p 1.5, 1440p 2.0).
+  const float s_raw = h / 720.0f;
+  const float s = std::min(
+      3.0f, std::max(0.6f, s_raw > 1.0f ? std::round(s_raw * 4.0f) / 4.0f
+                                        : s_raw));
   const float pad = 14.0f * s;
   const float gap = 6.0f * s;
   const bool has_sub = !n.sub.empty();

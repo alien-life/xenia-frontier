@@ -7,6 +7,7 @@
  ******************************************************************************
  */
 
+#include "xenia/cpu/xdr_trace.h"  // XeniaDestiny: ctl tracereset
 #include "xenia/cpu/xdr_wwatch.h"
 #include "xenia/gpu/command_processor.h"
 
@@ -52,6 +53,9 @@ XdrGpuState& XdrGpu() {
     // the GPU has them (1), async CPU readback of resolves up to 16 KB.
     s.zpd_host = 1;
     s.resolve_readback_max = 16384;
+    if (const char* e = std::getenv("XDR_PGINT")) {
+      s.pg_int_rows = uint32_t(std::strtoul(e, nullptr, 10));
+    }
     if (const char* e = std::getenv("XDR_ZPD_HOST")) {
       s.zpd_host = uint32_t(std::strtoul(e, nullptr, 10));
     }
@@ -91,6 +95,10 @@ void XdrGpuOnSwap() {
   g.draw_index = 0;  // XeniaDestiny: draw bisection
   if (g.draw_map_frames) {  // XeniaDestiny: drawmap=<frames> countdown (GFX-V)
     --g.draw_map_frames;
+  }
+  if (g.scale_diag_frames) {  // XeniaDestiny: scalediag=<frames> countdown
+    --g.scale_diag_frames;
+    XELOGI("XDR: sd swap frame {}", g.frame);
   }
   if (g.diag_frames_left) {
     if (--g.diag_frames_left == 0) {
@@ -141,6 +149,23 @@ void XdrGpuOnSwap() {
                 len = uint32_t(std::strtoul(end + 1, nullptr, 0));
               }
               cpu::xdr_wwatch::Control(addr, len, g.wwatch_max);
+              continue;
+            }
+            // XeniaDestiny: skipps as an unsigned 64-bit hash (%lli clamps
+            // hashes >= 0x8000000000000000).
+            if (std::strcmp(xkey, "skipps") == 0) {
+              g.skip_ps = std::strtoull(xval, nullptr, 0);
+              continue;
+            }
+            // XeniaDestiny: psconst=<hex, low 32 bits of the hash>[,<draws>].
+            if (std::strcmp(xkey, "psconst") == 0) {
+              char* end = nullptr;
+              g.ps_const = std::strtoull(xval, &end, 16) & 0xFFFFFFFF;
+              g.ps_const_draws =
+                  end && *end == ',' ? uint32_t(std::strtoul(end + 1, nullptr, 0))
+                                     : 1;
+              XELOGI("XDR: gpu ctl psconst {:08X} draws {}", g.ps_const,
+                     g.ps_const_draws);
               continue;
             }
             if (std::strcmp(xkey, "wwatch_n") == 0) {
@@ -203,6 +228,32 @@ void XdrGpuOnSwap() {
             g.vtx_diag = uint32_t(value);
           } else if (k == "vtxkill") {
             g.vtx_kill = uint32_t(value);
+          } else if (k == "xferskip") {
+            g.xfer_skip_mask = uint32_t(value);
+            XELOGI("XDR: gpu ctl xferskip {:X}", g.xfer_skip_mask);
+          } else if (k == "tracereset") {
+            if (value) {
+              cpu::xdr_trace::ResetCounters();
+            }
+          } else if (k == "sblen") {
+            g.sb_dump_length = uint32_t(value);
+          } else if (k == "sbskip") {
+            g.sb_dump_skip = uint32_t(value);
+          } else if (k == "pgint") {
+            g.pg_int_rows = uint32_t(value);
+            XELOGI("XDR: gpu ctl pgint {}", g.pg_int_rows);
+          } else if (k == "volunscaled") {
+            g.vol_unscaled = uint32_t(value);
+            XELOGI("XDR: gpu ctl volunscaled {}", g.vol_unscaled);
+          } else if (k == "edramdump") {
+            g.edram_dump_address = uint32_t(value);
+          } else if (k == "sbdump") {
+            g.sb_dump_address = uint32_t(value);
+          } else if (k == "scalediag") {
+            g.scale_diag_frames = uint32_t(value);
+            g.scale_diag_lines = 0;
+          } else if (k == "trace") {
+            g.trace_request = uint32_t(value);
           } else if (k == "drawmap") {
             g.draw_map_frames = uint32_t(value);
             g.draw_map_lines = 0;
@@ -1158,6 +1209,14 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(RingBuffer* reader,
 
   IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
   XdrGpuOnSwap();  // XeniaDestiny
+  // XeniaDestiny: ctl trace=1 (one frame, written next to the ctl file).
+  if (XdrGpu().trace_request) {
+    XdrGpu().trace_request = 0;
+    if (const char* d = std::getenv("XDR_DUMP_DIR")) {
+      XELOGI("XDR: gpu frame trace requested at swap {}", counter_);
+      RequestFrameTrace(std::filesystem::path(d) / "gputrace");
+    }
+  }
 
   ++counter_;
   return true;

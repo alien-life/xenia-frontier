@@ -109,6 +109,20 @@ class DeferredCommandBuffer {
     args.pipeline = pipeline;
   }
 
+  // XeniaDestiny: binds the pipeline whose VkPipeline is at pipeline_handle
+  // when the buffer is executed (VulkanPipelineCache::ConfigurePipeline's
+  // deferred creation handle - it may still be being created now). If it holds
+  // VK_NULL_HANDLE then (the creation failed), the draws until the next
+  // graphics pipeline bind are skipped.
+  void CmdXdrBindPipelineHandle(VkPipelineBindPoint pipeline_bind_point,
+                                const VkPipeline* pipeline_handle) {
+    auto& args = *reinterpret_cast<ArgsXdrBindPipelineHandle*>(
+        WriteCommand(Command::kXdrBindPipelineHandle,
+                     sizeof(ArgsXdrBindPipelineHandle)));
+    args.pipeline_bind_point = pipeline_bind_point;
+    args.pipeline_handle = pipeline_handle;
+  }
+
   void CmdVkBindVertexBuffers(uint32_t first_binding, uint32_t binding_count,
                               const VkBuffer* buffers,
                               const VkDeviceSize* offsets) {
@@ -230,6 +244,34 @@ class DeferredCommandBuffer {
     std::memcpy(CmdCopyBufferToImageEmplace(src_buffer, dst_image,
                                             dst_image_layout, region_count),
                 regions, sizeof(VkBufferImageCopy) * region_count);
+  }
+
+  VkImageBlit* CmdBlitImageEmplace(VkImage src_image,
+                                   VkImageLayout src_image_layout,
+                                   VkImage dst_image,
+                                   VkImageLayout dst_image_layout,
+                                   uint32_t region_count, VkFilter filter) {
+    const size_t header_size =
+        xe::align(sizeof(ArgsVkBlitImage), alignof(VkImageBlit));
+    uint8_t* args_ptr = reinterpret_cast<uint8_t*>(
+        WriteCommand(Command::kVkBlitImage,
+                     header_size + sizeof(VkImageBlit) * region_count));
+    auto& args = *reinterpret_cast<ArgsVkBlitImage*>(args_ptr);
+    args.src_image = src_image;
+    args.src_image_layout = src_image_layout;
+    args.dst_image = dst_image;
+    args.dst_image_layout = dst_image_layout;
+    args.region_count = region_count;
+    args.filter = filter;
+    return reinterpret_cast<VkImageBlit*>(args_ptr + header_size);
+  }
+  void CmdVkBlitImage(VkImage src_image, VkImageLayout src_image_layout,
+                      VkImage dst_image, VkImageLayout dst_image_layout,
+                      uint32_t region_count, const VkImageBlit* regions,
+                      VkFilter filter) {
+    std::memcpy(CmdBlitImageEmplace(src_image, src_image_layout, dst_image,
+                                    dst_image_layout, region_count, filter),
+                regions, sizeof(VkImageBlit) * region_count);
   }
 
   void CmdVkDispatch(uint32_t group_count_x, uint32_t group_count_y,
@@ -387,6 +429,7 @@ class DeferredCommandBuffer {
     kVkClearColorImage,
     kVkCopyBuffer,
     kVkCopyBufferToImage,
+    kVkBlitImage,
     kVkDispatch,
     kVkDraw,
     kVkDrawIndexed,
@@ -401,6 +444,7 @@ class DeferredCommandBuffer {
     kVkSetStencilReference,
     kVkSetStencilWriteMask,
     kVkSetViewport,
+    kXdrBindPipelineHandle,  // XeniaDestiny
   };
 
   struct CommandHeader {
@@ -448,6 +492,12 @@ class DeferredCommandBuffer {
     VkPipeline pipeline;
   };
 
+  // XeniaDestiny
+  struct ArgsXdrBindPipelineHandle {
+    VkPipelineBindPoint pipeline_bind_point;
+    const VkPipeline* pipeline_handle;
+  };
+
   struct ArgsVkBindVertexBuffers {
     uint32_t first_binding;
     uint32_t binding_count;
@@ -488,6 +538,17 @@ class DeferredCommandBuffer {
     uint32_t region_count;
     // Followed by aligned VkBufferImageCopy[].
     static_assert(alignof(VkBufferImageCopy) <= alignof(uintmax_t));
+  };
+
+  struct ArgsVkBlitImage {
+    VkImage src_image;
+    VkImageLayout src_image_layout;
+    VkImage dst_image;
+    VkImageLayout dst_image_layout;
+    uint32_t region_count;
+    VkFilter filter;
+    // Followed by aligned VkImageBlit[].
+    static_assert(alignof(VkImageBlit) <= alignof(uintmax_t));
   };
 
   struct ArgsVkDispatch {

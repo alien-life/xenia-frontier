@@ -1034,9 +1034,13 @@ bool VulkanRenderTargetCache::Resolve(const Memory& memory,
                                       VulkanSharedMemory& shared_memory,
                                       VulkanTextureCache& texture_cache,
                                       uint32_t& written_address_out,
-                                      uint32_t& written_length_out) {
+                                      uint32_t& written_length_out,
+                                      XdrResolveOut* xdr_out) {
   written_address_out = 0;
   written_length_out = 0;
+  if (xdr_out) {
+    *xdr_out = XdrResolveOut();
+  }
 
   bool draw_resolution_scaled = IsDrawResolutionScaled();
 
@@ -1046,6 +1050,11 @@ bool VulkanRenderTargetCache::Resolve(const Memory& memory,
           draw_resolution_scale_y(), IsFixedRG16TruncatedToMinus1To1(),
           IsFixedRGBA16TruncatedToMinus1To1(), resolve_info)) {
     return false;
+  }
+  if (xdr_out) {
+    // XeniaDestiny: the destination format normalized by GetResolveInfo (the
+    // one the written extent is calculated with), for the scaled readback.
+    xdr_out->copy_dest_info = resolve_info.copy_dest_info;
   }
 
   // Nothing to copy/clear.
@@ -1108,15 +1117,87 @@ bool VulkanRenderTargetCache::Resolve(const Memory& memory,
                     kStorageBufferCompute);
         if (descriptor_set_dest != VK_NULL_HANDLE) {
           // Write the destination descriptor.
-          // TODO(Triang3l): Scaled resolve buffer binding.
           VkDescriptorBufferInfo write_descriptor_set_dest_buffer_info;
-          write_descriptor_set_dest_buffer_info.buffer = shared_memory.buffer();
-          write_descriptor_set_dest_buffer_info.offset =
-              resolve_info.copy_dest_base;
-          write_descriptor_set_dest_buffer_info.range =
-              resolve_info.copy_dest_extent_start -
-              resolve_info.copy_dest_base +
-              resolve_info.copy_dest_extent_length;
+
+          bool scaled_buffer_ready = false;
+          if (draw_resolution_scaled) {
+            // For scaled resolve, ensure the scaled buffer exists and bind to
+            // it
+            uint32_t dest_address = resolve_info.copy_dest_base;
+            uint32_t dest_length = resolve_info.copy_dest_extent_start -
+                                   resolve_info.copy_dest_base +
+                                   resolve_info.copy_dest_extent_length;
+
+            // Ensure scaled resolve memory is committed
+            scaled_buffer_ready = true;
+            if (!texture_cache.EnsureScaledResolveMemoryCommittedPublic(
+                    dest_address, dest_length)) {
+              XELOGE(
+                  "Failed to commit scaled resolve memory for resolve dest at "
+                  "0x{:08X}",
+                  dest_address);
+              scaled_buffer_ready = false;
+            }
+
+            // Make the range current to get the buffer
+            if (scaled_buffer_ready &&
+                !texture_cache.MakeScaledResolveRangeCurrent(dest_address,
+                                                             dest_length)) {
+              XELOGE(
+                  "Failed to make scaled resolve range current for resolve "
+                  "dest at 0x{:08X}",
+                  dest_address);
+              scaled_buffer_ready = false;
+            }
+
+            // Get the current scaled buffer
+            VkBuffer scaled_buffer = VK_NULL_HANDLE;
+            if (scaled_buffer_ready) {
+              scaled_buffer = texture_cache.GetCurrentScaledResolveBuffer();
+              if (scaled_buffer == VK_NULL_HANDLE) {
+                XELOGE(
+                    "No current scaled resolve buffer for resolve dest at "
+                    "0x{:08X}",
+                    dest_address);
+                scaled_buffer_ready = false;
+              }
+            }
+
+            if (scaled_buffer_ready) {
+              // Calculate offset within the scaled buffer
+              uint32_t draw_resolution_scale_area =
+                  draw_resolution_scale_x() * draw_resolution_scale_y();
+              uint64_t scaled_offset =
+                  uint64_t(dest_address) * draw_resolution_scale_area;
+              uint64_t buffer_relative_offset =
+                  scaled_offset -
+                  texture_cache.GetCurrentScaledResolveBufferBaseOffset();
+
+              write_descriptor_set_dest_buffer_info.buffer = scaled_buffer;
+              write_descriptor_set_dest_buffer_info.offset =
+                  buffer_relative_offset;
+              write_descriptor_set_dest_buffer_info.range =
+                  dest_length * draw_resolution_scale_area;
+            }
+          }
+
+          if (!scaled_buffer_ready) {
+            // Regular unscaled resolve - write to shared memory
+            if (draw_resolution_scaled) {
+              XELOGW(
+                  "Falling back to unscaled resolve at 0x{:08X} - scaled "
+                  "buffer not available",
+                  resolve_info.copy_dest_base);
+            }
+            write_descriptor_set_dest_buffer_info.buffer =
+                shared_memory.buffer();
+            write_descriptor_set_dest_buffer_info.offset =
+                resolve_info.copy_dest_base;
+            write_descriptor_set_dest_buffer_info.range =
+                resolve_info.copy_dest_extent_start -
+                resolve_info.copy_dest_base +
+                resolve_info.copy_dest_extent_length;
+          }
           VkWriteDescriptorSet write_descriptor_set_dest;
           write_descriptor_set_dest.sType =
               VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -1135,11 +1216,35 @@ bool VulkanRenderTargetCache::Resolve(const Memory& memory,
                                      nullptr);
 
           // Submit the resolve.
-          // TODO(Triang3l): Transition the scaled resolve buffer.
-          shared_memory.Use(VulkanSharedMemory::Usage::kComputeWrite,
-                            std::pair<uint32_t, uint32_t>(
-                                resolve_info.copy_dest_extent_start,
-                                resolve_info.copy_dest_extent_length));
+          if (!scaled_buffer_ready) {
+            // Regular unscaled - transition shared memory for write
+            shared_memory.Use(VulkanSharedMemory::Usage::kComputeWrite,
+                              std::pair<uint32_t, uint32_t>(
+                                  resolve_info.copy_dest_extent_start,
+                                  resolve_info.copy_dest_extent_length));
+          } else {
+            // Scaled - add barrier for the scaled resolve buffer
+            // The buffer transitions from compute shader read (texture loading)
+            // to compute shader write
+            VkBuffer scaled_buffer =
+                texture_cache.GetCurrentScaledResolveBuffer();
+            if (scaled_buffer != VK_NULL_HANDLE) {
+              // XeniaDestiny: through the command processor's barrier queue
+              // (submitted, with the render pass ended, by SubmitBarriers
+              // below) instead of a raw vkCmdPipelineBarrier, which could be
+              // recorded inside the render pass. Also orders after transfer
+              // reads (the XdrGpu rbk readback copies from this buffer).
+              command_processor_.PushBufferMemoryBarrier(
+                  scaled_buffer, 0, VK_WHOLE_SIZE,
+                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                      VK_PIPELINE_STAGE_TRANSFER_BIT,
+                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                  VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                      VK_ACCESS_TRANSFER_READ_BIT,
+                  VK_ACCESS_SHADER_WRITE_BIT, VK_QUEUE_FAMILY_IGNORED,
+                  VK_QUEUE_FAMILY_IGNORED, false);
+            }
+          }
           UseEdramBuffer(EdramBufferUsage::kComputeRead);
           command_processor_.BindExternalComputePipeline(
               resolve_copy_pipelines_[size_t(copy_shader)]);
@@ -1170,12 +1275,33 @@ bool VulkanRenderTargetCache::Resolve(const Memory& memory,
           command_buffer.CmdVkDispatch(copy_group_count_x, copy_group_count_y,
                                        1);
 
+          // Add barrier after writing to scaled resolve buffer
+          if (scaled_buffer_ready) {
+            VkBuffer scaled_buffer =
+                texture_cache.GetCurrentScaledResolveBuffer();
+            if (scaled_buffer != VK_NULL_HANDLE) {
+              // XeniaDestiny: queued (see above); the readers are the texture
+              // load compute shaders and the XdrGpu rbk readback copy.
+              command_processor_.PushBufferMemoryBarrier(
+                  scaled_buffer, 0, VK_WHOLE_SIZE,
+                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                      VK_PIPELINE_STAGE_TRANSFER_BIT,
+                  VK_ACCESS_SHADER_WRITE_BIT,
+                  VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+                  VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, false);
+            }
+          }
+
           // Invalidate textures and mark the range as scaled if needed.
           texture_cache.MarkRangeAsResolved(
               resolve_info.copy_dest_extent_start,
               resolve_info.copy_dest_extent_length);
           written_address_out = resolve_info.copy_dest_extent_start;
           written_length_out = resolve_info.copy_dest_extent_length;
+          if (xdr_out) {
+            xdr_out->written_scaled = scaled_buffer_ready;
+          }
           copied = true;
         }
       }
@@ -1292,6 +1418,23 @@ bool VulkanRenderTargetCache::Update(
     case Path::kHostRenderTargets: {
       RenderTarget* const* depth_and_color_render_targets =
           last_update_accumulated_render_targets();
+
+      // XeniaDestiny: ctl scalediag - the render target set when it changes.
+      if (XdrGpu().scale_diag_frames && XdrGpu().scale_diag_lines < 4000) {
+        static uint32_t xdr_last_keys[5];
+        uint32_t keys[5];
+        for (uint32_t i = 0; i < 5; ++i) {
+          keys[i] = depth_and_color_render_targets[i]
+                        ? depth_and_color_render_targets[i]->key().key
+                        : 0;
+        }
+        if (std::memcmp(keys, xdr_last_keys, sizeof(keys))) {
+          std::memcpy(xdr_last_keys, keys, sizeof(keys));
+          ++XdrGpu().scale_diag_lines;
+          XELOGI("XDR: sd rts d {:08X} c {:08X} {:08X} {:08X} {:08X}",
+                 keys[0], keys[1], keys[2], keys[3], keys[4]);
+        }
+      }
 
       PerformTransfersAndResolveClears(1 + xenos::kMaxColorRenderTargets,
                                        depth_and_color_render_targets,
@@ -3714,6 +3857,15 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(
         }
       }
     }
+    // XeniaDestiny: xenia-canary 24f90c0ef - for stencil bit output, `packed`
+    // is never set (no source depth texture), so the "needed stencil bit not
+    // set" kill below was skipped and every bit pass incremented the stencil.
+    // Applied only with draw resolution scaling, so scale 1 keeps the play
+    // build's transfer shaders (the bug is scale-independent).
+    if (packed == spv::NoResult && mode.output == TransferOutput::kStencilBit &&
+        IsDrawResolutionScaled()) {
+      packed = source_stencil[0];
+    }
     switch (mode.output) {
       case TransferOutput::kColor: {
         // Unless a special path was taken, unpack the raw 32bpp value into the
@@ -5118,16 +5270,51 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
       transfer_viewport.minDepth = 0.0f;
       transfer_viewport.maxDepth = 1.0f;
       command_processor_.SetViewport(transfer_viewport);
-      float pixels_to_ndc_x = 2.0f / transfer_viewport.width;
-      float pixels_to_ndc_y = 2.0f / transfer_viewport.height;
+      // GetRectangles returns coordinates in guest pixels, so scale
+      // pixels_to_ndc to convert guest pixels to NDC correctly.
+      float pixels_to_ndc_x =
+          2.0f / transfer_viewport.width * draw_resolution_scale_x();
+      float pixels_to_ndc_y =
+          2.0f / transfer_viewport.height * draw_resolution_scale_y();
       VkRect2D transfer_scissor;
       transfer_scissor.offset.x = 0;
       transfer_scissor.offset.y = 0;
       transfer_scissor.extent = transfer_framebuffer->host_extent;
       command_processor_.SetScissor(transfer_scissor);
 
+      // XeniaDestiny: ctl scalediag (diagnostic, capped).
+      if (XdrGpu().scale_diag_frames && XdrGpu().scale_diag_lines < 4000) {
+        for (const TransferInvocation& xi : current_transfer_invocations_) {
+          ++XdrGpu().scale_diag_lines;
+          RenderTargetKey xs =
+              xi.transfer.source ? xi.transfer.source->key() : RenderTargetKey();
+          RenderTargetKey xh = xi.transfer.host_depth_source
+                                   ? xi.transfer.host_depth_source->key()
+                                   : RenderTargetKey();
+          Transfer::Rectangle xr[Transfer::kMaxRectanglesWithCutout];
+          uint32_t xn = xi.transfer.GetRectangles(
+              dest_rt_key.base_tiles, dest_pitch_tiles,
+              dest_rt_key.msaa_samples, dest_is_64bpp, xr,
+              resolve_clear_rectangle);
+          XELOGI(
+              "XDR: sd transfer dest {:08X} src {:08X} hdsrc {:08X} tiles "
+              "{}-{} mode {} rects {} r0 {},{} {}x{} vp {}x{} fb {}x{}",
+              dest_rt_key.key, xs.key, xh.key, xi.transfer.start_tiles,
+              xi.transfer.end_tiles, uint32_t(xi.shader_key.mode), xn,
+              xn ? xr[0].x_pixels : 0, xn ? xr[0].y_pixels : 0,
+              xn ? xr[0].width_pixels : 0, xn ? xr[0].height_pixels : 0,
+              transfer_viewport.width, transfer_viewport.height,
+              transfer_framebuffer->host_extent.width,
+              transfer_framebuffer->host_extent.height);
+        }
+      }
       for (auto it = current_transfer_invocations_.cbegin();
            it != current_transfer_invocations_.cend(); ++it) {
+        // XeniaDestiny: ctl xferskip (diagnostic, scaled only).
+        if (XdrGpu().xfer_skip_mask && IsDrawResolutionScaled() &&
+            (XdrGpu().xfer_skip_mask >> uint32_t(it->shader_key.mode) & 1)) {
+          continue;
+        }
         const TransferInvocation& transfer_invocation_first = *it;
         // Will be merging transfers from the same source into one mesh.
         auto it_merged_first = it, it_merged_last = it;
@@ -6134,6 +6321,19 @@ void VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base,
 
   // Sort the invocations to reduce context and binding switches.
   std::sort(dump_invocations_.begin(), dump_invocations_.end());
+  // XeniaDestiny: ctl scalediag (diagnostic, capped).
+  if (XdrGpu().scale_diag_frames && XdrGpu().scale_diag_lines < 4000) {
+    for (const DumpInvocation& xi : dump_invocations_) {
+      ++XdrGpu().scale_diag_lines;
+      XELOGI(
+          "XDR: sd dump base {} row_len {} rows {} pitch {} rt {:08X} "
+          "row_first {} rows {} first_start {} last_end {}",
+          dump_base, dump_row_length_used, dump_rows, dump_pitch,
+          xi.rectangle.render_target->key().key, xi.rectangle.row_first,
+          xi.rectangle.rows, xi.rectangle.row_first_start,
+          xi.rectangle.row_last_end);
+    }
+  }
 
   // Dump the render targets.
   DeferredCommandBuffer& command_buffer =

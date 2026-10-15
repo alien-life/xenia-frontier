@@ -444,7 +444,9 @@ class VulkanCommandProcessor : public CommandProcessor {
 
   void UpdateDynamicState(const draw_util::ViewportInfo& viewport_info,
                           bool primitive_polygonal,
-                          reg::RB_DEPTHCONTROL normalized_depth_control);
+                          reg::RB_DEPTHCONTROL normalized_depth_control,
+                          uint32_t draw_resolution_scale_x,
+                          uint32_t draw_resolution_scale_y);
   // XeniaDestiny: output clamp on the host render target path (XDR_RT_CLAMP).
   bool XdrRtClampTarget(xenos::ColorRenderTargetFormat format) const;
   void UpdateSystemConstantValues(
@@ -514,6 +516,7 @@ class VulkanCommandProcessor : public CommandProcessor {
   uint64_t xdr_zpd_next_report_ = 1;
   uint64_t xdr_zpd_current_ = 0;
   void XdrZpdWrite(uint32_t address, uint64_t count);
+  uint64_t XdrZpdGuestSamples(uint64_t host_samples) const;
   std::deque<XdrVizSlot> xdr_viz_slots_;
   struct XdrVizInstance {
     uint32_t id = 0;
@@ -549,9 +552,20 @@ class VulkanCommandProcessor : public CommandProcessor {
     uint64_t ring_offset;  // monotonic
     uint32_t guest_address;
     uint32_t length;
+    // Bytes in the ring (length x the scale area for a scaled resolve).
+    uint32_t copy_length;
+    uint8_t scale_x;
+    uint8_t scale_y;
+    uint8_t texel_log2;
+    bool keep_unscaled;
+    uint8_t average_f32;
   };
   std::deque<XdrRbkPending> xdr_rbk_pending_;
   void XdrRbkHarvest();
+  void XdrRbkWriteGuest(uint32_t guest_address, uint32_t length,
+                        const void* source, uint32_t scale_x, uint32_t scale_y,
+                        uint32_t texel_log2, bool keep_unscaled = false,
+                        uint32_t average_f32 = 0);
   VkBuffer xdr_rbk_buffer_ = VK_NULL_HANDLE;
   VkDeviceMemory xdr_rbk_memory_ = VK_NULL_HANDLE;
   uint32_t xdr_rbk_size_ = 0;
@@ -775,9 +789,10 @@ class VulkanCommandProcessor : public CommandProcessor {
   // Currently bound graphics pipeline, either from the pipeline cache (with
   // potentially deferred creation - current_external_graphics_pipeline_ is
   // VK_NULL_HANDLE in this case) or a non-Xenos one
-  // (current_guest_graphics_pipeline_ is VK_NULL_HANDLE in this case).
-  // TODO(Triang3l): Change to a deferred compilation handle.
-  VkPipeline current_guest_graphics_pipeline_;
+  // (current_guest_graphics_pipeline_ is nullptr in this case).
+  // XeniaDestiny: the pipeline cache's deferred creation handle (the address
+  // of the VkPipeline a creation thread writes), not the VkPipeline itself.
+  const VkPipeline* current_guest_graphics_pipeline_;
   VkPipeline current_external_graphics_pipeline_;
   VkPipeline current_external_compute_pipeline_;
 

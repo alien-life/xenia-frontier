@@ -57,6 +57,53 @@ class Shader;
 //   diag=<n>    per-draw / resolve / query log of the next n frames.
 //   psdepth=<0|1> vtxclamp=<0|1> vtxkill=<0|1> vtxdiag=<n>  see below.
 struct XdrGpuState {
+  // XeniaDestiny: ctl trace=1 - one GPU frame trace (.xtr, Xenia's trace
+  // format) into <XDR_DUMP_DIR>/gputrace at the next swap (diagnostic).
+  uint32_t trace_request = 0;
+  // XeniaDestiny: ctl scalediag=<frames> - per draw / resolve lines for draw
+  // resolution scaling (render target extent, viewport, scissor, textures and
+  // whether they are resolution-scaled), capped (diagnostic).
+  uint32_t scale_diag_frames = 0;
+  // XeniaDestiny: ctl sbdump=<guest address> - the next resolve whose written
+  // range contains it is read back (scaled bytes when scaled) into
+  // <XDR_DUMP_DIR>/sbdump_<address>.bin (diagnostic, synchronous, one shot).
+  uint32_t sb_dump_address = 0;
+  // XeniaDestiny: ctl sblen=<bytes> - sbdump only a resolve of exactly this
+  // written length (0 = any).
+  uint32_t sb_dump_length = 0;
+  // XeniaDestiny: ctl sbskip=<n> - sbdump skips the first n matching resolves
+  // (a range resolved several times per frame: the n-th one), then dumps.
+  uint32_t sb_dump_skip = 0;
+  // XeniaDestiny: ctl psconst=<pixel shader hash, low 32 bits> - the pixel
+  // shader float constants c0-c31 / c240-c255 and fetch constants 0-7 of
+  // the next ps_const_draws (default 1) draws with that shader (diagnostic).
+  uint64_t ps_const = 0;
+  uint32_t ps_const_draws = 0;
+  // Set by a psconst match: the scalediag line of that draw is logged too.
+  bool ps_const_sd = false;
+  // XeniaDestiny: ctl volunscaled=<0|1> (default 1; 0 = upstream): resolves
+  // to 3D / array destinations are kept unscaled (read back, reduced to the
+  // top-left host texel, written to guest memory and the shared memory copy
+  // invalidated; E1's d1e569f96) and 3D textures are never resolution-
+  // scaled. Destiny's colour-grading LUT is then a 1x volume a frame or two
+  // late; scaled, its doubled entries (pg_int_rows) drew rings in smooth
+  // gradients, and without pg_int_rows its odd entries were half a texel
+  // off (cyan highlights, over-bright picture; FINDINGS X605).
+  uint32_t vol_unscaled = 1;
+  // XeniaDestiny: integer PsParamGen position (SpirvShaderTranslator
+  // param_gen_integer), with draw resolution scaling, for draws whose
+  // scissor is at most this many guest rows tall into render targets at
+  // most 320 guest pixels wide (env XDR_PGINT at boot, ctl pgint; default
+  // 32 = Destiny's LUT strip / slices and luminance strips; 0 = off).
+  uint32_t pg_int_rows = 32;
+  // XeniaDestiny: ctl xferskip=<mask> - skip render target ownership transfers
+  // whose TransferMode index bit is set (diagnostic bisection, scaled only).
+  uint32_t xfer_skip_mask = 0;
+  // XeniaDestiny: ctl edramdump=<guest address> - after the next resolve whose
+  // written range contains it, the whole host EDRAM buffer (scaled) into
+  // <XDR_DUMP_DIR>/edram_<address>.bin (diagnostic, one shot).
+  uint32_t edram_dump_address = 0;
+  uint32_t scale_diag_lines = 0;
   uint32_t viz_mode = 0;
   // Host-counted ZPD (EVENT_WRITE_ZPD) sample counts instead of the fake.
   uint32_t zpd_host = 0;

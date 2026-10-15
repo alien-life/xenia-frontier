@@ -14,6 +14,7 @@
 #include <cstring>
 
 #include "xenia/base/assert.h"
+#include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/profiling.h"
 #include "xenia/gpu/gpu_flags.h"
@@ -40,6 +41,11 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
       command_processor_.GetVulkanDevice()->functions();
   const uintmax_t* stream = command_stream_.data();
   size_t stream_remaining = command_stream_.size();
+  // XeniaDestiny: set while the bound graphics pipeline's creation failed
+  // (kXdrBindPipelineHandle) - its draws are skipped, as a draw is when
+  // VulkanPipelineCache::ConfigurePipeline fails.
+  bool xdr_skip_graphics_draws = false;
+  uint32_t xdr_draws_skipped = 0;
   while (stream_remaining) {
     const CommandHeader& header =
         *reinterpret_cast<const CommandHeader*>(stream);
@@ -114,6 +120,25 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
         auto& args = *reinterpret_cast<const ArgsVkBindPipeline*>(stream);
         dfn.vkCmdBindPipeline(command_buffer, args.pipeline_bind_point,
                               args.pipeline);
+        if (args.pipeline_bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+          xdr_skip_graphics_draws = false;  // XeniaDestiny
+        }
+      } break;
+
+      // XeniaDestiny: the pipeline cache's creation threads have finished by
+      // now (VulkanPipelineCache::EndSubmission).
+      case Command::kXdrBindPipelineHandle: {
+        auto& args =
+            *reinterpret_cast<const ArgsXdrBindPipelineHandle*>(stream);
+        VkPipeline pipeline = *args.pipeline_handle;
+        bool skip = pipeline == VK_NULL_HANDLE;
+        if (!skip) {
+          dfn.vkCmdBindPipeline(command_buffer, args.pipeline_bind_point,
+                                pipeline);
+        }
+        if (args.pipeline_bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+          xdr_skip_graphics_draws = skip;
+        }
       } break;
 
       case Command::kVkBindVertexBuffers: {
@@ -178,6 +203,17 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
                           alignof(VkBufferImageCopy))));
       } break;
 
+      case Command::kVkBlitImage: {
+        auto& args = *reinterpret_cast<const ArgsVkBlitImage*>(stream);
+        dfn.vkCmdBlitImage(
+            command_buffer, args.src_image, args.src_image_layout,
+            args.dst_image, args.dst_image_layout, args.region_count,
+            reinterpret_cast<const VkImageBlit*>(
+                reinterpret_cast<const uint8_t*>(stream) +
+                xe::align(sizeof(ArgsVkBlitImage), alignof(VkImageBlit))),
+            args.filter);
+      } break;
+
       case Command::kVkDispatch: {
         auto& args = *reinterpret_cast<const ArgsVkDispatch*>(stream);
         dfn.vkCmdDispatch(command_buffer, args.group_count_x,
@@ -185,12 +221,20 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
       } break;
 
       case Command::kVkDraw: {
+        if (xdr_skip_graphics_draws) {
+          ++xdr_draws_skipped;
+          break;
+        }
         auto& args = *reinterpret_cast<const ArgsVkDraw*>(stream);
         dfn.vkCmdDraw(command_buffer, args.vertex_count, args.instance_count,
                       args.first_vertex, args.first_instance);
       } break;
 
       case Command::kVkDrawIndexed: {
+        if (xdr_skip_graphics_draws) {
+          ++xdr_draws_skipped;
+          break;
+        }
         auto& args = *reinterpret_cast<const ArgsVkDrawIndexed*>(stream);
         dfn.vkCmdDrawIndexed(command_buffer, args.index_count,
                              args.instance_count, args.first_index,
@@ -306,6 +350,10 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
 
     stream += header.arguments_size_elements;
     stream_remaining -= header.arguments_size_elements;
+  }
+  if (xdr_draws_skipped) {
+    XELOGW("XDR: pipelines: {} draws skipped - their pipeline creation failed",
+           xdr_draws_skipped);
   }
 }
 
