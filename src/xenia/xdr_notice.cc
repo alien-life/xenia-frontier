@@ -6,6 +6,8 @@
 #include "xenia/xdr_notice.h"
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <cmath>
 #include <atomic>
 #include <chrono>
@@ -20,7 +22,7 @@
 #include "third_party/fmt/include/fmt/format.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/platform.h"
-#include "xenia/xdr_notice_player.h"  // XeniaDestiny (PT2-A follow-up): "where" and "teleport" requests
+#include "xenia/xdr_notice_player.h"  // XeniaDestiny (PT2-A follow-up): "where" and "teleport" requests; PT5-E1b: "ghost_light"
 
 #if XE_PLATFORM_WIN32
 #include <winsock2.h>
@@ -50,6 +52,9 @@ void CloseSock(sock_t s) { close(s); }
 #endif
 
 constexpr int kLogCap = 400;  // "XDR: notice" lines per process, all kinds together
+constexpr double kMarkerTtlDefault = 3.0;
+constexpr double kMarkerTtlMax = 30.0;
+constexpr size_t kMarkerMax = 32;
 
 struct State {
   std::mutex mu;
@@ -62,6 +67,13 @@ struct State {
   std::string host;
   uint16_t port = 0;
   std::atomic<int> log_lines{0};
+  // XeniaDestiny (PT5-E1b): the live link (for SendLine), the marker set, the prompt
+  sock_t fd = kBadSock;
+  std::vector<Marker> markers;
+  double markers_until = 0;   // Now() after which the set has expired
+  std::string markers_key;    // the ids and labels of the last set (the log line is written when it changes)
+  Prompt prompt;
+  std::string prompt_key;     // id, enabled and text of the last prompt (the log line is written when it changes)
 };
 
 State* S() {
@@ -92,6 +104,112 @@ bool ParseEnv(std::string* host, uint16_t* port) {
   *port = static_cast<uint16_t>(p);
   return true;
 }
+
+// XeniaDestiny (PT5-E1b): a full JSON value (the "markers" items and the "ghost_light" boxes are arrays of objects). Depth-limited.
+struct JVal {
+  enum Kind { kNull, kBool, kNum, kStr, kArr, kObj } kind = kNull;
+  bool b = false;
+  double n = 0;
+  std::string s;
+  std::vector<std::string> keys;  // kObj: keys[i] -> vals[i]
+  std::vector<JVal> vals;         // kObj values, or kArr items
+  const JVal* Get(const char* k) const {
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (keys[i] == k) return &vals[i];
+    }
+    return nullptr;
+  }
+};
+
+bool ParseString(const std::string& s, size_t* i, std::string* out);
+void SkipWs(const std::string& s, size_t* i);
+
+bool JParseValue(const std::string& s, size_t* i, JVal* out, int depth) {
+  if (depth > 12) return false;
+  SkipWs(s, i);
+  if (*i >= s.size()) return false;
+  const char c = s[*i];
+  if (c == '{' || c == '[') {
+    const bool obj = c == '{';
+    const char close = obj ? '}' : ']';
+    out->kind = obj ? JVal::kObj : JVal::kArr;
+    ++*i;
+    SkipWs(s, i);
+    if (*i < s.size() && s[*i] == close) {
+      ++*i;
+      return true;
+    }
+    while (true) {
+      SkipWs(s, i);
+      std::string key;
+      if (obj) {
+        if (!ParseString(s, i, &key)) return false;
+        SkipWs(s, i);
+        if (*i >= s.size() || s[*i] != ':') return false;
+        ++*i;
+      }
+      JVal v;
+      if (!JParseValue(s, i, &v, depth + 1)) return false;
+      if (obj) out->keys.push_back(key);
+      out->vals.push_back(std::move(v));
+      SkipWs(s, i);
+      if (*i < s.size() && s[*i] == ',') {
+        ++*i;
+        continue;
+      }
+      if (*i < s.size() && s[*i] == close) {
+        ++*i;
+        return true;
+      }
+      return false;
+    }
+  }
+  if (c == '"') {
+    out->kind = JVal::kStr;
+    return ParseString(s, i, &out->s);
+  }
+  if (s.compare(*i, 4, "true") == 0) {
+    out->kind = JVal::kBool;
+    out->b = true;
+    *i += 4;
+    return true;
+  }
+  if (s.compare(*i, 5, "false") == 0) {
+    out->kind = JVal::kBool;
+    out->b = false;
+    *i += 5;
+    return true;
+  }
+  if (s.compare(*i, 4, "null") == 0) {
+    out->kind = JVal::kNull;
+    *i += 4;
+    return true;
+  }
+  const size_t start = *i;
+  while (*i < s.size() && (std::isdigit(static_cast<unsigned char>(s[*i])) || s[*i] == '-' || s[*i] == '+' || s[*i] == '.' ||
+                           s[*i] == 'e' || s[*i] == 'E')) {
+    ++*i;
+  }
+  if (*i == start) return false;
+  char* end = nullptr;
+  const std::string lit = s.substr(start, *i - start);
+  out->n = std::strtod(lit.c_str(), &end);
+  if (!end || end == lit.c_str()) return false;
+  out->kind = JVal::kNum;
+  return true;
+}
+
+// The whole line as one value; false when it is not JSON.
+bool JParse(const std::string& line, JVal* out) {
+  size_t i = 0;
+  return JParseValue(line, &i, out, 0) && out->kind == JVal::kObj;
+}
+
+std::string JStr(const JVal* v) { return (v && v->kind == JVal::kStr) ? v->s : std::string(); }
+double JNum(const JVal* v, double dflt) {
+  return (v && v->kind == JVal::kNum && std::isfinite(v->n)) ? v->n : dflt;
+}
+bool JBool(const JVal* v, bool dflt) { return (v && v->kind == JVal::kBool) ? v->b : dflt; }
 
 // Minimal parser for one flat JSON object: {"k": "text" | number | true | false | null, ...}. Nested values are skipped.
 struct Value {
@@ -234,6 +352,130 @@ void HandlePlayerRequest(sock_t fd, const std::string& type, const std::map<std:
   SendAll(fd, line);
 }
 
+// XeniaDestiny (PT5-E1b): "markers": the set replaces the last one; each marker's pos is [x, y, z] (world). Expires after ttl_s.
+void HandleMarkers(const JVal& root) {
+  const JVal* items = root.Get("items");
+  double ttl = JNum(root.Get("ttl_s"), kMarkerTtlDefault);
+  if (!(ttl > 0)) ttl = kMarkerTtlDefault;
+  ttl = std::min(ttl, kMarkerTtlMax);
+  std::vector<Marker> out;
+  if (items && items->kind == JVal::kArr) {
+    for (const JVal& it : items->vals) {
+      if (it.kind != JVal::kObj || out.size() >= kMarkerMax) continue;
+      Marker mk;
+      mk.id = JStr(it.Get("id"));
+      mk.label = JStr(it.Get("label"));
+      mk.sub = JStr(it.Get("sub"));
+      mk.kind = JStr(it.Get("kind"));
+      const JVal* pos = it.Get("pos");
+      if (!pos || pos->kind != JVal::kArr || pos->vals.size() < 3) continue;
+      bool finite = true;
+      for (int k = 0; k < 3; ++k) {
+        mk.pos[k] = JNum(&pos->vals[k], NAN);
+        finite = finite && std::isfinite(mk.pos[k]);
+      }
+      if (finite) out.push_back(mk);
+    }
+  }
+  std::string key;
+  for (const Marker& mk : out) key += mk.id + "|" + mk.label + ";";
+  bool changed = false;
+  {
+    std::lock_guard<std::mutex> lock(S()->mu);
+    S()->markers = out;
+    S()->markers_until = Now() + ttl;
+    changed = key != S()->markers_key;
+    S()->markers_key = key;
+  }
+  if (changed) {
+    std::string names;
+    for (const Marker& mk : out) names += fmt::format(" [{} {} @{:.1f},{:.1f},{:.1f}]", mk.id, mk.label, mk.pos[0], mk.pos[1], mk.pos[2]);
+    Log(fmt::format("markers n={} ttl_s={:.1f}{}", out.size(), ttl, names));
+  }
+  NotifyChange();
+}
+
+// XeniaDestiny (PT5-E1b): "prompt": shows (or replaces) the prompt; "enabled": false draws it greyed and takes no hold.
+void HandlePrompt(const JVal& root) {
+  Prompt p;
+  p.visible = true;
+  p.id = JStr(root.Get("id"));
+  p.text = JStr(root.Get("text"));
+  p.sub = JStr(root.Get("sub"));
+  p.enabled = JBool(root.Get("enabled"), true);
+  p.hold_ms = std::min(10000.0, std::max(100.0, JNum(root.Get("hold_ms"), 1000.0)));
+  const double ttl = JNum(root.Get("ttl_s"), 0.0);
+  p.shown_at = Now();
+  p.expires_at = ttl > 0 ? p.shown_at + ttl : 0;
+  const std::string key = fmt::format("{}|{}|{}", p.id, p.enabled ? 1 : 0, p.text);
+  bool changed = false;
+  {
+    std::lock_guard<std::mutex> lock(S()->mu);
+    p.serial = S()->prompt.serial + 1;
+    S()->prompt = p;
+    changed = key != S()->prompt_key;
+    S()->prompt_key = key;
+  }
+  if (changed) {
+    Log(fmt::format("prompt id={} enabled={} hold_ms={:.0f} ttl_s={:.1f} text=\"{}\" sub=\"{}\"", p.id, p.enabled ? "true" : "false",
+                    p.hold_ms, ttl, Esc(p.text), Esc(p.sub)));
+  }
+  NotifyChange();
+}
+
+void HandlePromptClear() {
+  bool was = false;
+  {
+    std::lock_guard<std::mutex> lock(S()->mu);
+    was = S()->prompt.visible;
+    S()->prompt.visible = false;
+    S()->prompt.serial += 1;
+    S()->prompt_key.clear();
+  }
+  if (was) Log("prompt_clear");
+  NotifyChange();
+}
+
+// XeniaDestiny (PT5-E1b): "ghost_light" request: the box table at the xcall safe point (xdr_notice_player.cc). The reply is one line.
+void HandleGhostRequest(sock_t fd, const JVal& root) {
+  const long long req = static_cast<long long>(JNum(root.Get("req"), -1));
+  std::vector<std::array<double, 6>> boxes;
+  std::string bad;
+  const JVal* list = root.Get("boxes");
+  if (!list || list->kind != JVal::kArr) {
+    bad = "boxes must be a list";
+  } else if (list->vals.size() > kGhostLightMaxBoxes) {
+    bad = fmt::format("{} boxes: the table holds {}", list->vals.size(), kGhostLightMaxBoxes);
+  } else {
+    for (const JVal& b : list->vals) {
+      if (b.kind != JVal::kArr || b.vals.size() != 6) {
+        bad = "a box needs six numbers";
+        break;
+      }
+      std::array<double, 6> bx{};
+      for (int k = 0; k < 6; ++k) bx[k] = JNum(&b.vals[k], NAN);
+      boxes.push_back(bx);
+    }
+  }
+  const uint32_t addr = static_cast<uint32_t>(JNum(root.Get("addr"), static_cast<double>(kGhostLightTab)));
+  GhostResult r;
+  if (bad.empty()) {
+    r = SetGhostBoxes(boxes, addr);
+  } else {
+    r.why = bad;
+  }
+  std::string line;
+  if (r.ok) {
+    line = fmt::format("{{\"reply\":\"ghost_light\",\"req\":{},\"ok\":true,\"count\":{},\"verified\":{}}}\n", req, r.count,
+                       r.verified ? "true" : "false");
+    Log(fmt::format("ghost_light req={} ok=true count={} verified={}", req, r.count, r.verified ? "true" : "false"));
+  } else {
+    line = fmt::format("{{\"reply\":\"ghost_light\",\"req\":{},\"ok\":false,\"why\":\"{}\"}}\n", req, Esc(r.why));
+    Log(fmt::format("ghost_light req={} ok=false why={}", req, r.why));
+  }
+  SendAll(fd, line);
+}
+
 void ApplyLine(sock_t fd, const std::string& line) {
   std::map<std::string, Value> m;
   if (!ParseFlat(line, &m)) {
@@ -243,6 +485,19 @@ void ApplyLine(sock_t fd, const std::string& line) {
   std::string type = Str(m, "type");
   if (type == "where" || type == "teleport") {
     HandlePlayerRequest(fd, type, m);
+    return;
+  }
+  if (type == "markers" || type == "prompt" || type == "prompt_clear" || type == "ghost_light") {
+    // PT5-E1b: the messages with nested values (arrays of objects); one full parse
+    JVal root;
+    if (!JParse(line, &root)) {
+      Log(fmt::format("bad {} line ignored ({} bytes)", type, line.size()));
+      return;
+    }
+    if (type == "markers") HandleMarkers(root);
+    else if (type == "prompt") HandlePrompt(root);
+    else if (type == "prompt_clear") HandlePromptClear();
+    else HandleGhostRequest(fd, root);
     return;
   }
   if (type == "show") {
@@ -309,6 +564,9 @@ sock_t Connect(const std::string& host, uint16_t port) {
 }
 
 bool SendAll(sock_t fd, const std::string& data) {
+  // XeniaDestiny (PT5-E): the UI thread (prompt_done) and the client thread (replies) both send; one line at a time.
+  static std::mutex send_mu;
+  std::lock_guard<std::mutex> send_lock(send_mu);
   size_t off = 0;
   while (off < data.size()) {
 #if defined(MSG_NOSIGNAL)
@@ -382,14 +640,24 @@ void ClientLoop() {
     if (failed_before) Log(fmt::format("connect {}:{} reached again", S()->host, S()->port));
     failed_before = false;
     backoff = 0.5;
-    std::string hello = fmt::format("{{\"hello\":{{\"player\":\"{:016X}\",\"app\":\"xenia\",\"v\":1}}}}\n", player);
+    std::string hello = fmt::format(
+        "{{\"hello\":{{\"player\":\"{:016X}\",\"app\":\"xenia\",\"v\":2,\"caps\":[\"markers\",\"prompt\",\"ghost_light\"]}}}}\n", player);
     if (SendAll(fd, hello)) {
       Log(fmt::format("connected to {}:{}, hello player={:016X}", S()->host, S()->port, player));
+      {
+        std::lock_guard<std::mutex> lock(S()->mu);
+        S()->fd = fd;  // PT5-E1b: SendLine's socket while the link is up
+      }
       ReadLoop(fd);
+    }
+    {
+      std::lock_guard<std::mutex> lock(S()->mu);
+      S()->fd = kBadSock;
     }
     CloseSock(fd);
     // A notice the server sent over a link that is gone is not shown any more.
     bool was_visible = false;
+    bool had_prompt = false;
     {
       std::lock_guard<std::mutex> lock(S()->mu);
       was_visible = S()->notice.visible;
@@ -397,9 +665,15 @@ void ClientLoop() {
         S()->notice.visible = false;
         S()->notice.serial += 1;
       }
+      // PT5-E1b: the markers and the prompt come from the server over this link too
+      had_prompt = S()->prompt.visible;
+      S()->prompt.visible = false;
+      S()->prompt.serial += 1;
+      S()->markers.clear();
+      S()->markers_until = 0;
     }
     if (!S()->stop.load()) Log("link closed");
-    if (was_visible) NotifyChange();
+    if (was_visible || had_prompt) NotifyChange();
   }
 }
 
@@ -467,6 +741,29 @@ bool Snapshot(Notice* out) {
   if (!S()->notice.visible) return false;
   *out = S()->notice;
   return true;
+}
+
+bool SnapshotMarkers(std::vector<Marker>* out) {
+  std::lock_guard<std::mutex> lock(S()->mu);
+  out->clear();
+  if (S()->markers.empty() || Now() >= S()->markers_until) return false;
+  *out = S()->markers;
+  return true;
+}
+
+bool SnapshotPrompt(Prompt* out) {
+  std::lock_guard<std::mutex> lock(S()->mu);
+  const Prompt& p = S()->prompt;
+  if (!p.visible) return false;
+  if (p.expires_at > 0 && Now() >= p.expires_at) return false;
+  *out = p;
+  return true;
+}
+
+bool SendLine(const std::string& line) {
+  std::lock_guard<std::mutex> lock(S()->mu);
+  if (S()->fd == kBadSock) return false;
+  return SendAll(S()->fd, line);
 }
 
 }  // namespace xdr_notice

@@ -8,8 +8,10 @@
 #ifndef XENIA_XDR_NOTICE_PLAYER_H_
 #define XENIA_XDR_NOTICE_PLAYER_H_
 
+#include <array>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace xe {
 class Emulator;
@@ -42,6 +44,38 @@ void SetEmulator(Emulator* emulator);
 WhereResult Where();
 // Moves the local player to `target`, refused beyond max_m metres. Verifies the position held (a snap-back retries, 3 writes at most).
 TeleportResult Teleport(const Vec3& target, double max_m);
+
+// XeniaDestiny (PT5-E1b): the local player's position as the last safe-point read saw it (Where: the server polls it every 0.4 s
+// while beacons are on), for the marker distances; no guest memory access (callable on the UI thread every frame). false when no
+// read succeeded in the last 3 s.
+bool PlayerPositionNow(Vec3* out);
+
+// PT5-E1b: the Ghost light box table (research/playtest/pt5_b/make_ghost_light_v2.py: TAB = count u32 BE, then 6 f32 BE per box,
+// [x0, y0, z0, x1, y1, z1] with min < max, at most kGhostLightMaxBoxes). Written at the xcall safe point: count 0 first, then the
+// boxes, then the count; read back to verify. Refused: an address outside [kGhostLightTab, kGhostLightEnd), more boxes than the
+// table holds, a box that is not six finite numbers in min < max order, no safe point.
+constexpr uint32_t kGhostLightTab = 0x83702B00u;
+constexpr uint32_t kGhostLightEnd = 0x83703000u;
+constexpr size_t kGhostLightMaxBoxes = 52;
+struct GhostResult {
+  bool ok = false;
+  std::string why;
+  uint32_t count = 0;
+  bool verified = false;   // the count and the first box read back as written
+};
+GhostResult SetGhostBoxes(const std::vector<std::array<double, 6>>& boxes, uint32_t addr);
+
+// PT5-E1b: the game's camera (research/playtest/pt5_e1a/CAMERA.md): G = *(u32 BE)0x835BA060; eye = 3 f32 at G+0x0C; forward at
+// G+0x44; up at G+0x50; hfov (radians) at G+0x2E0. Read on the caller's (UI) thread every frame; G is checked through Resolve / QueryProtect
+// when it changes and at most once a second, and the vectors are rejected unless finite and about unit length.
+struct CameraState {
+  bool ok = false;
+  double eye[3] = {0, 0, 0};
+  double fwd[3] = {0, 0, 1};
+  double up[3] = {0, 1, 0};
+  double hfov = 0;   // radians
+};
+bool ReadCameraState(CameraState* out);
 
 }  // namespace xdr_notice
 }  // namespace xe

@@ -10,6 +10,7 @@
 #ifndef XENIA_HID_INPUT_SYSTEM_H_
 #define XENIA_HID_INPUT_SYSTEM_H_
 
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -25,6 +26,15 @@ class Window;
 
 namespace xe {
 namespace hid {
+
+// XeniaDestiny (PT5-E1b): the last pad state the game read for user 0 through InputSystem::GetState (the notice's hold prompt
+// reads the X button here, so an agent's scripted pad and a real pad both count). `seq` counts the reads; the buttons are the
+// X_INPUT_GAMEPAD bits. Recorded only when XDR_NOTICE is set (one relaxed atomic store per read; nothing otherwise).
+struct XdrPadSample {
+  uint16_t buttons = 0;
+  uint64_t seq = 0;
+};
+XdrPadSample XdrLastPadUser0();
 
 class InputSystem {
  public:
