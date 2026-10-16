@@ -8,6 +8,8 @@
  */
 
 #include "xenia/gpu/vulkan/vulkan_texture_cache.h"
+#include "xenia/base/clock.h"  // XeniaDestiny
+#include "xenia/gpu/vulkan/xdr_frame_stats.h"  // XeniaDestiny
 
 #include <algorithm>
 #include <array>
@@ -1118,9 +1120,23 @@ std::unique_ptr<TextureCache::Texture> VulkanTextureCache::CreateTexture(
       new VulkanTexture(*this, key, image, allocation));
 }
 
+// XeniaDestiny (SC-B): timed wrapper for the "XDR: hitch-why" line.
 bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
                                                                bool load_base,
                                                                bool load_mips) {
+  uint64_t xdr_t0 = xe::Clock::QueryHostTickCount();
+  bool xdr_ok = XdrLoadTextureInner(texture, load_base, load_mips);
+  XdrFrameStats& xdr_stats = XdrFrame();
+  xdr_stats.texture_ticks += xe::Clock::QueryHostTickCount() - xdr_t0;
+  ++xdr_stats.texture_count;
+  xdr_stats.texture_bytes +=
+      (load_base ? texture.GetGuestBaseSize() : 0) +
+      (load_mips ? texture.GetGuestMipsSize() : 0);
+  return xdr_ok;
+}
+
+bool VulkanTextureCache::XdrLoadTextureInner(Texture& texture, bool load_base,
+                                             bool load_mips) {
   VulkanTexture& vulkan_texture = static_cast<VulkanTexture&>(texture);
   TextureKey texture_key = vulkan_texture.key();
 

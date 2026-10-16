@@ -8,6 +8,7 @@
  */
 
 #include "xenia/gpu/vulkan/vulkan_command_processor.h"
+#include "xenia/gpu/vulkan/xdr_frame_stats.h"  // XeniaDestiny (SC-B)
 #include "xenia/gpu/xdr_shader_hook.h"  // XeniaDestiny (SC-B)
 
 #include <algorithm>
@@ -1716,13 +1717,31 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
         ++xdr_hitch_lines_;
         XELOGI("XDR: hitch {} ms before swap {}", xdr_gap_ms, xdr_swap_count_);
       }
+      if (xdr_gap_ms >= 100 && xdr_hitch_lines_ <= 5000) {
+        // XeniaDestiny (SC-B): where the frame's time went on this thread.
+        const XdrFrameStats& f = XdrFrame();
+        uint64_t freq = Clock::QueryHostTickFrequency();
+        XELOGI(
+            "XDR: hitch-why: swap {}: pipelines-wait {} ms, translate {} ms, draw-time creations {}, textures uploaded {}/{} in {} ms, resolves {}, readbacks {} in {} ms, submissions {}",
+            xdr_swap_count_, f.pipeline_wait_ticks * 1000 / freq,
+            f.translate_ticks * 1000 / freq, f.draw_creations, f.texture_bytes,
+            f.texture_count, f.texture_ticks * 1000 / freq, f.resolves,
+            f.readbacks, f.readback_ticks * 1000 / freq, f.submissions);
+      }
     }
     xdr_last_swap_ticks_ = xdr_swap_ticks;
+    XdrFrame() = XdrFrameStats();
+    XdrFrame().swap = xdr_swap_count_;
   }
 
   // XeniaDestiny: deliver finished query results and resolve readbacks.
   XdrVizHarvest();
-  XdrRbkHarvest();
+  {
+    XdrFrame().readbacks += xdr_rbk_pending_.size();
+    uint64_t xdr_rb0 = Clock::QueryHostTickCount();
+    XdrRbkHarvest();
+    XdrFrame().readback_ticks += Clock::QueryHostTickCount() - xdr_rb0;
+  }
 
   ui::Presenter* presenter = graphics_system_->presenter();
   if (!presenter) {
@@ -3557,6 +3576,7 @@ bool VulkanCommandProcessor::IssueCopy() {
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
+  ++XdrFrame().resolves;  // XeniaDestiny (SC-B)
 
   if (!BeginSubmission(true)) {
     return false;
@@ -4494,6 +4514,7 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
   }
 
   // XeniaDestiny (SC-B): shader intake, pipeline hints, counters (once per submission).
+  ++XdrFrame().submissions;
   if (pipeline_cache_) {
     pipeline_cache_->XdrPump();
   }

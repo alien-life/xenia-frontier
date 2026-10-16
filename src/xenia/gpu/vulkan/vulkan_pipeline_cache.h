@@ -515,6 +515,9 @@ class VulkanPipelineCache {
   // Under creation_request_lock_.
   std::deque<VulkanShader::VulkanTranslation*> xdr_hint_translation_queue_;
   std::deque<PipelineCreationArguments> xdr_hint_creation_queue_;
+  // Hinted pipelines a thread is creating right now (under creation_request_lock_).
+  std::unordered_set<const void*> xdr_hint_inflight_;
+  bool xdr_wait_hint_inflight_ = false;  // processor thread: a draw needs one of them
   std::atomic<uint64_t> xdr_hint_pipelines_ahead_{0};
   std::atomic<uint64_t> xdr_hint_translations_ahead_{0};
   uint64_t xdr_draw_translations_ = 0;

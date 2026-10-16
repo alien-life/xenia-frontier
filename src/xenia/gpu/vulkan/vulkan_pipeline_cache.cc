@@ -42,6 +42,7 @@
 #include "xenia/gpu/spirv_shader_translator.h"
 #include "xenia/gpu/vulkan/vulkan_command_processor.h"
 #include "xenia/gpu/vulkan/vulkan_shader.h"
+#include "xenia/gpu/vulkan/xdr_frame_stats.h"  // XeniaDestiny
 #include "xenia/gpu/xdr_shader_intake.h"  // XeniaDestiny
 #include "xenia/gpu/xdr_shader_sightings.h"  // XeniaDestiny
 #include "xenia/gpu/xenos.h"
@@ -416,6 +417,11 @@ bool VulkanPipelineCache::EnsureShadersTranslated(
   }
   if (!vertex_shader->is_translated()) {
     ++xdr_draw_translations_;
+    uint64_t xdr_t0 = xe::Clock::QueryHostTickCount();
+    struct XdrTimer {
+      uint64_t t0;
+      ~XdrTimer() { XdrFrame().translate_ticks += xe::Clock::QueryHostTickCount() - t0; }
+    } xdr_timer{xdr_t0};
     vertex_shader->shader().AnalyzeUcode(ucode_disasm_buffer_);
     if (!TranslateAnalyzedShader(*shader_translator_, *vertex_shader)) {
       XELOGE("Failed to translate the vertex shader!");
@@ -430,6 +436,11 @@ bool VulkanPipelineCache::EnsureShadersTranslated(
   if (pixel_shader != nullptr) {
     if (!pixel_shader->is_translated()) {
       ++xdr_draw_translations_;
+      uint64_t xdr_t0 = xe::Clock::QueryHostTickCount();
+      struct XdrTimer {
+        uint64_t t0;
+        ~XdrTimer() { XdrFrame().translate_ticks += xe::Clock::QueryHostTickCount() - t0; }
+      } xdr_timer{xdr_t0};
       pixel_shader->shader().AnalyzeUcode(ucode_disasm_buffer_);
       if (!TranslateAnalyzedShader(*shader_translator_, *pixel_shader)) {
         XELOGE("Failed to translate the pixel shader!");
@@ -448,6 +459,10 @@ bool VulkanPipelineCache::EnsureShadersTranslated(
 // XeniaDestiny (vulkan_async_shaders).
 bool VulkanPipelineCache::TranslateOnProcessorThread(
     VulkanShader::VulkanTranslation* t) {
+  struct XdrTimer {
+    uint64_t t0 = xe::Clock::QueryHostTickCount();
+    ~XdrTimer() { XdrFrame().translate_ticks += xe::Clock::QueryHostTickCount() - t0; }
+  } xdr_timer;
   if (!t->shader().is_ucode_analyzed()) {
     t->shader().AnalyzeUcode(ucode_disasm_buffer_);
   }
@@ -588,8 +603,14 @@ bool VulkanPipelineCache::ConfigurePipeline(
       std::lock_guard<std::mutex> lock(creation_request_lock_);
       if (XdrPromotePipelineLocked(&*it)) {
         ++xdr_draw_pipelines_;
+        ++XdrFrame().draw_creations;
         ++creation_queued_in_submission_;
         creation_request_cond_.notify_one();
+      } else if (xdr_hint_inflight_.count(&*it)) {
+        // Being created ahead right now: this submission's end waits for it
+        // (bounded) like for a draw-requested one.
+        xdr_wait_hint_inflight_ = true;
+        ++creation_queued_in_submission_;
       }
     }
     last_pipeline_ = &*it;
@@ -615,6 +636,7 @@ bool VulkanPipelineCache::ConfigurePipeline(
       *pipelines_.emplace(description, Pipeline(pipeline_layout)).first;
   creation_arguments.pipeline = &pipeline;
   ++xdr_draw_pipelines_;
+  ++XdrFrame().draw_creations;
   if (!creation_threads_.empty() && !xdr_create_now) {
     // XeniaDestiny: submit the pipeline for creation to any available thread;
     // EndSubmission waits for it before the draws binding it are executed. The
@@ -3039,7 +3061,8 @@ void VulkanPipelineCache::EndSubmission() {
       bool busy;
       {
         std::lock_guard<std::mutex> lock(creation_request_lock_);
-        busy = creation_threads_busy_ != 0 || !creation_queue_.empty();
+        busy = creation_threads_busy_ != 0 || !creation_queue_.empty() ||
+               (xdr_wait_hint_inflight_ && !xdr_hint_inflight_.empty());
         if (busy) {
           creation_completion_event_->Reset();
           creation_completion_set_event_ = true;
@@ -3053,8 +3076,11 @@ void VulkanPipelineCache::EndSubmission() {
       size_t left;
       {
         std::lock_guard<std::mutex> lock(creation_request_lock_);
-        left = creation_queue_.size() + creation_threads_busy_;
+        left = creation_queue_.size() + creation_threads_busy_ +
+               (xdr_wait_hint_inflight_ ? xdr_hint_inflight_.size() : 0);
       }
+      xdr_wait_hint_inflight_ = false;
+      XdrFrame().pipeline_wait_ticks += xe::Clock::QueryHostTickCount() - wait_start;
       if (left) {
         static uint64_t xdr_late_submissions = 0;
         ++xdr_late_submissions;
@@ -3073,7 +3099,10 @@ void VulkanPipelineCache::EndSubmission() {
       // The creation queue is already empty (the processor thread worked on
       // creating the leftover pipelines), so only check if there are threads
       // with pipelines currently being created.
-      await_creation_completion_event = creation_threads_busy_ != 0;
+      await_creation_completion_event =
+          creation_threads_busy_ != 0 ||
+          (xdr_wait_hint_inflight_ && !xdr_hint_inflight_.empty());
+      xdr_wait_hint_inflight_ = false;
       if (await_creation_completion_event) {
         creation_completion_event_->Reset();
         creation_completion_set_event_ = true;
@@ -3083,6 +3112,7 @@ void VulkanPipelineCache::EndSubmission() {
       creation_request_cond_.notify_one();
       xe::threading::Wait(creation_completion_event_.get(), false);
     }
+    XdrFrame().pipeline_wait_ticks += xe::Clock::QueryHostTickCount() - wait_start;
     uint64_t wait_ms = (xe::Clock::QueryHostTickCount() - wait_start) * 1000 /
                        xe::Clock::QueryHostTickFrequency();
     if (wait_ms >= 50) {
@@ -3115,7 +3145,8 @@ void VulkanPipelineCache::CreationThread(size_t thread_index) {
         translation_queue_.pop_front();
       } else if (thread_index >= creation_threads_shutdown_from_ ||
           creation_queue_.empty()) {
-        if (creation_completion_set_event_ && creation_threads_busy_ == 0) {
+        if (creation_completion_set_event_ && creation_threads_busy_ == 0 &&
+            xdr_hint_inflight_.empty()) {
           // Last pipeline in the queue created - signal the event if requested.
           creation_completion_set_event_ = false;
           creation_completion_event_->Set();
@@ -3133,6 +3164,7 @@ void VulkanPipelineCache::CreationThread(size_t thread_index) {
         } else if (!xdr_hint_creation_queue_.empty()) {
           pipeline_to_create = xdr_hint_creation_queue_.front();
           xdr_hint_creation_queue_.pop_front();
+          xdr_hint_inflight_.insert(pipeline_to_create.pipeline);
           xdr_hint_task = true;
         } else {
           creation_request_cond_.wait(lock);
@@ -3154,6 +3186,15 @@ void VulkanPipelineCache::CreationThread(size_t thread_index) {
       EnsurePipelineCreated(pipeline_to_create);
       if (pipeline_to_create.pipeline->second.pipeline != VK_NULL_HANDLE) {
         ++xdr_hint_pipelines_ahead_;
+      }
+      {
+        std::lock_guard<std::mutex> lock(creation_request_lock_);
+        xdr_hint_inflight_.erase(pipeline_to_create.pipeline);
+        if (creation_completion_set_event_ && creation_threads_busy_ == 0 &&
+            xdr_hint_inflight_.empty()) {
+          creation_completion_set_event_ = false;
+          creation_completion_event_->Set();
+        }
       }
       continue;
     }
@@ -3502,8 +3543,8 @@ void VulkanPipelineCache::XdrLogCounters(bool final_line) {
     if (xdr_draw_translations_ != xdr_draw_logged_translations_ ||
         xdr_draw_pipelines_ != xdr_draw_logged_pipelines_ ||
         (final_line && (xdr_draw_translations_ || xdr_draw_pipelines_))) {
-      XELOGI("XDR: draw-time: {} translations, {} pipeline creations so far",
-             xdr_draw_translations_, xdr_draw_pipelines_);
+      XELOGI("XDR: draw-time: {} translations, {} pipeline creations so far (swap {})",
+             xdr_draw_translations_, xdr_draw_pipelines_, XdrFrame().swap);
       xdr_draw_logged_translations_ = xdr_draw_translations_;
       xdr_draw_logged_pipelines_ = xdr_draw_pipelines_;
     }
@@ -3513,7 +3554,7 @@ void VulkanPipelineCache::XdrLogCounters(bool final_line) {
     uint64_t p = xdr_hint_pipelines_ahead_.load();
     uint64_t t = xdr_hint_translations_ahead_.load();
     if (p != xdr_ahead_logged_pipelines_ || t != xdr_ahead_logged_translations_) {
-      XELOGI("XDR: hints: {} pipelines created ahead, {} translations ahead", p, t);
+      XELOGI("XDR: hints: {} pipelines created ahead, {} translations ahead (swap {})", p, t, XdrFrame().swap);
       xdr_ahead_logged_pipelines_ = p;
       xdr_ahead_logged_translations_ = t;
     }

@@ -200,6 +200,7 @@ class VulkanTextureCache final : public TextureCache {
 
   std::unique_ptr<Texture> CreateTexture(TextureKey key) override;
 
+  bool XdrLoadTextureInner(Texture& texture, bool load_base, bool load_mips);  // XeniaDestiny (SC-B)
   bool LoadTextureDataFromResidentMemoryImpl(Texture& texture, bool load_base,
                                              bool load_mips) override;
 
