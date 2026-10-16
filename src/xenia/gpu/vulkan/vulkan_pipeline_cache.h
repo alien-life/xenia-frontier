@@ -20,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include "xenia/base/hash.h"
@@ -135,7 +136,18 @@ class VulkanPipelineCache {
       uint32_t normalized_color_mask,
       VulkanRenderTargetCache::RenderPassKey render_pass_key,
       const VkPipeline*& pipeline_handle_out,
-      const PipelineLayoutProvider*& pipeline_layout_out);
+      const PipelineLayoutProvider*& pipeline_layout_out,
+      bool xdr_create_now = false);
+
+  // XeniaDestiny (vulkan_async_shaders): translations a draw needs, without
+  // holding the frame. kReady = both translated (EnsureShadersTranslated's
+  // true), kPending = at least one is being translated on a creation thread
+  // (skip the draw this time), kFailed = EnsureShadersTranslated's false.
+  // sync_only (draws that write guest memory, memexport) translates in place.
+  enum class XdrTranslationState { kReady, kPending, kFailed };
+  XdrTranslationState EnsureShadersTranslatedAsync(
+      VulkanShader::VulkanTranslation* vertex_shader,
+      VulkanShader::VulkanTranslation* pixel_shader, bool sync_only);
 
  private:
   enum class PipelineGeometryShader : uint32_t {
@@ -447,6 +459,15 @@ class VulkanPipelineCache {
   // Protected with creation_request_lock_, notify_one creation_request_cond_
   // when set.
   std::deque<PipelineCreationArguments> creation_queue_;
+  // XeniaDestiny (vulkan_async_shaders): translations queued for the creation
+  // threads (taken before pipelines) and the ones not finished yet; both under
+  // creation_request_lock_. The budget is the command processor thread's own.
+  std::deque<VulkanShader::VulkanTranslation*> translation_queue_;
+  std::unordered_set<const VulkanShader::VulkanTranslation*> translation_pending_;
+  uint64_t translation_budget_used_ticks_ = 0;
+  uint64_t xdr_translations_async_ = 0;
+  uint64_t xdr_draws_deferred_ = 0;
+  bool TranslateOnProcessorThread(VulkanShader::VulkanTranslation* t);
   // Number of threads that are currently creating a pipeline - incremented
   // when a pipeline is dequeued (the completion event can't be triggered before
   // this is zero). Protected with creation_request_lock_.

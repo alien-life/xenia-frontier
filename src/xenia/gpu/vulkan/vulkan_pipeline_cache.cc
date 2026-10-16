@@ -58,6 +58,20 @@ DEFINE_int32(
 // queued. -1 = until all are created (the draws never miss a pipeline: a hitch while they compile); N >= 0 = at most N ms, then
 // the submission is executed and the draws whose pipeline is not created yet are skipped (the object is missing for a frame or
 // two instead of the frame stalling).
+// XeniaDestiny (PLAN_LAUNCHER, the fresh player's stutter): shaders a draw needs are translated on the creation threads after the
+// submission has spent vulkan_async_shader_budget_ms translating in place; until then the draw is skipped (memexport draws, which
+// write guest memory, are always translated in place).
+DEFINE_bool(vulkan_async_shaders, false,
+            "Translate shaders on the pipeline creation threads when a "
+            "submission's in-place translation budget is used up, skipping the "
+            "draws that need them until they are ready (no hitch, brief "
+            "pop-in).",
+            "Vulkan");
+DEFINE_int32(vulkan_async_shader_budget_ms, 2,
+             "With vulkan_async_shaders: milliseconds of shader translation a "
+             "submission does in place before handing the rest to the "
+             "creation threads.",
+             "Vulkan");
 DEFINE_int32(
     vulkan_pipeline_wait_ms, -1,
     "Maximum time in milliseconds the end of a submission waits for pipelines "
@@ -170,6 +184,8 @@ void VulkanPipelineCache::Shutdown() {
     creation_threads_.clear();
   }
   creation_queue_.clear();
+  translation_queue_.clear();
+  translation_pending_.clear();
   creation_completion_event_.reset();
 
   // XeniaDestiny: stop the storage writer before the shaders it may be writing
@@ -371,6 +387,100 @@ bool VulkanPipelineCache::EnsureShadersTranslated(
   return true;
 }
 
+// XeniaDestiny (vulkan_async_shaders).
+bool VulkanPipelineCache::TranslateOnProcessorThread(
+    VulkanShader::VulkanTranslation* t) {
+  if (!t->shader().is_ucode_analyzed()) {
+    t->shader().AnalyzeUcode(ucode_disasm_buffer_);
+  }
+  if (!TranslateAnalyzedShader(*shader_translator_, *t)) {
+    XELOGE("Failed to translate a shader!");
+    return false;
+  }
+  StoreShaderIfNeeded(t->shader());
+  return true;
+}
+
+VulkanPipelineCache::XdrTranslationState
+VulkanPipelineCache::EnsureShadersTranslatedAsync(
+    VulkanShader::VulkanTranslation* vertex_shader,
+    VulkanShader::VulkanTranslation* pixel_shader, bool sync_only) {
+  if (!cvars::vulkan_async_shaders || creation_threads_.empty()) {
+    return EnsureShadersTranslated(vertex_shader, pixel_shader)
+               ? XdrTranslationState::kReady
+               : XdrTranslationState::kFailed;
+  }
+  bool pending = false;
+  uint64_t freq = xe::Clock::QueryHostTickFrequency();
+  uint64_t budget =
+      freq * uint64_t(std::max(cvars::vulkan_async_shader_budget_ms, 0)) / 1000;
+  for (VulkanShader::VulkanTranslation* t : {vertex_shader, pixel_shader}) {
+    if (!t) {
+      continue;
+    }
+    bool is_pending;
+    {
+      std::lock_guard<std::mutex> lock(creation_request_lock_);
+      is_pending = translation_pending_.count(t) != 0;
+    }
+    if (is_pending) {
+      if (!sync_only) {
+        pending = true;
+        continue;
+      }
+      // A draw that writes guest memory waits for its translation.
+      while (true) {
+        {
+          std::lock_guard<std::mutex> lock(creation_request_lock_);
+          if (!translation_pending_.count(t)) {
+            break;
+          }
+        }
+        xe::threading::Sleep(std::chrono::microseconds(200));
+      }
+    }
+    if (!t->is_translated()) {
+      if (sync_only || translation_budget_used_ticks_ < budget) {
+        uint64_t t0 = xe::Clock::QueryHostTickCount();
+        bool ok = TranslateOnProcessorThread(t);
+        translation_budget_used_ticks_ += xe::Clock::QueryHostTickCount() - t0;
+        if (!ok) {
+          return XdrTranslationState::kFailed;
+        }
+      } else {
+        // Analysis touches the shader shared by all its modifications: done
+        // here, on the thread that owns them. The SPIR-V goes to a creation
+        // thread.
+        if (!t->shader().is_ucode_analyzed()) {
+          t->shader().AnalyzeUcode(ucode_disasm_buffer_);
+        }
+        StoreShaderIfNeeded(t->shader());
+        {
+          std::lock_guard<std::mutex> lock(creation_request_lock_);
+          translation_pending_.insert(t);
+          translation_queue_.push_back(t);
+        }
+        creation_request_cond_.notify_one();
+        ++xdr_translations_async_;
+        if (xdr_translations_async_ <= 10 || xdr_translations_async_ % 500 == 0) {
+          XELOGI("XDR: shaders: {:016X} translated on a creation thread (#{}, the submission's budget used)",
+                 t->shader().ucode_data_hash(), xdr_translations_async_);
+        }
+        pending = true;
+        continue;
+      }
+    }
+    if (!t->is_valid()) {
+      return XdrTranslationState::kFailed;
+    }
+  }
+  if (pending) {
+    ++xdr_draws_deferred_;
+    return XdrTranslationState::kPending;
+  }
+  return XdrTranslationState::kReady;
+}
+
 bool VulkanPipelineCache::ConfigurePipeline(
     VulkanShader::VulkanTranslation* vertex_shader,
     VulkanShader::VulkanTranslation* pixel_shader,
@@ -379,7 +489,7 @@ bool VulkanPipelineCache::ConfigurePipeline(
     uint32_t normalized_color_mask,
     VulkanRenderTargetCache::RenderPassKey render_pass_key,
     const VkPipeline*& pipeline_handle_out,
-    const PipelineLayoutProvider*& pipeline_layout_out) {
+    const PipelineLayoutProvider*& pipeline_layout_out, bool xdr_create_now) {
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
@@ -427,7 +537,7 @@ bool VulkanPipelineCache::ConfigurePipeline(
   auto& pipeline =
       *pipelines_.emplace(description, Pipeline(pipeline_layout)).first;
   creation_arguments.pipeline = &pipeline;
-  if (!creation_threads_.empty()) {
+  if (!creation_threads_.empty() && !xdr_create_now) {
     // XeniaDestiny: submit the pipeline for creation to any available thread;
     // EndSubmission waits for it before the draws binding it are executed. The
     // map's nodes don't move, so the handle and the creation arguments stay
@@ -2800,6 +2910,15 @@ void VulkanPipelineCache::ShutdownShaderStorage() {
 }
 
 void VulkanPipelineCache::EndSubmission() {
+  translation_budget_used_ticks_ = 0;  // XeniaDestiny (vulkan_async_shaders)
+  if (xdr_draws_deferred_) {
+    static uint64_t xdr_deferred_logged = 0;
+    if (xdr_draws_deferred_ - xdr_deferred_logged >= 2000 || (xdr_deferred_logged == 0 && xdr_draws_deferred_ >= 1)) {
+      XELOGI("XDR: shaders: {} draws deferred so far while their shaders were translated ({} translations on creation threads)",
+             xdr_draws_deferred_, xdr_translations_async_);
+      xdr_deferred_logged = xdr_draws_deferred_;
+    }
+  }
   if (shader_storage_file_flush_needed_ ||
       pipeline_storage_file_flush_needed_) {
     {
@@ -2889,14 +3008,22 @@ void VulkanPipelineCache::EndSubmission() {
 
 // XeniaDestiny: as PipelineCache::CreationThread of the Direct3D 12 backend.
 void VulkanPipelineCache::CreationThread(size_t thread_index) {
+  // XeniaDestiny (vulkan_async_shaders): this thread's own translator (the
+  // translator is not thread-safe), made on the first translation.
+  std::unique_ptr<SpirvShaderTranslator> translator;
   while (true) {
     PipelineCreationArguments pipeline_to_create;
+    VulkanShader::VulkanTranslation* translation_to_do = nullptr;
 
     // Check if need to shut down or set the completion event and dequeue the
     // pipeline if there is any.
     {
       std::unique_lock<std::mutex> lock(creation_request_lock_);
-      if (thread_index >= creation_threads_shutdown_from_ ||
+      if (thread_index < creation_threads_shutdown_from_ &&
+          !translation_queue_.empty()) {
+        translation_to_do = translation_queue_.front();
+        translation_queue_.pop_front();
+      } else if (thread_index >= creation_threads_shutdown_from_ ||
           creation_queue_.empty()) {
         if (creation_completion_set_event_ && creation_threads_busy_ == 0) {
           // Last pipeline in the queue created - signal the event if requested.
@@ -2913,9 +3040,33 @@ void VulkanPipelineCache::CreationThread(size_t thread_index) {
       // until the pipeline is created - other threads must be able to dequeue
       // requests, but can't set the completion event until the pipelines are
       // fully created (rather than just started creating).
-      pipeline_to_create = creation_queue_.front();
-      creation_queue_.pop_front();
-      ++creation_threads_busy_;
+      if (!translation_to_do) {
+        pipeline_to_create = creation_queue_.front();
+        creation_queue_.pop_front();
+        ++creation_threads_busy_;
+      }
+    }
+
+    if (translation_to_do) {
+      // XeniaDestiny (vulkan_async_shaders): the SPIR-V of an analyzed shader;
+      // the draws needing it are skipped until it leaves the pending set.
+      if (!translator) {
+        translator = std::make_unique<SpirvShaderTranslator>(
+            SpirvShaderTranslator::Features(command_processor_.GetVulkanDevice()),
+            render_target_cache_.msaa_2x_attachments_supported(),
+            render_target_cache_.msaa_2x_no_attachments_supported(),
+            render_target_cache_.GetPath() ==
+                RenderTargetCache::Path::kPixelShaderInterlock,
+            render_target_cache_.draw_resolution_scale_x(),
+            render_target_cache_.draw_resolution_scale_y());
+      }
+      if (!TranslateAnalyzedShader(*translator, *translation_to_do)) {
+        XELOGE("XDR: shaders: {:016X} translation failed on a creation thread",
+               translation_to_do->shader().ucode_data_hash());
+      }
+      std::lock_guard<std::mutex> lock(creation_request_lock_);
+      translation_pending_.erase(translation_to_do);
+      continue;
     }
 
     // Writes only the VkPipeline of its own entry (VK_NULL_HANDLE stays there

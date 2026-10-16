@@ -3063,9 +3063,24 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
                            pixel_shader->GetOrCreateTranslation(
                                pixel_shader_modification.value))
                      : nullptr;
-    if (!pipeline_cache_->EnsureShadersTranslated(vertex_shader_translation,
-                                                  pixel_shader_translation)) {
-      return false;
+    // XeniaDestiny (vulkan_async_shaders): a draw whose shader is still being
+    // translated on a creation thread is skipped this time (nothing drawn);
+    // draws that write guest memory (memexport) never are.
+    {
+      bool xdr_writes_memory =
+          vertex_shader->memexport_eM_written() != 0 ||
+          (pixel_shader && pixel_shader->memexport_eM_written() != 0);
+      auto xdr_state = pipeline_cache_->EnsureShadersTranslatedAsync(
+          vertex_shader_translation, pixel_shader_translation,
+          xdr_writes_memory);
+      if (xdr_state ==
+          VulkanPipelineCache::XdrTranslationState::kFailed) {
+        return false;
+      }
+      if (xdr_state ==
+          VulkanPipelineCache::XdrTranslationState::kPending) {
+        return true;
+      }
     }
 
     // Obtain the samplers. Note that the bindings don't depend on the shader
@@ -3164,7 +3179,11 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
           primitive_processing_result, normalized_depth_control,
           normalized_color_mask,
           render_target_cache_->last_update_render_pass_key(), pipeline,
-          pipeline_layout_provider)) {
+          pipeline_layout_provider,
+          // XeniaDestiny: a draw writing guest memory gets its pipeline now
+          // (never skipped by vulkan_pipeline_wait_ms).
+          vertex_shader->memexport_eM_written() != 0 ||
+              (pixel_shader && pixel_shader->memexport_eM_written() != 0))) {
     return false;
   }
 
