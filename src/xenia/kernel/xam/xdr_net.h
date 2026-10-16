@@ -31,6 +31,14 @@
  *   XDR_INVITE_FILE=<path>  one 0x54-byte XINVITE_INFO answered once to      *
  *                         XLiveBase 0x58023 (then renamed <path>.done)       *
  *   XDR_XLOG=1            info-level log of XGI / XLiveBase / XAM messages   *
+ * Release mode (PLAN_LAUNCHER section 4; the launcher sets it):               *
+ *   XDR_RELEASE=1         fail-closed: stub on, every destination but 0.0.0.0 *
+ *                         through the funnel (127/8 too, XDR_REDIRECT_ONLY    *
+ *                         ignored), guest sockets bound on 127.0.0.1 only,    *
+ *                         QoS over the funnel, datagrams from anything but    *
+ *                         the stub dropped                                    *
+ *   XDR_UDP_PORT_BASE=<n> release: a guest UDP bind to port X binds the host  *
+ *                         socket to 127.0.0.1:(n + X) (0: X itself)           *
  ******************************************************************************
  */
 
@@ -80,6 +88,9 @@ struct NetConfig {
   std::vector<std::pair<uint32_t, uint32_t>> peer_cidrs;  // XDR_PEER_CIDRS (empty = any real address)
   bool xlog = false;
   uint32_t stub_ip = 0;  // stub_addr as host-order IP (0 when unset)
+  // XeniaDestiny (PLAN_LAUNCHER): release mode.
+  bool release = false;
+  uint16_t udp_port_base = 0;
 };
 
 const NetConfig& Config();
@@ -122,6 +133,11 @@ SockFd FunnelTcpOpen(uint32_t orig_ip, uint16_t orig_port, const std::string& ho
                      int* err = nullptr);
 // Fills a sockaddr_in for the stub's UDP port (returns false when stub mode is off).
 bool StubUdpAddr(void* sockaddr_in_out);
+// Release mode: the host address a guest bind maps to (127.0.0.1, port XDR_UDP_PORT_BASE + guest port for
+// UDP with a port, else 0). Fills a sockaddr_in; returns false when release mode is off.
+bool ReleaseBindAddr(bool udp, uint16_t guest_port, void* sockaddr_in_out);
+// Release mode: true when a datagram's host source is the stub (anything else is dropped).
+bool FromStub(const void* sockaddr_in_from);
 
 // XDR_POKE=addr:size:expected:value[,...] (hex; size 1, 2 or 4; big-endian guest values): guest
 // data/code writes applied once when the title module is launched, each only if the current value

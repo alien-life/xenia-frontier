@@ -22,6 +22,16 @@
 #include "xenia/base/logging.h"
 #include "xenia/kernel/xam/xdr_net.h"
 
+#include "xenia/kernel/xam/sre_wire.h"  // XeniaDestiny (PLAN_LAUNCHER): QoS over the funnel
+
+#if XE_PLATFORM_WIN32
+// clang-format off
+#include "xenia/base/platform_win.h"
+#include <WS2tcpip.h>
+#include <WinSock2.h>
+// clang-format on
+#endif
+
 #if XE_PLATFORM_LINUX
 #include <arpa/inet.h>
 #include <errno.h>
@@ -159,18 +169,89 @@ std::mutex g_qos_mutex;
 std::map<uint64_t, Listen> g_listen;
 std::atomic<bool> g_responder_started{false};
 
-#if XE_PLATFORM_LINUX
-void ResponderMain(int fd) {
-  uint8_t buf[64];
+// XeniaDestiny: the responder and the probes run on both platforms (Windows port, PLAN_LAUNCHER section 4).
+// Direct mode: UDP 3074 on every address, probes straight to the peer. Release mode (XDR_RELEASE=1): the
+// responder sits on 127.0.0.1:(XDR_UDP_PORT_BASE + 3074) and both directions travel SRU1-framed through
+// the stub (the launcher's edge relays them to the peer), so nothing leaves the machine but the edge.
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
+bool WaitReadable(SockFd fd, int ms) {
+#if XE_PLATFORM_WIN32
+  WSAPOLLFD p{static_cast<SOCKET>(fd), POLLRDNORM, 0};
+  return WSAPoll(&p, 1, ms) > 0 && (p.revents & POLLRDNORM);
+#else
+  pollfd p{fd, POLLIN, 0};
+  return poll(&p, 1, ms) > 0 && (p.revents & POLLIN);
+#endif
+}
+
+SockFd UdpSocket() {
+  return static_cast<SockFd>(socket(AF_INET, SOCK_DGRAM, 0));
+}
+
+// One datagram: host source in *from. Returns the byte count or -1.
+int RecvDatagram(SockFd fd, uint8_t* buf, size_t len, sockaddr_in* from) {
+  socklen_t fl = sizeof(*from);
+  return static_cast<int>(recvfrom(fd, reinterpret_cast<char*>(buf), static_cast<int>(len), 0,
+                                   reinterpret_cast<sockaddr*>(from), &fl));
+}
+
+// Sends payload to ip:port (host order): directly, or SRU1-framed to the stub in release mode.
+void SendQos(SockFd fd, uint32_t ip, uint16_t port, const uint8_t* data, size_t len) {
+  sockaddr_in to{};
+  if (Config().release) {
+    unsigned char ipb[4] = {uint8_t(ip >> 24), uint8_t(ip >> 16), uint8_t(ip >> 8), uint8_t(ip)};
+    std::vector<uint8_t> pkt;
+    server_re::wire::udp_encap(pkt, ipb, port, 0, std::string(), data, len);
+    if (!StubUdpAddr(&to)) return;
+    sendto(fd, reinterpret_cast<const char*>(pkt.data()), static_cast<int>(pkt.size()), MSG_NOSIGNAL,
+           reinterpret_cast<sockaddr*>(&to), sizeof(to));
+    return;
+  }
+  to.sin_family = AF_INET;
+  to.sin_port = htons(port);
+  to.sin_addr.s_addr = htonl(ip);
+  sendto(fd, reinterpret_cast<const char*>(data), static_cast<int>(len), MSG_NOSIGNAL,
+         reinterpret_cast<sockaddr*>(&to), sizeof(to));
+}
+
+// The datagram's payload and its sender (host order): the host source directly, the SRU1 header's
+// address in release mode (datagrams not from the stub are dropped there). nullptr when dropped.
+const uint8_t* Unframe(const uint8_t* buf, int n, const sockaddr_in& from, uint32_t* src_ip,
+                       uint16_t* src_port, int* payload_len) {
+  if (n <= 0) return nullptr;
+  if (!Config().release) {
+    *src_ip = ntohl(from.sin_addr.s_addr);
+    *src_port = ntohs(from.sin_port);
+    *payload_len = n;
+    return buf;
+  }
+  if (!FromStub(&from)) return nullptr;
+  unsigned char ip[4];
+  uint16_t port = 0;
+  size_t off = server_re::wire::udp_decap(buf, size_t(n), ip, port);
+  if (!off) return nullptr;
+  *src_ip = (uint32_t(ip[0]) << 24) | (uint32_t(ip[1]) << 16) | (uint32_t(ip[2]) << 8) | ip[3];
+  *src_port = port;
+  *payload_len = n - int(off);
+  return buf + off;
+}
+
+void ResponderMain(SockFd fd) {
+  uint8_t buf[64 + server_re::wire::udp_max_header];
   while (true) {
-    pollfd p{fd, POLLIN, 0};
-    if (poll(&p, 1, 500) <= 0 || !(p.revents & POLLIN)) continue;
-    sockaddr_in from;
-    socklen_t fl = sizeof(from);
-    ssize_t n = recvfrom(fd, buf, sizeof(buf), 0, (sockaddr*)&from, &fl);
-    if (n != 16 || std::memcmp(buf, kProbeMagic, 8) != 0) continue;
+    if (!WaitReadable(fd, 500)) continue;
+    sockaddr_in from{};
+    int n = RecvDatagram(fd, buf, sizeof(buf), &from);
+    uint32_t src_ip = 0;
+    uint16_t src_port = 0;
+    int plen = 0;
+    const uint8_t* p = Unframe(buf, n, from, &src_ip, &src_port, &plen);
+    if (!p || plen != 16 || std::memcmp(p, kProbeMagic, 8) != 0) continue;
     uint64_t id = 0;
-    for (int i = 0; i < 8; ++i) id = (id << 8) | buf[8 + i];
+    for (int i = 0; i < 8; ++i) id = (id << 8) | p[8 + i];
     uint8_t reply[8 + 512];
     size_t len = 0;
     {
@@ -186,29 +267,33 @@ void ResponderMain(int fd) {
       ++l.replies;
       l.reply_bytes += uint32_t(len);
     }
-    sendto(fd, reply, 8 + len, MSG_NOSIGNAL, (sockaddr*)&from, fl);
+    SendQos(fd, src_ip, src_port, reply, 8 + len);
   }
 }
 
 void StartResponder() {
   bool exp = false;
   if (!g_responder_started.compare_exchange_strong(exp, true)) return;
-  int fd = socket(AF_INET, SOCK_DGRAM, 0);
-  int one = 1;
-  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  SockFd fd = UdpSocket();
   sockaddr_in sa{};
-  sa.sin_family = AF_INET;
-  sa.sin_port = htons(3074);
-  sa.sin_addr.s_addr = htonl(INADDR_ANY);
-  if (fd < 0 || bind(fd, (sockaddr*)&sa, sizeof(sa)) != 0) {
-    XELOGE("XDR: qos responder cannot bind UDP 3074 (errno {})", errno);
-    if (fd >= 0) close(fd);
+  if (!ReleaseBindAddr(true, 3074, &sa)) {
+#if !XE_PLATFORM_WIN32
+    int one = 1;  // (on Windows SO_REUSEADDR would let another program take the port)
+    if (fd != kNoSock) setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+#endif
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(3074);
+    sa.sin_addr.s_addr = htonl(INADDR_ANY);
+  }
+  if (fd == kNoSock || bind(fd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) != 0) {
+    XELOGE("XDR: qos responder cannot bind UDP {} (error {})", ntohs(sa.sin_port), SockErr());
+    if (fd != kNoSock) SockClose(fd);
     return;
   }
-  XELOGI("XDR: qos responder listening on UDP 3074");
+  XELOGI("XDR: qos responder listening on UDP {}{}", ntohs(sa.sin_port),
+         Config().release ? " (127.0.0.1, through the funnel)" : "");
   std::thread(ResponderMain, fd).detach();
 }
-#endif
 }  // namespace
 
 void QosListen(uint64_t xnkid, const uint8_t* data, uint32_t size, uint32_t flags) {
@@ -223,9 +308,7 @@ void QosListen(uint64_t xnkid, const uint8_t* data, uint32_t size, uint32_t flag
   }
   if (flags & 0x01) l.enabled = true;
   if (flags & 0x02) l.enabled = false;
-#if XE_PLATFORM_LINUX
   if (l.enabled) StartResponder();
-#endif
 }
 
 bool QosListenStats(uint64_t xnkid, uint32_t out[7]) {
@@ -244,14 +327,13 @@ bool QosListenStats(uint64_t xnkid, uint32_t out[7]) {
 }
 
 void QosProbe(uint32_t ip, uint64_t xnkid, int probes, QosProbeResult* out) {
-#if XE_PLATFORM_LINUX
   probes = std::max(1, std::min(probes, 4));
-  int fd = socket(AF_INET, SOCK_DGRAM, 0);
-  if (fd < 0) return;
-  sockaddr_in to{};
-  to.sin_family = AF_INET;
-  to.sin_port = htons(3074);
-  to.sin_addr.s_addr = htonl(ip);
+  SockFd fd = UdpSocket();
+  if (fd == kNoSock) return;
+  sockaddr_in local{};
+  if (ReleaseBindAddr(true, 0, &local)) {  // release mode: 127.0.0.1, an ephemeral port
+    bind(fd, reinterpret_cast<sockaddr*>(&local), sizeof(local));
+  }
   uint8_t pkt[16];
   std::memcpy(pkt, kProbeMagic, 8);
   for (int i = 0; i < 8; ++i) pkt[8 + i] = uint8_t(xnkid >> (56 - 8 * i));
@@ -264,38 +346,36 @@ void QosProbe(uint32_t ip, uint64_t xnkid, int probes, QosProbeResult* out) {
     if (sent_n < probes &&
         Clock::now() - start >= std::chrono::milliseconds(300 * sent_n)) {
       sent[sent_n++] = Clock::now();
-      sendto(fd, pkt, sizeof(pkt), MSG_NOSIGNAL, (sockaddr*)&to, sizeof(to));
+      SendQos(fd, ip, 3074, pkt, sizeof(pkt));
       ++out->xmit;
     }
-    pollfd p{fd, POLLIN, 0};
-    if (poll(&p, 1, 20) > 0 && (p.revents & POLLIN)) {
-      uint8_t buf[8 + 512];
-      sockaddr_in from;
-      socklen_t fl = sizeof(from);
-      ssize_t n = recvfrom(fd, buf, sizeof(buf), 0, (sockaddr*)&from, &fl);
-      if (n >= 8 && std::memcmp(buf, kReplyMagic, 8) == 0 &&
-          ntohl(from.sin_addr.s_addr) == ip) {
+    if (WaitReadable(fd, 20)) {
+      uint8_t buf[8 + 512 + server_re::wire::udp_max_header];
+      sockaddr_in from{};
+      int n = RecvDatagram(fd, buf, sizeof(buf), &from);
+      uint32_t src_ip = 0;
+      uint16_t src_port = 0;
+      int plen = 0;
+      const uint8_t* p = Unframe(buf, n, from, &src_ip, &src_port, &plen);
+      if (p && plen >= 8 && std::memcmp(p, kReplyMagic, 8) == 0 && src_ip == ip) {
         auto now = Clock::now();
         int idx = std::max(0, std::min(sent_n - 1, int(out->recv)));
         rtts.push_back(int(std::chrono::duration_cast<std::chrono::milliseconds>(
                                now - sent[idx]).count()));
         ++out->recv;
         out->contacted = true;
-        out->data_len = uint32_t(n - 8);
-        std::memcpy(out->data, buf + 8, out->data_len);
+        out->data_len = uint32_t(std::min(plen - 8, 512));
+        std::memcpy(out->data, p + 8, out->data_len);
         if (out->recv >= probes) break;
       }
     }
   }
-  close(fd);
+  SockClose(fd);
   if (!rtts.empty()) {
     std::sort(rtts.begin(), rtts.end());
     out->rtt_min = uint16_t(rtts.front());
     out->rtt_med = uint16_t(rtts[rtts.size() / 2]);
   }
-#else
-  out->xmit = uint16_t(probes);
-#endif
 }
 
 // ---- invite ----------------------------------------------------------------
@@ -382,10 +462,8 @@ bool ParseCidrs(const std::string& s, std::vector<std::pair<uint32_t, uint32_t>>
     size_t slash = item.find('/');
     int bits = slash == std::string::npos ? 32 : std::atoi(item.c_str() + slash + 1);
     uint32_t net = 0;
-#if XE_PLATFORM_LINUX
-    in_addr a;
+    in_addr a;  // XeniaDestiny: inet_pton is in Winsock too (WS2tcpip.h)
     if (inet_pton(AF_INET, item.substr(0, slash).c_str(), &a) == 1) net = ntohl(a.s_addr);
-#endif
     if (!net || bits < 0 || bits > 32) {
       ok = false;
       continue;

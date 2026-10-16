@@ -99,6 +99,17 @@ NetConfig LoadConfig() {
   }
   if (const char* v = std::getenv("XDR_INVITE_FILE"); v && *v) c.invite_file = v;
   c.xlog = EnvFlag("XDR_XLOG", false);
+  // XeniaDestiny (PLAN_LAUNCHER section 4): release mode is fail-closed.
+  c.release = EnvFlag("XDR_RELEASE", false);
+  if (c.release) {
+    c.stub = true;
+    c.redirect_loopback = true;
+    c.redirect_only.clear();
+    if (const char* v = std::getenv("XDR_UDP_PORT_BASE"); v && *v) {
+      int b = std::atoi(v);
+      if (b >= 0 && b <= 60000) c.udp_port_base = static_cast<uint16_t>(b);
+    }
+  }
   if (const char* v = std::getenv("XDR_NETLOG_MAX"); v && *v)
     c.netlog_max = static_cast<size_t>(std::atoi(v));
   std::string lsp = "198.18.1.1|ttl,usr,shr,upl,web,prs,std,dbg,bap,dwl";
@@ -159,6 +170,10 @@ const NetConfig& Config() {
         "xhttp={} xnaddr={} gamertag={} lsp_servers={}",
         v.stub, v.stub_addr, v.tcp_port, v.udp_port, v.link, v.live, v.xauth,
         v.xhttp, IpToString(v.xnaddr_ip), v.gamertag, v.lsp.size());
+    if (v.release) {
+      XELOGI("XDR: release mode: every guest socket through the funnel at {}:{}/{}, udp port base {}",
+             v.stub_addr, v.tcp_port, v.udp_port, v.udp_port_base);
+    }
     if (v.mp || !v.redirect_only.empty() || !v.invite_file.empty() || v.xlog) {
       XELOGI("XDR: mp config mp={} xuid={:016X} redirect_only={} invite_file={} xlog={}",
              v.mp, v.xuid, v.redirect_only.size(), v.invite_file, v.xlog);
@@ -205,6 +220,7 @@ void RegisterIpName(uint32_t ip, const std::string& name) {
 
 bool ShouldFunnel(uint32_t ip) {
   const auto& c = Config();
+  if (c.release) return ip != 0;  // XeniaDestiny (PLAN_LAUNCHER): fail-closed
   if (!c.stub) return false;
   if ((ip >> 24) == 127 && !c.redirect_loopback) return false;
   if (ip == 0 || ip == 0xFFFFFFFFu) return false;
@@ -223,6 +239,29 @@ bool StubUdpAddr(void* out) {
   sa->sin_port = htons(c.udp_port);
   sa->sin_addr.s_addr = htonl(ParseIp(c.stub_addr, 0x7F000001));
   return true;
+}
+
+bool ReleaseBindAddr(bool udp, uint16_t guest_port, void* out) {
+  const auto& c = Config();
+  if (!c.release) return false;
+  auto* sa = reinterpret_cast<sockaddr_in*>(out);
+  std::memset(sa, 0, sizeof(*sa));
+  sa->sin_family = AF_INET;
+  sa->sin_addr.s_addr = htonl(0x7F000001);
+  uint16_t port = 0;
+  if (udp && guest_port) {
+    uint32_t p = uint32_t(c.udp_port_base) + guest_port;
+    port = p <= 0xFFFF ? static_cast<uint16_t>(p) : 0;
+  }
+  sa->sin_port = htons(port);
+  return true;
+}
+
+bool FromStub(const void* from) {
+  const auto* f = reinterpret_cast<const sockaddr_in*>(from);
+  sockaddr_in stub;
+  if (!StubUdpAddr(&stub)) return false;
+  return f->sin_addr.s_addr == stub.sin_addr.s_addr && f->sin_port == stub.sin_port;
 }
 
 #if XE_PLATFORM_WIN32

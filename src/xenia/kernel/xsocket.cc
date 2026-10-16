@@ -46,6 +46,17 @@
 namespace xe {
 namespace kernel {
 
+namespace {
+// XeniaDestiny (PLAN_LAUNCHER): the errors release mode reports for refused / dropped traffic.
+#if XE_PLATFORM_WIN32
+constexpr int kNetUnreachable = WSAENETUNREACH;
+constexpr int kWouldBlock = WSAEWOULDBLOCK;
+#else
+constexpr int kNetUnreachable = ENETUNREACH;
+constexpr int kWouldBlock = EAGAIN;
+#endif
+}  // namespace
+
 XSocket::XSocket(KernelState* kernel_state)
     : XObject(kernel_state, kObjectType) {}
 
@@ -331,6 +342,16 @@ X_STATUS XSocket::Connect(N_XSOCKADDR* name, int name_len) {
     }
     return X_STATUS_SUCCESS;
   }
+  if (xam::xdr::Config().release) {  // XeniaDestiny (PLAN_LAUNCHER): fail-closed, nothing goes direct
+    xam::xdr::Event("socket", "connect")
+        .Num("sock_id", handle())
+        .Str("remote_ip", xam::xdr::IpToString(remote_ip_))
+        .Num("remote_port", remote_port_)
+        .Bool("refused", true)
+        .Emit();
+    xam::xdr::SetSockErr(kNetUnreachable);
+    return X_STATUS_UNSUCCESSFUL;
+  }
   int ret = connect(native_handle_, (sockaddr*)name, name_len);
   int e = ret < 0 ? xam::xdr::SockErr() : 0;
   xam::xdr::Event("socket", "connect")
@@ -352,7 +373,12 @@ X_STATUS XSocket::Connect(N_XSOCKADDR* name, int name_len) {
 }
 
 X_STATUS XSocket::Bind(N_XSOCKADDR_IN* name, int name_len) {
-  int ret = bind(native_handle_, (sockaddr*)name, name_len);
+  // XeniaDestiny (PLAN_LAUNCHER): release mode binds every guest socket on 127.0.0.1 only; a UDP port X
+  // becomes XDR_UDP_PORT_BASE + X (the launcher's edge maps it back), TCP and port 0 get an ephemeral port.
+  sockaddr_in rel;
+  int ret = xam::xdr::ReleaseBindAddr(type_ != SOCK_STREAM, name->sin_port, &rel)
+                ? bind(native_handle_, reinterpret_cast<sockaddr*>(&rel), sizeof(rel))
+                : bind(native_handle_, (sockaddr*)name, name_len);
   int e = ret < 0 ? xam::xdr::SockErr() : 0;
   xam::xdr::Event("socket", "bind")  // XeniaDestiny: netlog
       .Num("sock_id", handle())
@@ -479,9 +505,24 @@ int XSocket::RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags,
     rbuf = tmp.data();
     rlen = tmp.size();
   }
-  int ret = recvfrom(native_handle_, reinterpret_cast<char*>(rbuf), static_cast<int>(rlen),
-                     flags, (sockaddr*)&nfrom, &nfromlen);
-  int e = xam::xdr::SockErr();
+  int ret;
+  int e;
+  for (;;) {
+    nfromlen = sizeof(sockaddr_in);
+    ret = recvfrom(native_handle_, reinterpret_cast<char*>(rbuf), static_cast<int>(rlen), flags,
+                   (sockaddr*)&nfrom, &nfromlen);
+    e = xam::xdr::SockErr();
+    // XeniaDestiny (PLAN_LAUNCHER): release mode takes datagrams from the stub (the launcher's edge) only.
+    if (ret >= 0 && xam::xdr::Config().release && !xam::xdr::FromStub(&nfrom)) {
+      if (nonblocking_) {
+        ret = -1;
+        e = kWouldBlock;
+        break;
+      }
+      continue;
+    }
+    break;
+  }
   uint32_t src_ip = ntohl(nfrom.sin_addr.s_addr);
   uint16_t src_port = ntohs(nfrom.sin_port);
   if (stub && ret > 0) {
@@ -608,6 +649,9 @@ int XSocket::SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags,
                  static_cast<int>(pkt.size()), flags | MSG_NOSIGNAL, (sockaddr*)&sa, sizeof(sa));
     if (ret >= 0) ret = static_cast<int>(buf_len);
     redirected = true;
+  } else if (xam::xdr::Config().release) {  // XeniaDestiny (PLAN_LAUNCHER): fail-closed
+    ret = -1;
+    xam::xdr::SetSockErr(kNetUnreachable);
   } else {
     ret = sendto(native_handle_, reinterpret_cast<char*>(buf), buf_len,
                  flags | MSG_NOSIGNAL, to ? (sockaddr*)&nto : nullptr,
