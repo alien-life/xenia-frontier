@@ -126,11 +126,13 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
       } break;
 
       // XeniaDestiny: the pipeline cache's creation threads have finished by
-      // now (VulkanPipelineCache::EndSubmission).
+      // now (VulkanPipelineCache::EndSubmission), or, with
+      // vulkan_pipeline_wait_ms >= 0, may still be creating it (then the draws
+      // are skipped this time).
       case Command::kXdrBindPipelineHandle: {
         auto& args =
             *reinterpret_cast<const ArgsXdrBindPipelineHandle*>(stream);
-        VkPipeline pipeline = *args.pipeline_handle;
+        VkPipeline pipeline = XdrLoadPipeline(args.pipeline_handle);
         bool skip = pipeline == VK_NULL_HANDLE;
         if (!skip) {
           dfn.vkCmdBindPipeline(command_buffer, args.pipeline_bind_point,
@@ -352,7 +354,7 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
     stream_remaining -= header.arguments_size_elements;
   }
   if (xdr_draws_skipped) {
-    XELOGW("XDR: pipelines: {} draws skipped - their pipeline creation failed",
+    XELOGW("XDR: pipelines: {} draws skipped - their pipeline is not created (failed, or not ready yet)",
            xdr_draws_skipped);
   }
 }

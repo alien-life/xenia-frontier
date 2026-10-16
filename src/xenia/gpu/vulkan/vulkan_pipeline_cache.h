@@ -39,6 +39,23 @@ namespace xe {
 namespace gpu {
 namespace vulkan {
 
+// XeniaDestiny: a pipeline handle written by a creation thread and read by the deferred command buffer's replay
+// (vulkan_pipeline_wait_ms >= 0): acquire / release on both compilers (MSVC's volatile accesses are acquire / release on x64).
+inline VkPipeline XdrLoadPipeline(const VkPipeline* p) {
+#if XE_COMPILER_MSVC
+  return *reinterpret_cast<const volatile VkPipeline*>(p);
+#else
+  return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#endif
+}
+inline void XdrStorePipeline(VkPipeline* p, VkPipeline v) {
+#if XE_COMPILER_MSVC
+  *reinterpret_cast<volatile VkPipeline*>(p) = v;
+#else
+  __atomic_store_n(p, v, __ATOMIC_RELEASE);
+#endif
+}
+
 class VulkanCommandProcessor;
 
 // TODO(Triang3l): Create a common base for both the Vulkan and the Direct3D
@@ -353,7 +370,8 @@ class VulkanPipelineCache {
   // 345 pipelines, ~20 s, and the game's main-loop watchdog halted it).
   // Modeled on the Direct3D 12 PipelineCache's creation threads.
   void CreationThread(size_t thread_index);
-  void CreateQueuedPipelinesOnProcessorThread();
+  // XeniaDestiny: 0 = until the queue is empty, else stop at that host tick.
+  void CreateQueuedPipelinesOnProcessorThread(uint64_t deadline_ticks = 0);
 
   VulkanCommandProcessor& command_processor_;
   const RegisterFile& register_file_;

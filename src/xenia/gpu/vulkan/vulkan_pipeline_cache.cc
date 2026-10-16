@@ -54,6 +54,16 @@ DEFINE_int32(
     "0 to create each pipeline on the GPU command processor thread when a draw "
     "first needs it.",
     "Vulkan");
+// XeniaDestiny (PLAN_LAUNCHER, the fresh player's stutter): how long the end of a submission waits for the pipelines its draws
+// queued. -1 = until all are created (the draws never miss a pipeline: a hitch while they compile); N >= 0 = at most N ms, then
+// the submission is executed and the draws whose pipeline is not created yet are skipped (the object is missing for a frame or
+// two instead of the frame stalling).
+DEFINE_int32(
+    vulkan_pipeline_wait_ms, -1,
+    "Maximum time in milliseconds the end of a submission waits for pipelines "
+    "still being created; -1 to wait until all are created, 0 or more to skip "
+    "the draws whose pipeline is not ready by then (no hitch, brief pop-in).",
+    "Vulkan");
 
 namespace xe {
 namespace gpu {
@@ -2334,7 +2344,8 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
     } */
     return false;
   }
-  creation_arguments.pipeline->second.pipeline = pipeline;
+  // XeniaDestiny: a release store - with vulkan_pipeline_wait_ms the deferred command buffer may read it while this thread writes.
+  XdrStorePipeline(&creation_arguments.pipeline->second.pipeline, pipeline);
   return true;
 }
 
@@ -2808,6 +2819,45 @@ void VulkanPipelineCache::EndSubmission() {
     // XeniaDestiny: as the Direct3D 12 backend - help with what's left in the
     // queue, then await the creation of all queued pipelines.
     uint64_t wait_start = xe::Clock::QueryHostTickCount();
+    if (cvars::vulkan_pipeline_wait_ms >= 0) {
+      // XeniaDestiny: bounded - help until the deadline, wait for the rest
+      // until the deadline, then go on; draws whose pipeline is still being
+      // created are skipped (DeferredCommandBuffer, kXdrBindPipelineHandle).
+      uint64_t freq = xe::Clock::QueryHostTickFrequency();
+      uint64_t deadline =
+          wait_start + freq * uint64_t(cvars::vulkan_pipeline_wait_ms) / 1000;
+      CreateQueuedPipelinesOnProcessorThread(deadline);
+      uint64_t now = xe::Clock::QueryHostTickCount();
+      bool busy;
+      {
+        std::lock_guard<std::mutex> lock(creation_request_lock_);
+        busy = creation_threads_busy_ != 0 || !creation_queue_.empty();
+        if (busy) {
+          creation_completion_event_->Reset();
+          creation_completion_set_event_ = true;
+        }
+      }
+      if (busy && now < deadline) {
+        creation_request_cond_.notify_one();
+        xe::threading::Wait(creation_completion_event_.get(), false,
+                            std::chrono::milliseconds((deadline - now) * 1000 / freq));
+      }
+      size_t left;
+      {
+        std::lock_guard<std::mutex> lock(creation_request_lock_);
+        left = creation_queue_.size() + creation_threads_busy_;
+      }
+      if (left) {
+        static uint64_t xdr_late_submissions = 0;
+        ++xdr_late_submissions;
+        if (xdr_late_submissions <= 20 || xdr_late_submissions % 100 == 0) {
+          XELOGI("XDR: pipelines: {} of {} queued still being created after {} ms; their draws skip this submission (#{})",
+                 left, creation_queued_in_submission_, cvars::vulkan_pipeline_wait_ms, xdr_late_submissions);
+        }
+      }
+      creation_queued_in_submission_ = 0;
+      return;
+    }
     CreateQueuedPipelinesOnProcessorThread();
     bool await_creation_completion_event;
     {
@@ -2882,9 +2932,13 @@ void VulkanPipelineCache::CreationThread(size_t thread_index) {
   }
 }
 
-void VulkanPipelineCache::CreateQueuedPipelinesOnProcessorThread() {
+void VulkanPipelineCache::CreateQueuedPipelinesOnProcessorThread(uint64_t deadline_ticks) {
   assert_false(creation_threads_.empty());
   while (true) {
+    // XeniaDestiny: a bounded help (vulkan_pipeline_wait_ms) stops at the deadline.
+    if (deadline_ticks && xe::Clock::QueryHostTickCount() >= deadline_ticks) {
+      break;
+    }
     PipelineCreationArguments pipeline_to_create;
     {
       std::lock_guard<std::mutex> lock(creation_request_lock_);
