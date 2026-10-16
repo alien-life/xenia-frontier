@@ -8,7 +8,13 @@
 #include <cstdlib>
 #include <mutex>
 
+#include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
+
+DEFINE_string(xdr_shader_sightings, "",
+              "XeniaDestiny: file to append shader sightings to (same as the env "
+              "XDR_SHADER_SIGHTINGS; the env wins). Empty = off.",
+              "GPU");
 
 namespace xe {
 namespace gpu {
@@ -22,6 +28,9 @@ struct State {
   std::chrono::steady_clock::time_point boot = std::chrono::steady_clock::now();
   State() {
     const char* path = std::getenv("XDR_SHADER_SIGHTINGS");
+    if (!(path && *path)) {
+      path = cvars::xdr_shader_sightings.c_str();
+    }
     if (path && *path) {
       file = std::fopen(path, "a");
       if (file) {
