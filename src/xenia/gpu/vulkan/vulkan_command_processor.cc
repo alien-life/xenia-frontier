@@ -8,6 +8,7 @@
  */
 
 #include "xenia/gpu/vulkan/vulkan_command_processor.h"
+#include "xenia/gpu/xdr_shader_hook.h"  // XeniaDestiny (SC-B)
 
 #include <algorithm>
 #include <chrono>  // XeniaDestiny
@@ -538,6 +539,9 @@ bool VulkanCommandProcessor::SetupContext() {
     XELOGE("Failed to initialize base command processor context");
     return false;
   }
+
+  // XeniaDestiny (SC-B): the shader-creation hook (--xdr_shader_hook), before the title runs.
+  xdr_shader_hook::Install();
 
   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();

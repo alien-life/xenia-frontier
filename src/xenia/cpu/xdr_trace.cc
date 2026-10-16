@@ -9,6 +9,8 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <atomic>
+#include <vector>
 
 #include "third_party/fmt/include/fmt/format.h"
 #include "xenia/base/logging.h"
@@ -29,6 +31,9 @@ struct Spec {
 struct State {
   std::map<uint32_t, Spec> specs;
   std::mutex mutex;
+  // XeniaDestiny (SC-B): registered handlers (RegisterHook). Nodes are stable and never erased.
+  std::map<uint32_t, std::vector<HookHandler>> hooks;
+  std::atomic<bool> any_hook{false};
   FILE* file = nullptr;
   bool bt = false;  // XDR_TRACE_BT=1: guest back-chain walk on logged hits
   State() {
@@ -70,7 +75,21 @@ State& S() {
 
 bool IsTraced(uint32_t addr) {
   State& s = S();
-  return !s.specs.empty() && s.specs.count(addr) != 0;
+  if (!s.specs.empty() && s.specs.count(addr) != 0) {
+    return true;
+  }
+  if (!s.any_hook.load(std::memory_order_acquire)) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(s.mutex);
+  return s.hooks.count(addr) != 0;
+}
+
+void RegisterHook(uint32_t guest_address, HookHandler handler) {
+  State& s = S();
+  std::lock_guard<std::mutex> lock(s.mutex);
+  s.hooks[guest_address].push_back(std::move(handler));
+  s.any_hook.store(true, std::memory_order_release);
 }
 
 uint64_t Hits(uint32_t addr) {
@@ -95,6 +114,18 @@ uint64_t Hook(void* raw_context, uint64_t guest_address) {
   uint32_t addr = uint32_t(guest_address);
   Spec spec;
   uint64_t n;
+  if (s.any_hook.load(std::memory_order_acquire)) {
+    // XeniaDestiny (SC-B): registered handlers (stable vector, no registrations while guest runs).
+    const std::vector<HookHandler>* handlers = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(s.mutex);
+      auto it = s.hooks.find(addr);
+      if (it != s.hooks.end()) handlers = &it->second;
+    }
+    if (handlers) {
+      for (const HookHandler& h : *handlers) h(raw_context, addr);
+    }
+  }
   {
     std::lock_guard<std::mutex> lock(s.mutex);
     auto it = s.specs.find(addr);
