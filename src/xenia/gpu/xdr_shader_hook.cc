@@ -65,6 +65,11 @@ bool PhysicalReadable(uint64_t address, uint64_t length) {
   return length && address + length <= 0x20000000ull;
 }
 
+// PPC registers hold 32-bit guest pointers sign-extended (lis 0x8200 -> 0xFFFFFFFF82000000): addresses use the low 32 bits then.
+uint64_t NormalizeAddress(uint64_t v) {
+  return (v >> 32) == 0xFFFFFFFFull ? (v & 0xFFFFFFFFull) : v;
+}
+
 uint64_t Eval(const Expr& e, const Env& env, bool& ok) {
   switch (e.kind) {
     case Expr::kConst:
@@ -75,7 +80,7 @@ uint64_t Eval(const Expr& e, const Env& env, bool& ok) {
       return env.ptr;
     case Expr::kLoadVirtual:
     case Expr::kLoadPhysical: {
-      uint64_t addr = Eval(*e.a, env, ok);
+      uint64_t addr = NormalizeAddress(Eval(*e.a, env, ok));
       if (!ok) return 0;
       const uint8_t* host = nullptr;
       if (e.kind == Expr::kLoadVirtual) {
@@ -315,7 +320,7 @@ void Run(Spec& spec, void* raw_context) {
   ++spec.calls;
   Env env{ctx, mem, 0};
   bool ok = true;
-  uint64_t ptr = Eval(*spec.ptr, env, ok);
+  uint64_t ptr = NormalizeAddress(Eval(*spec.ptr, env, ok));
   if (!ok) return Reject(spec, "pointer expression unreadable");
   if (!ptr || ptr > 0xFFFFFFFFull) return Reject(spec, "pointer null or above 4 GB", ptr);
   env.ptr = ptr;
