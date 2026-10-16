@@ -290,6 +290,10 @@ class VulkanPipelineCache {
     // The layouts are owned by the VulkanCommandProcessor, and must not be
     // destroyed by it while the pipeline cache is active.
     const PipelineLayoutProvider* pipeline_layout;
+    // XeniaDestiny (SC-B): created ahead from a hint / first bound by a draw
+    // (processor thread only; creation threads write only `pipeline`).
+    bool xdr_ahead = false;
+    bool xdr_used = false;
     Pipeline(const PipelineLayoutProvider* pipeline_layout_provider)
         : pipeline_layout(pipeline_layout_provider) {}
   };
@@ -491,6 +495,14 @@ class VulkanPipelineCache {
   void XdrPumpHints();
   void XdrDrainIntake();
   void XdrLogCounters(bool final_line);
+  // First time a draw binds a pipeline: stores a hinted one (and its shaders)
+  // in the player's store, logs --xdr_pipeline_use_log.
+  void XdrOnFirstUse(std::pair<const PipelineDescription, Pipeline>& pipeline);
+  size_t xdr_hint_running_ = 0;   // ahead tasks being worked on (creation_request_lock_)
+  size_t xdr_hint_cap_ = 1;       // at most this many ahead tasks at once
+  FILE* xdr_use_log_ = nullptr;
+  uint32_t xdr_use_log_lines_ = 0;
+  bool xdr_use_log_tried_ = false;
   // Moves a hinted translation / pipeline a draw needs to the front of the
   // draw-requested queues (creation_request_lock_ must be held).
   bool XdrPromoteTranslationLocked(const VulkanShader::VulkanTranslation* t);
