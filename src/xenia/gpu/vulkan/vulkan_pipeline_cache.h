@@ -101,10 +101,11 @@ class VulkanPipelineCache {
   void EndSubmission();
 
   VulkanShader* LoadShader(xenos::ShaderType shader_type,
-                           const uint32_t* host_address, uint32_t dword_count);
+                           const uint32_t* host_address, uint32_t dword_count,
+                           uint32_t xdr_guest_address = 0);
   VulkanShader* LoadShader(xenos::ShaderType shader_type,
                            const uint32_t* host_address, uint32_t dword_count,
-                           uint64_t data_hash);
+                           uint64_t data_hash, uint32_t xdr_guest_address = 0);
   // Analyze shader microcode on the translator thread.
   void AnalyzeShaderUcode(Shader& shader) {
     shader.AnalyzeUcode(ucode_disasm_buffer_);

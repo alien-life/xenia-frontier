@@ -42,6 +42,7 @@
 #include "xenia/gpu/spirv_shader_translator.h"
 #include "xenia/gpu/vulkan/vulkan_command_processor.h"
 #include "xenia/gpu/vulkan/vulkan_shader.h"
+#include "xenia/gpu/xdr_shader_sightings.h"  // XeniaDestiny
 #include "xenia/gpu/xenos.h"
 #include "xenia/ui/vulkan/vulkan_util.h"
 
@@ -230,16 +231,19 @@ void VulkanPipelineCache::Shutdown() {
 
 VulkanShader* VulkanPipelineCache::LoadShader(xenos::ShaderType shader_type,
                                               const uint32_t* host_address,
-                                              uint32_t dword_count) {
+                                              uint32_t dword_count,
+                                              uint32_t xdr_guest_address) {
   // Hash the input memory and lookup the shader.
   return LoadShader(shader_type, host_address, dword_count,
-                    XXH3_64bits(host_address, dword_count * sizeof(uint32_t)));
+                    XXH3_64bits(host_address, dword_count * sizeof(uint32_t)),
+                    xdr_guest_address);
 }
 
 VulkanShader* VulkanPipelineCache::LoadShader(xenos::ShaderType shader_type,
                                               const uint32_t* host_address,
                                               uint32_t dword_count,
-                                              uint64_t data_hash) {
+                                              uint64_t data_hash,
+                                              uint32_t xdr_guest_address) {
   auto it = shaders_.find(data_hash);
   if (it != shaders_.end()) {
     // Shader has been previously loaded.
@@ -252,6 +256,11 @@ VulkanShader* VulkanPipelineCache::LoadShader(xenos::ShaderType shader_type,
       new VulkanShader(command_processor_.GetVulkanDevice(), shader_type,
                        data_hash, host_address, dword_count);
   shaders_.emplace(data_hash, shader);
+  if (xdr_guest_address) {
+    // XeniaDestiny: XDR_SHADER_SIGHTINGS (first draw-time load of this hash).
+    xdr_sightings::Record(shader_type == xenos::ShaderType::kPixel, data_hash,
+                          xdr_guest_address, dword_count);
+  }
   return shader;
 }
 
