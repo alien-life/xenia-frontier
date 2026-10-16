@@ -4489,6 +4489,11 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
     return true;
   }
 
+  // XeniaDestiny (SC-B): shader intake, pipeline hints, counters (once per submission).
+  if (pipeline_cache_) {
+    pipeline_cache_->XdrPump();
+  }
+
   // Check the fence - needed for all kinds of submissions (to reclaim transient
   // resources early) and specifically for frames (not to queue too many), and
   // await the availability of the current frame. Also check whether the device

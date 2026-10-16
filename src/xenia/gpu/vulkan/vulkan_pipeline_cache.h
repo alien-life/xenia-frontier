@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <atomic>
 #include <deque>
 #include <filesystem>
 #include <functional>
@@ -106,6 +107,11 @@ class VulkanPipelineCache {
   VulkanShader* LoadShader(xenos::ShaderType shader_type,
                            const uint32_t* host_address, uint32_t dword_count,
                            uint64_t data_hash, uint32_t xdr_guest_address = 0);
+  // XeniaDestiny (SC-B): once per submission, command processor thread: drains
+  // the shader intake, expands the pipeline hints (--vulkan_pipeline_hints) and
+  // writes the "XDR: hints / draw-time" counter lines.
+  void XdrPump();
+
   // Analyze shader microcode on the translator thread.
   void AnalyzeShaderUcode(Shader& shader) {
     shader.AnalyzeUcode(ucode_disasm_buffer_);
@@ -469,6 +475,45 @@ class VulkanPipelineCache {
   uint64_t xdr_translations_async_ = 0;
   uint64_t xdr_draws_deferred_ = 0;
   bool TranslateOnProcessorThread(VulkanShader::VulkanTranslation* t);
+
+  // XeniaDestiny (SC-B, PLAN_SHADERS): pipeline hints. --vulkan_pipeline_hints
+  // names an .xpso-format file; its descriptions are indexed by shader hash and,
+  // when a shader is first loaded, every hinted pipeline whose other shader is
+  // loaded too is translated and created ahead on the creation threads (their
+  // own queues, taken only when no draw-requested work is waiting).
+  struct XdrHintJob {
+    uint32_t index;
+    VulkanShader::VulkanTranslation* vertex_shader;
+    VulkanShader::VulkanTranslation* pixel_shader;
+  };
+  void XdrLoadHints(bool edram_fragment_shader_interlock);
+  void XdrOnShaderLoaded(const VulkanShader& shader);
+  void XdrPumpHints();
+  void XdrDrainIntake();
+  void XdrLogCounters(bool final_line);
+  // Moves a hinted translation / pipeline a draw needs to the front of the
+  // draw-requested queues (creation_request_lock_ must be held).
+  bool XdrPromoteTranslationLocked(const VulkanShader::VulkanTranslation* t);
+  bool XdrPromotePipelineLocked(
+      const std::pair<const PipelineDescription, Pipeline>* pipeline);
+  void XdrCountDrawTranslation() { ++xdr_draw_translations_; }
+  bool xdr_hints_active_ = false;
+  bool xdr_expand_hints_ = false;  // set once the storage is loaded
+  std::vector<PipelineDescription> xdr_hint_descriptions_;
+  std::unordered_map<uint64_t, std::vector<uint32_t>> xdr_hint_by_shader_;
+  std::vector<uint8_t> xdr_hint_queued_;
+  std::deque<uint32_t> xdr_hint_candidates_;
+  std::deque<XdrHintJob> xdr_hint_jobs_;
+  // Under creation_request_lock_.
+  std::deque<VulkanShader::VulkanTranslation*> xdr_hint_translation_queue_;
+  std::deque<PipelineCreationArguments> xdr_hint_creation_queue_;
+  std::atomic<uint64_t> xdr_hint_pipelines_ahead_{0};
+  std::atomic<uint64_t> xdr_hint_translations_ahead_{0};
+  uint64_t xdr_draw_translations_ = 0;
+  uint64_t xdr_draw_pipelines_ = 0;
+  uint64_t xdr_draw_logged_translations_ = 0, xdr_draw_logged_pipelines_ = 0;
+  uint64_t xdr_ahead_logged_pipelines_ = 0, xdr_ahead_logged_translations_ = 0;
+  uint64_t xdr_last_draw_log_ms_ = 0, xdr_last_ahead_log_ms_ = 0;
   // Number of threads that are currently creating a pipeline - incremented
   // when a pipeline is dequeued (the completion event can't be triggered before
   // this is zero). Protected with creation_request_lock_.

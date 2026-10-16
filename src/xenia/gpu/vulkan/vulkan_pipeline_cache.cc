@@ -42,6 +42,7 @@
 #include "xenia/gpu/spirv_shader_translator.h"
 #include "xenia/gpu/vulkan/vulkan_command_processor.h"
 #include "xenia/gpu/vulkan/vulkan_shader.h"
+#include "xenia/gpu/xdr_shader_intake.h"  // XeniaDestiny
 #include "xenia/gpu/xdr_shader_sightings.h"  // XeniaDestiny
 #include "xenia/gpu/xenos.h"
 #include "xenia/ui/vulkan/vulkan_util.h"
@@ -78,6 +79,15 @@ DEFINE_int32(
     "Maximum time in milliseconds the end of a submission waits for pipelines "
     "still being created; -1 to wait until all are created, 0 or more to skip "
     "the draws whose pipeline is not ready by then (no hitch, brief pop-in).",
+    "Vulkan");
+
+DEFINE_string(
+    vulkan_pipeline_hints, "",
+    "XeniaDestiny: path of an .xpso-format file (the shader store's pipeline "
+    "description format) of pipelines to create ahead: when a shader is first "
+    "loaded, every hinted pipeline whose other shader is loaded too is "
+    "translated and created on the creation threads before a draw needs it. "
+    "Empty = off.",
     "Vulkan");
 
 namespace xe {
@@ -192,6 +202,11 @@ void VulkanPipelineCache::Shutdown() {
   creation_queue_.clear();
   translation_queue_.clear();
   translation_pending_.clear();
+  xdr_hint_creation_queue_.clear();
+  xdr_hint_translation_queue_.clear();
+  xdr_hint_jobs_.clear();
+  xdr_hint_candidates_.clear();
+  XdrLogCounters(true);
   creation_completion_event_.reset();
 
   // XeniaDestiny: stop the storage writer before the shaders it may be writing
@@ -260,6 +275,9 @@ VulkanShader* VulkanPipelineCache::LoadShader(xenos::ShaderType shader_type,
     // XeniaDestiny: XDR_SHADER_SIGHTINGS (first draw-time load of this hash).
     xdr_sightings::Record(shader_type == xenos::ShaderType::kPixel, data_hash,
                           xdr_guest_address, dword_count);
+  }
+  if (xdr_hints_active_ && xdr_expand_hints_) {
+    XdrOnShaderLoaded(*shader);
   }
   return shader;
 }
@@ -372,7 +390,32 @@ bool VulkanPipelineCache::EnsureShadersTranslated(
               register_file_.Get<reg::SQ_PROGRAM_CNTL>().vs_export_mode !=
                   xenos::VertexShaderExportMode::kPosition2VectorsEdgeKill);
   assert_false(register_file_.Get<reg::SQ_PROGRAM_CNTL>().gen_index_vtx);
+  if (xdr_hints_active_) {
+    // XeniaDestiny: a hinted translation may be queued or running on a
+    // creation thread - wait for it (promoted to the front of the queue).
+    for (VulkanShader::VulkanTranslation* t : {vertex_shader, pixel_shader}) {
+      if (!t) {
+        continue;
+      }
+      bool first = true;
+      while (true) {
+        {
+          std::lock_guard<std::mutex> lock(creation_request_lock_);
+          if (!translation_pending_.count(t)) {
+            break;
+          }
+          if (first && XdrPromoteTranslationLocked(t)) {
+            ++xdr_draw_translations_;
+          }
+        }
+        first = false;
+        creation_request_cond_.notify_all();
+        xe::threading::Sleep(std::chrono::microseconds(200));
+      }
+    }
+  }
   if (!vertex_shader->is_translated()) {
+    ++xdr_draw_translations_;
     vertex_shader->shader().AnalyzeUcode(ucode_disasm_buffer_);
     if (!TranslateAnalyzedShader(*shader_translator_, *vertex_shader)) {
       XELOGE("Failed to translate the vertex shader!");
@@ -386,6 +429,7 @@ bool VulkanPipelineCache::EnsureShadersTranslated(
   }
   if (pixel_shader != nullptr) {
     if (!pixel_shader->is_translated()) {
+      ++xdr_draw_translations_;
       pixel_shader->shader().AnalyzeUcode(ucode_disasm_buffer_);
       if (!TranslateAnalyzedShader(*shader_translator_, *pixel_shader)) {
         XELOGE("Failed to translate the pixel shader!");
@@ -438,6 +482,14 @@ VulkanPipelineCache::EnsureShadersTranslatedAsync(
       is_pending = translation_pending_.count(t) != 0;
     }
     if (is_pending) {
+      if (xdr_hints_active_) {
+        // XeniaDestiny: a draw needs a hinted translation not started yet.
+        std::lock_guard<std::mutex> lock(creation_request_lock_);
+        if (XdrPromoteTranslationLocked(t)) {
+          ++xdr_draw_translations_;
+          creation_request_cond_.notify_all();
+        }
+      }
       if (!sync_only) {
         pending = true;
         continue;
@@ -454,6 +506,7 @@ VulkanPipelineCache::EnsureShadersTranslatedAsync(
       }
     }
     if (!t->is_translated()) {
+      ++xdr_draw_translations_;
       if (sync_only || translation_budget_used_ticks_ < budget) {
         uint64_t t0 = xe::Clock::QueryHostTickCount();
         bool ok = TranslateOnProcessorThread(t);
@@ -529,6 +582,16 @@ bool VulkanPipelineCache::ConfigurePipeline(
   }
   auto it = pipelines_.find(description);
   if (it != pipelines_.end()) {
+    if (xdr_hints_active_ &&
+        it->second.pipeline == VK_NULL_HANDLE) {
+      // XeniaDestiny: a hinted pipeline not created yet - a draw needs it now.
+      std::lock_guard<std::mutex> lock(creation_request_lock_);
+      if (XdrPromotePipelineLocked(&*it)) {
+        ++xdr_draw_pipelines_;
+        ++creation_queued_in_submission_;
+        creation_request_cond_.notify_one();
+      }
+    }
     last_pipeline_ = &*it;
     pipeline_handle_out = &it->second.pipeline;
     pipeline_layout_out = it->second.pipeline_layout;
@@ -551,6 +614,7 @@ bool VulkanPipelineCache::ConfigurePipeline(
   auto& pipeline =
       *pipelines_.emplace(description, Pipeline(pipeline_layout)).first;
   creation_arguments.pipeline = &pipeline;
+  ++xdr_draw_pipelines_;
   if (!creation_threads_.empty() && !xdr_create_now) {
     // XeniaDestiny: submit the pipeline for creation to any available thread;
     // EndSubmission waits for it before the draws binding it are executed. The
@@ -2508,6 +2572,14 @@ void VulkanPipelineCache::InitializeShaderStorage(
   uint32_t thread_count =
       std::max(xe::threading::logical_processor_count(), uint32_t(2)) - 1;
 
+  // XeniaDestiny (SC-B): the hint index; expansion starts once the storage
+  // below is loaded (struct sets the flag on every exit path).
+  XdrLoadHints(edram_fragment_shader_interlock);
+  struct XdrExpandGuard {
+    bool& flag;
+    ~XdrExpandGuard() { flag = true; }
+  } xdr_expand_guard{xdr_expand_hints_};
+
   // Read the pipeline descriptions and collect the shader modifications they
   // need.
   std::vector<PipelineStoredDescription> pipeline_stored_descriptions;
@@ -2925,6 +2997,7 @@ void VulkanPipelineCache::ShutdownShaderStorage() {
 
 void VulkanPipelineCache::EndSubmission() {
   translation_budget_used_ticks_ = 0;  // XeniaDestiny (vulkan_async_shaders)
+  XdrPump();
   if (xdr_draws_deferred_) {
     static uint64_t xdr_deferred_logged = 0;
     if (xdr_draws_deferred_ - xdr_deferred_logged >= 2000 || (xdr_deferred_logged == 0 && xdr_draws_deferred_ >= 1)) {
@@ -3030,6 +3103,7 @@ void VulkanPipelineCache::CreationThread(size_t thread_index) {
   while (true) {
     PipelineCreationArguments pipeline_to_create;
     VulkanShader::VulkanTranslation* translation_to_do = nullptr;
+    bool xdr_hint_task = false;
 
     // Check if need to shut down or set the completion event and dequeue the
     // pipeline if there is any.
@@ -3049,18 +3123,39 @@ void VulkanPipelineCache::CreationThread(size_t thread_index) {
         if (thread_index >= creation_threads_shutdown_from_) {
           return;
         }
-        creation_request_cond_.wait(lock);
-        continue;
+        // XeniaDestiny (SC-B): nothing a draw asked for is waiting - build a
+        // hinted translation or pipeline ahead. Hinted pipelines are not counted
+        // as busy: a submission's end never waits for them.
+        if (!xdr_hint_translation_queue_.empty()) {
+          translation_to_do = xdr_hint_translation_queue_.front();
+          xdr_hint_translation_queue_.pop_front();
+          xdr_hint_task = true;
+        } else if (!xdr_hint_creation_queue_.empty()) {
+          pipeline_to_create = xdr_hint_creation_queue_.front();
+          xdr_hint_creation_queue_.pop_front();
+          xdr_hint_task = true;
+        } else {
+          creation_request_cond_.wait(lock);
+          continue;
+        }
       }
       // Take the pipeline from the queue and increment the busy thread count
       // until the pipeline is created - other threads must be able to dequeue
       // requests, but can't set the completion event until the pipelines are
       // fully created (rather than just started creating).
-      if (!translation_to_do) {
+      if (!translation_to_do && !xdr_hint_task) {
         pipeline_to_create = creation_queue_.front();
         creation_queue_.pop_front();
         ++creation_threads_busy_;
       }
+    }
+
+    if (xdr_hint_task && !translation_to_do) {
+      EnsurePipelineCreated(pipeline_to_create);
+      if (pipeline_to_create.pipeline->second.pipeline != VK_NULL_HANDLE) {
+        ++xdr_hint_pipelines_ahead_;
+      }
+      continue;
     }
 
     if (translation_to_do) {
@@ -3079,6 +3174,8 @@ void VulkanPipelineCache::CreationThread(size_t thread_index) {
       if (!TranslateAnalyzedShader(*translator, *translation_to_do)) {
         XELOGE("XDR: shaders: {:016X} translation failed on a creation thread",
                translation_to_do->shader().ucode_data_hash());
+      } else if (xdr_hint_task) {
+        ++xdr_hint_translations_ahead_;
       }
       std::lock_guard<std::mutex> lock(creation_request_lock_);
       translation_pending_.erase(translation_to_do);
@@ -3117,6 +3214,289 @@ void VulkanPipelineCache::CreateQueuedPipelinesOnProcessorThread(uint64_t deadli
     }
     EnsurePipelineCreated(pipeline_to_create);
   }
+}
+
+// XeniaDestiny (SC-B, PLAN_SHADERS): pipeline hints, shader intake, counters.
+void VulkanPipelineCache::XdrLoadHints(bool edram_fragment_shader_interlock) {
+  if (xdr_hints_active_ || cvars::vulkan_pipeline_hints.empty()) {
+    return;
+  }
+  const std::string& path_string = cvars::vulkan_pipeline_hints;
+  FILE* file = xe::filesystem::OpenFile(xe::to_path(path_string), "rb");
+  if (!file) {
+    XELOGE("XDR: hints: failed to open {}", path_string);
+    return;
+  }
+  // The header and records are the shader store's own (InitializeShaderStorage).
+  struct {
+    uint32_t magic;
+    uint32_t magic_api;
+    uint32_t version;
+    uint32_t modification_version;
+    uint32_t description_size;
+  } header, expected;
+  expected.magic = 0x53504558;  // 'XEPS'
+  expected.magic_api = edram_fragment_shader_interlock ? 0x49464B56 : 0x54524B56;
+  expected.version = kPipelineStorageVersion;
+  expected.modification_version = SpirvShaderTranslator::Modification::kVersion;
+  expected.description_size = uint32_t(sizeof(PipelineDescription));
+  if (!fread(&header, sizeof(header), 1, file) ||
+      std::memcmp(&header, &expected, sizeof(header))) {
+    XELOGE("XDR: hints: {} is not a pipeline description file of this build "
+           "(header mismatch)", path_string);
+    fclose(file);
+    return;
+  }
+  std::vector<PipelineStoredDescription> records;
+  {
+    xe::filesystem::Seek(file, 0, SEEK_END);
+    int64_t end = xe::filesystem::Tell(file);
+    size_t count = size_t(end >= int64_t(sizeof(header))
+                              ? (uint64_t(end) - sizeof(header)) /
+                                    sizeof(PipelineStoredDescription)
+                              : 0);
+    xe::filesystem::Seek(file, int64_t(sizeof(header)), SEEK_SET);
+    records.resize(count);
+    records.resize(fread(records.data(), sizeof(PipelineStoredDescription),
+                         count, file));
+  }
+  fclose(file);
+  std::unordered_set<uint64_t> seen, shader_hashes;
+  size_t invalid = 0, unsupported = 0;
+  for (const PipelineStoredDescription& record : records) {
+    if (record.description.GetHash() != record.description_hash) {
+      ++invalid;
+      continue;
+    }
+    if (!ArePipelineRequirementsMet(record.description)) {
+      ++unsupported;
+      continue;
+    }
+    if (!seen.insert(record.description_hash).second) {
+      continue;
+    }
+    uint32_t index = uint32_t(xdr_hint_descriptions_.size());
+    xdr_hint_descriptions_.push_back(record.description);
+    xdr_hint_by_shader_[record.description.vertex_shader_hash].push_back(index);
+    shader_hashes.insert(record.description.vertex_shader_hash);
+    if (record.description.pixel_shader_hash) {
+      xdr_hint_by_shader_[record.description.pixel_shader_hash].push_back(
+          index);
+      shader_hashes.insert(record.description.pixel_shader_hash);
+    }
+  }
+  xdr_hint_queued_.assign(xdr_hint_descriptions_.size(), 0);
+  xdr_hints_active_ = !xdr_hint_descriptions_.empty() && !creation_threads_.empty();
+  XELOGI("XDR: hints: {} descriptions loaded from {} ({} shaders referenced)",
+         xdr_hint_descriptions_.size(), path_string, shader_hashes.size());
+  if (invalid || unsupported || creation_threads_.empty()) {
+    XELOGI("XDR: hints: {} invalid records, {} unsupported by the device{}",
+           invalid, unsupported,
+           creation_threads_.empty() ? "; no creation threads, hints off" : "");
+  }
+}
+
+void VulkanPipelineCache::XdrOnShaderLoaded(const VulkanShader& shader) {
+  auto it = xdr_hint_by_shader_.find(shader.ucode_data_hash());
+  if (it == xdr_hint_by_shader_.end()) {
+    return;
+  }
+  for (uint32_t index : it->second) {
+    if (xdr_hint_queued_[index]) {
+      continue;
+    }
+    const PipelineDescription& d = xdr_hint_descriptions_[index];
+    // The other shader has to be known (the pair is queued when the second one
+    // arrives).
+    uint64_t other = d.vertex_shader_hash == shader.ucode_data_hash()
+                         ? d.pixel_shader_hash
+                         : d.vertex_shader_hash;
+    if (other && shaders_.find(other) == shaders_.end()) {
+      continue;
+    }
+    xdr_hint_queued_[index] = 1;
+    xdr_hint_candidates_.push_back(index);
+  }
+}
+
+void VulkanPipelineCache::XdrPumpHints() {
+  if (xdr_hint_candidates_.empty() && xdr_hint_jobs_.empty()) {
+    return;
+  }
+  uint64_t freq = xe::Clock::QueryHostTickFrequency();
+  uint64_t deadline = xe::Clock::QueryHostTickCount() + freq / 1000;
+  bool notify = false;
+  // Candidates: analysis (processor thread only) and the translation requests.
+  while (!xdr_hint_candidates_.empty() &&
+         xe::Clock::QueryHostTickCount() < deadline) {
+    uint32_t index = xdr_hint_candidates_.front();
+    xdr_hint_candidates_.pop_front();
+    const PipelineDescription& d = xdr_hint_descriptions_[index];
+    if (pipelines_.find(d) != pipelines_.end()) {
+      continue;
+    }
+    auto vs_it = shaders_.find(d.vertex_shader_hash);
+    if (vs_it == shaders_.end()) {
+      continue;
+    }
+    VulkanShader::VulkanTranslation* pt = nullptr;
+    VulkanShader* ps = nullptr;
+    if (d.pixel_shader_hash) {
+      auto ps_it = shaders_.find(d.pixel_shader_hash);
+      if (ps_it == shaders_.end()) {
+        continue;
+      }
+      ps = ps_it->second;
+    }
+    VulkanShader* vs = vs_it->second;
+    if (!vs->is_ucode_analyzed()) {
+      vs->AnalyzeUcode(ucode_disasm_buffer_);
+    }
+    StoreShaderIfNeeded(*vs);
+    if (ps) {
+      if (!ps->is_ucode_analyzed()) {
+        ps->AnalyzeUcode(ucode_disasm_buffer_);
+      }
+      StoreShaderIfNeeded(*ps);
+      pt = static_cast<VulkanShader::VulkanTranslation*>(
+          ps->GetOrCreateTranslation(d.pixel_shader_modification));
+    }
+    auto vt = static_cast<VulkanShader::VulkanTranslation*>(
+        vs->GetOrCreateTranslation(d.vertex_shader_modification));
+    {
+      std::lock_guard<std::mutex> lock(creation_request_lock_);
+      for (VulkanShader::VulkanTranslation* t : {vt, pt}) {
+        if (t && !translation_pending_.count(t) && !t->is_translated()) {
+          translation_pending_.insert(t);
+          xdr_hint_translation_queue_.push_back(t);
+          notify = true;
+        }
+      }
+    }
+    xdr_hint_jobs_.push_back({index, vt, pt});
+  }
+  if (notify) {
+    creation_request_cond_.notify_all();
+  }
+  // Jobs: the pipeline, once both translations are done.
+  size_t examine = std::min(xdr_hint_jobs_.size(), size_t(256));
+  size_t queued = 0;
+  for (size_t i = 0; i < examine && xe::Clock::QueryHostTickCount() < deadline;
+       ++i) {
+    XdrHintJob job = xdr_hint_jobs_.front();
+    xdr_hint_jobs_.pop_front();
+    bool pending;
+    {
+      std::lock_guard<std::mutex> lock(creation_request_lock_);
+      pending = translation_pending_.count(job.vertex_shader) ||
+                (job.pixel_shader && translation_pending_.count(job.pixel_shader));
+    }
+    if (pending) {
+      xdr_hint_jobs_.push_back(job);
+      continue;
+    }
+    const PipelineDescription& d = xdr_hint_descriptions_[job.index];
+    if (!job.vertex_shader->is_translated() || !job.vertex_shader->is_valid() ||
+        (job.pixel_shader &&
+         (!job.pixel_shader->is_translated() || !job.pixel_shader->is_valid())) ||
+        pipelines_.find(d) != pipelines_.end()) {
+      continue;
+    }
+    const PipelineLayoutProvider* pipeline_layout =
+        GetPipelineLayoutForShaders(job.vertex_shader, job.pixel_shader);
+    PipelineCreationArguments creation_arguments;
+    if (!pipeline_layout ||
+        !PrepareCreationArguments(d, job.vertex_shader, job.pixel_shader,
+                                  creation_arguments)) {
+      continue;
+    }
+    creation_arguments.pipeline =
+        &*pipelines_.emplace(d, Pipeline(pipeline_layout)).first;
+    StorePipeline(d);
+    {
+      std::lock_guard<std::mutex> lock(creation_request_lock_);
+      xdr_hint_creation_queue_.push_back(creation_arguments);
+    }
+    ++queued;
+  }
+  if (queued) {
+    creation_request_cond_.notify_all();
+  }
+}
+
+bool VulkanPipelineCache::XdrPromoteTranslationLocked(
+    const VulkanShader::VulkanTranslation* t) {
+  for (auto it = xdr_hint_translation_queue_.begin();
+       it != xdr_hint_translation_queue_.end(); ++it) {
+    if (*it == t) {
+      translation_queue_.push_front(*it);
+      xdr_hint_translation_queue_.erase(it);
+      return true;
+    }
+  }
+  return false;
+}
+
+bool VulkanPipelineCache::XdrPromotePipelineLocked(
+    const std::pair<const PipelineDescription, Pipeline>* pipeline) {
+  for (auto it = xdr_hint_creation_queue_.begin();
+       it != xdr_hint_creation_queue_.end(); ++it) {
+    if (it->pipeline == pipeline) {
+      creation_queue_.push_front(*it);
+      xdr_hint_creation_queue_.erase(it);
+      return true;
+    }
+  }
+  return false;
+}
+
+void VulkanPipelineCache::XdrDrainIntake() {
+  if (XdrIntake().Empty()) {
+    return;
+  }
+  std::vector<XdrShaderIntakeItem> items;
+  XdrIntake().Drain(items);
+  for (XdrShaderIntakeItem& item : items) {
+    if (shaders_.find(item.hash) != shaders_.end()) {
+      continue;
+    }
+    // Guest-endian bytes, as the hash was taken; LoadShader copies them.
+    VulkanShader* shader = LoadShader(
+        item.type, reinterpret_cast<const uint32_t*>(item.ucode.data()),
+        uint32_t(item.ucode.size() / sizeof(uint32_t)), item.hash);
+    StoreShaderIfNeeded(*shader);
+  }
+}
+
+void VulkanPipelineCache::XdrLogCounters(bool final_line) {
+  uint64_t now_ms = xe::Clock::QueryHostUptimeMillis();
+  if (final_line || now_ms - xdr_last_draw_log_ms_ >= 10000) {
+    if (xdr_draw_translations_ != xdr_draw_logged_translations_ ||
+        xdr_draw_pipelines_ != xdr_draw_logged_pipelines_ ||
+        (final_line && (xdr_draw_translations_ || xdr_draw_pipelines_))) {
+      XELOGI("XDR: draw-time: {} translations, {} pipeline creations so far",
+             xdr_draw_translations_, xdr_draw_pipelines_);
+      xdr_draw_logged_translations_ = xdr_draw_translations_;
+      xdr_draw_logged_pipelines_ = xdr_draw_pipelines_;
+    }
+    xdr_last_draw_log_ms_ = now_ms;
+  }
+  if (xdr_hints_active_ && (final_line || now_ms - xdr_last_ahead_log_ms_ >= 30000)) {
+    uint64_t p = xdr_hint_pipelines_ahead_.load();
+    uint64_t t = xdr_hint_translations_ahead_.load();
+    if (p != xdr_ahead_logged_pipelines_ || t != xdr_ahead_logged_translations_) {
+      XELOGI("XDR: hints: {} pipelines created ahead, {} translations ahead", p, t);
+      xdr_ahead_logged_pipelines_ = p;
+      xdr_ahead_logged_translations_ = t;
+    }
+    xdr_last_ahead_log_ms_ = now_ms;
+  }
+}
+
+void VulkanPipelineCache::XdrPump() {
+  XdrDrainIntake();
+  XdrPumpHints();
+  XdrLogCounters(false);
 }
 
 void VulkanPipelineCache::StoreShaderIfNeeded(Shader& shader) {
