@@ -502,6 +502,14 @@ class VulkanPipelineCache {
   std::vector<PipelineDescription> xdr_hint_descriptions_;
   std::unordered_map<uint64_t, std::vector<uint32_t>> xdr_hint_by_shader_;
   std::vector<uint8_t> xdr_hint_queued_;
+  // Hook-captured microcode (guest-endian bytes) by hash, FIFO-capped; only loaded when a hint names the shader.
+  struct XdrCaptured {
+    xenos::ShaderType type;
+    std::vector<uint8_t> ucode;
+  };
+  std::unordered_map<uint64_t, XdrCaptured> xdr_captured_;
+  std::deque<uint64_t> xdr_captured_order_;
+  size_t xdr_captured_bytes_ = 0;
   std::deque<uint32_t> xdr_hint_candidates_;
   std::deque<XdrHintJob> xdr_hint_jobs_;
   // Under creation_request_lock_.

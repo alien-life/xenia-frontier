@@ -209,13 +209,14 @@ struct Parser {
 struct Spec {
   uint32_t address = 0;
   std::string text;
-  std::unique_ptr<Expr> ptr, dw, skip, type_expr;
+  std::unique_ptr<Expr> ptr, dw, skip, type_expr, flag;
+  uint64_t max_skip = ~0ull;
   bool physical = false;
   bool dw_in_bytes = false;
   int type_const = -1;  // 0 vs, 1 ps, -1 = from type_expr
   int type_bit = 0;
   bool type_invert = false;
-  std::atomic<uint64_t> calls{0}, captured{0}, rejected{0}, seen_again{0};
+  std::atomic<uint64_t> calls{0}, captured{0}, rejected{0}, seen_again{0}, flagged{0};
 };
 
 std::string Trim(const std::string& x) {
@@ -266,6 +267,10 @@ bool ParseSpec(const std::string& text, Spec& spec, std::string& err) {
       if (!ParseExprString(val, spec.dw, err)) { err = "dw: " + err; return false; }
     } else if (key == "skip") {
       if (!ParseExprString(val, spec.skip, err)) { err = "skip: " + err; return false; }
+    } else if (key == "maxskip") {
+      spec.max_skip = std::strtoull(val.c_str(), nullptr, 0);
+    } else if (key == "flag") {
+      if (!ParseExprString(val, spec.flag, err)) { err = "flag: " + err; return false; }
     } else if (key == "space") {
       if (val == "phys") spec.physical = true;
       else if (val == "virt") spec.physical = false;
@@ -326,9 +331,20 @@ void Run(Spec& spec, void* raw_context) {
   env.ptr = ptr;
   uint64_t dwords = Eval(*spec.dw, env, ok);
   if (!ok) return Reject(spec, "dword count unreadable", ptr);
-  if (spec.dw_in_bytes) dwords /= 4;
+  if (spec.dw_in_bytes) {
+    if (dwords & 3) return Reject(spec, "byte count not a multiple of 4", ptr, dwords);
+    dwords /= 4;
+  }
   uint64_t skip = spec.skip ? Eval(*spec.skip, env, ok) : 0;
   if (!ok) return Reject(spec, "skip unreadable", ptr);
+  if (skip > spec.max_skip) return Reject(spec, "skip above maxskip", ptr, skip);
+  if (spec.flag) {
+    bool fok = true;
+    if (Eval(*spec.flag, env, fok) != 0 && fok) {
+      uint64_t n = ++spec.flagged;
+      if (n <= 5 || n % 500 == 0) XELOGI("XDR: hook: {:08X} flag set (#{})", spec.address, n);
+    }
+  }
   if (dwords < 1 || dwords > 8192) return Reject(spec, "dword count out of 1..8192", ptr, dwords);
   uint64_t start = ptr + skip;
   if ((start & 3) || start > 0xFFFFFFFFull) return Reject(spec, "start misaligned or above 4 GB", start);

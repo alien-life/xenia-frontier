@@ -3312,7 +3312,17 @@ void VulkanPipelineCache::XdrOnShaderLoaded(const VulkanShader& shader) {
                          ? d.pixel_shader_hash
                          : d.vertex_shader_hash;
     if (other && shaders_.find(other) == shaders_.end()) {
-      continue;
+      // Captured by the hook but not loaded yet: load the partner now.
+      auto cap = xdr_captured_.find(other);
+      if (cap == xdr_captured_.end()) {
+        continue;
+      }
+      LoadShader(cap->second.type,
+                 reinterpret_cast<const uint32_t*>(cap->second.ucode.data()),
+                 uint32_t(cap->second.ucode.size() / sizeof(uint32_t)), other);
+      if (shaders_.find(other) == shaders_.end() || xdr_hint_queued_[index]) {
+        continue;
+      }
     }
     xdr_hint_queued_[index] = 1;
     xdr_hint_candidates_.push_back(index);
@@ -3456,15 +3466,33 @@ void VulkanPipelineCache::XdrDrainIntake() {
   }
   std::vector<XdrShaderIntakeItem> items;
   XdrIntake().Drain(items);
+  constexpr size_t kCapturedCap = 64u << 20;
   for (XdrShaderIntakeItem& item : items) {
     if (shaders_.find(item.hash) != shaders_.end()) {
       continue;
     }
-    // Guest-endian bytes, as the hash was taken; LoadShader copies them.
-    VulkanShader* shader = LoadShader(
-        item.type, reinterpret_cast<const uint32_t*>(item.ucode.data()),
-        uint32_t(item.ucode.size() / sizeof(uint32_t)), item.hash);
-    StoreShaderIfNeeded(*shader);
+    if (xdr_hints_active_ && xdr_hint_by_shader_.count(item.hash)) {
+      // A hinted shader: load it now (its pairs are expanded by LoadShader);
+      // guest-endian bytes, as the hash was taken, LoadShader copies them.
+      VulkanShader* shader = LoadShader(
+          item.type, reinterpret_cast<const uint32_t*>(item.ucode.data()),
+          uint32_t(item.ucode.size() / sizeof(uint32_t)), item.hash);
+      StoreShaderIfNeeded(*shader);
+      continue;
+    }
+    // Not named by a hint: keep the microcode (a hinted partner loaded later
+    // may need it, XdrOnShaderLoaded), never translate it.
+    xdr_captured_bytes_ += item.ucode.size();
+    xdr_captured_order_.push_back(item.hash);
+    xdr_captured_[item.hash] = {item.type, std::move(item.ucode)};
+    while (xdr_captured_bytes_ > kCapturedCap && !xdr_captured_order_.empty()) {
+      auto old = xdr_captured_.find(xdr_captured_order_.front());
+      xdr_captured_order_.pop_front();
+      if (old != xdr_captured_.end()) {
+        xdr_captured_bytes_ -= old->second.ucode.size();
+        xdr_captured_.erase(old);
+      }
+    }
   }
 }
 
