@@ -3214,14 +3214,14 @@ void VulkanPipelineCache::CreationThread(size_t thread_index) {
         // free for draw-requested work.
         if (xdr_hint_running_ < xdr_hint_cap_ &&
             !xdr_hint_translation_queue_.empty()) {
-          translation_to_do = xdr_hint_translation_queue_.front();
-          xdr_hint_translation_queue_.pop_front();
+          translation_to_do = xdr_hint_translation_queue_.begin()->second;
+          xdr_hint_translation_queue_.erase(xdr_hint_translation_queue_.begin());
           xdr_hint_task = true;
           ++xdr_hint_running_;
         } else if (xdr_hint_running_ < xdr_hint_cap_ &&
                    !xdr_hint_creation_queue_.empty()) {
-          pipeline_to_create = xdr_hint_creation_queue_.front();
-          xdr_hint_creation_queue_.pop_front();
+          pipeline_to_create = xdr_hint_creation_queue_.begin()->second;
+          xdr_hint_creation_queue_.erase(xdr_hint_creation_queue_.begin());
           xdr_hint_inflight_.insert(pipeline_to_create.pipeline);
           xdr_hint_task = true;
           ++xdr_hint_running_;
@@ -3429,7 +3429,7 @@ void VulkanPipelineCache::XdrOnShaderLoaded(const VulkanShader& shader) {
       }
     }
     xdr_hint_queued_[index] = 1;
-    xdr_hint_candidates_.push_back(index);
+    xdr_hint_candidates_.insert(index);
   }
 }
 
@@ -3443,8 +3443,8 @@ void VulkanPipelineCache::XdrPumpHints() {
   // Candidates: analysis (processor thread only) and the translation requests.
   while (!xdr_hint_candidates_.empty() &&
          xe::Clock::QueryHostTickCount() < deadline) {
-    uint32_t index = xdr_hint_candidates_.front();
-    xdr_hint_candidates_.pop_front();
+    uint32_t index = *xdr_hint_candidates_.begin();
+    xdr_hint_candidates_.erase(xdr_hint_candidates_.begin());
     const PipelineDescription& d = xdr_hint_descriptions_[index];
     if (pipelines_.find(d) != pipelines_.end()) {
       continue;
@@ -3480,12 +3480,12 @@ void VulkanPipelineCache::XdrPumpHints() {
       for (VulkanShader::VulkanTranslation* t : {vt, pt}) {
         if (t && !translation_pending_.count(t) && !t->is_translated()) {
           translation_pending_.insert(t);
-          xdr_hint_translation_queue_.push_back(t);
+          xdr_hint_translation_queue_.emplace(index, t);
           notify = true;
         }
       }
     }
-    xdr_hint_jobs_.push_back({index, vt, pt});
+    xdr_hint_jobs_[index] = {index, vt, pt};
   }
   if (notify) {
     creation_request_cond_.notify_all();
@@ -3493,10 +3493,12 @@ void VulkanPipelineCache::XdrPumpHints() {
   // Jobs: the pipeline, once both translations are done.
   size_t examine = std::min(xdr_hint_jobs_.size(), size_t(256));
   size_t queued = 0;
-  for (size_t i = 0; i < examine && xe::Clock::QueryHostTickCount() < deadline;
+  auto job_it = xdr_hint_jobs_.begin();
+  for (size_t i = 0; i < examine && job_it != xdr_hint_jobs_.end() &&
+                     xe::Clock::QueryHostTickCount() < deadline;
        ++i) {
-    XdrHintJob job = xdr_hint_jobs_.front();
-    xdr_hint_jobs_.pop_front();
+    auto current = job_it++;
+    XdrHintJob job = current->second;
     bool pending;
     {
       std::lock_guard<std::mutex> lock(creation_request_lock_);
@@ -3504,9 +3506,9 @@ void VulkanPipelineCache::XdrPumpHints() {
                 (job.pixel_shader && translation_pending_.count(job.pixel_shader));
     }
     if (pending) {
-      xdr_hint_jobs_.push_back(job);
       continue;
     }
+    xdr_hint_jobs_.erase(current);
     const PipelineDescription& d = xdr_hint_descriptions_[job.index];
     if (!job.vertex_shader->is_translated() || !job.vertex_shader->is_valid() ||
         (job.pixel_shader &&
@@ -3527,7 +3529,7 @@ void VulkanPipelineCache::XdrPumpHints() {
     creation_arguments.pipeline->second.xdr_ahead = true;
     {
       std::lock_guard<std::mutex> lock(creation_request_lock_);
-      xdr_hint_creation_queue_.push_back(creation_arguments);
+      xdr_hint_creation_queue_.emplace(job.index, creation_arguments);
     }
     ++queued;
   }
@@ -3540,8 +3542,8 @@ bool VulkanPipelineCache::XdrPromoteTranslationLocked(
     const VulkanShader::VulkanTranslation* t) {
   for (auto it = xdr_hint_translation_queue_.begin();
        it != xdr_hint_translation_queue_.end(); ++it) {
-    if (*it == t) {
-      translation_queue_.push_front(*it);
+    if (it->second == t) {
+      translation_queue_.push_front(it->second);
       xdr_hint_translation_queue_.erase(it);
       return true;
     }
@@ -3553,8 +3555,8 @@ bool VulkanPipelineCache::XdrPromotePipelineLocked(
     const std::pair<const PipelineDescription, Pipeline>* pipeline) {
   for (auto it = xdr_hint_creation_queue_.begin();
        it != xdr_hint_creation_queue_.end(); ++it) {
-    if (it->pipeline == pipeline) {
-      creation_queue_.push_front(*it);
+    if (it->second.pipeline == pipeline) {
+      creation_queue_.push_front(it->second);
       xdr_hint_creation_queue_.erase(it);
       return true;
     }

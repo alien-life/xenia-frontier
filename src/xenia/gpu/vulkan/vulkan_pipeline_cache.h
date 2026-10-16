@@ -16,6 +16,8 @@
 #include <cstring>
 #include <atomic>
 #include <deque>
+#include <map>
+#include <set>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -522,11 +524,13 @@ class VulkanPipelineCache {
   std::unordered_map<uint64_t, XdrCaptured> xdr_captured_;
   std::deque<uint64_t> xdr_captured_order_;
   size_t xdr_captured_bytes_ = 0;
-  std::deque<uint32_t> xdr_hint_candidates_;
-  std::deque<XdrHintJob> xdr_hint_jobs_;
+  // Ahead work is ordered by the record index in the hint file (lowest first: the
+  // order areas draw them in a ranked file).
+  std::set<uint32_t> xdr_hint_candidates_;
+  std::map<uint32_t, XdrHintJob> xdr_hint_jobs_;
   // Under creation_request_lock_.
-  std::deque<VulkanShader::VulkanTranslation*> xdr_hint_translation_queue_;
-  std::deque<PipelineCreationArguments> xdr_hint_creation_queue_;
+  std::multimap<uint32_t, VulkanShader::VulkanTranslation*> xdr_hint_translation_queue_;
+  std::multimap<uint32_t, PipelineCreationArguments> xdr_hint_creation_queue_;
   // Hinted pipelines a thread is creating right now (under creation_request_lock_).
   std::unordered_set<const void*> xdr_hint_inflight_;
   bool xdr_wait_hint_inflight_ = false;  // processor thread: a draw needs one of them
