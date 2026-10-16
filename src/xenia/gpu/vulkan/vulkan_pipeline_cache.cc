@@ -156,6 +156,11 @@ bool VulkanPipelineCache::Initialize() {
           xe::threading::Thread::Create({}, [this, i]() { CreationThread(i); });
       assert_not_null(creation_thread);
       creation_thread->set_name("Vulkan Pipelines");
+      // XeniaDestiny: with the bounded wait / async shaders the game keeps
+      // running while a backlog is created - the guest's threads must win.
+      if (cvars::vulkan_pipeline_wait_ms >= 0 || cvars::vulkan_async_shaders) {
+        creation_thread->set_priority(xe::threading::ThreadPriority::kBelowNormal);
+      }
       creation_threads_.push_back(std::move(creation_thread));
     }
   }
@@ -2945,7 +2950,9 @@ void VulkanPipelineCache::EndSubmission() {
       uint64_t freq = xe::Clock::QueryHostTickFrequency();
       uint64_t deadline =
           wait_start + freq * uint64_t(cvars::vulkan_pipeline_wait_ms) / 1000;
-      CreateQueuedPipelinesOnProcessorThread(deadline);
+      // No help on this thread: one vkCreateGraphicsPipelines can take ~60 ms
+      // (NVIDIA, FINDINGS X598), which would hold every frame of a backlog
+      // (10 fps entering the Grottos on the laptop, 2026-10-16). Only wait.
       uint64_t now = xe::Clock::QueryHostTickCount();
       bool busy;
       {
