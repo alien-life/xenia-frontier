@@ -279,7 +279,11 @@ void SelfTest() {
       "{{\"xuid\":\"0009F1000000000B\",\"gt\":\"AVeryLongGamertagHere\"}}]}}",
       Config().xuid ? Config().xuid : 0x0009F100000000FFull);
   bool parsed = SetFromJson(json);
-  auto snap = Snapshot();
+  std::vector<Player> snap;  // read directly: Snapshot() would re-read XDR_ROSTER_FILE over the test list
+  {
+    std::lock_guard<std::mutex> lock(S()->mu);
+    snap = S()->players;
+  }
   size_t want = Config().xuid ? 3 : 4;
   check(parsed && snap.size() == want, "players parsed, own xuid dropped");
   bool bob_ok = false, long_ok = false;
@@ -304,12 +308,13 @@ void SelfTest() {
   xe::store_and_swap<uint32_t>(wire + 4, 17);
   check(!ParseInviteWire(wire, 34, &to, &text), "17 targets refused");
   check(!ParseInviteWire(wire, 10, &to, &text), "short wire refused");
-  // the test list must not stay visible to the title: reset to "no roster" unless a real one arrives later
+  // the test list must not stay visible to the title: back to "no roster"; XDR_ROSTER_FILE is read again at the next enumerate
   {
     std::lock_guard<std::mutex> lock(S()->mu);
     S()->have = false;
     S()->players.clear();
     S()->version = 0;
+    S()->file_mtime = -1;
   }
   XELOGI("XDR: roster selftest {} checks {}{}", checks, fails.empty() ? "PASS" : "FAIL: ", fails);
 }
