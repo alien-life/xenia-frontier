@@ -391,7 +391,10 @@ bool TakeInviteFrom(const std::string& path, uint8_t out[0x54]) {
   size_t n = std::fread(buf, 1, sizeof(buf), f);
   std::fclose(f);
   std::string target = path + (n == 0x54 ? ".done" : ".bad");
-  std::rename(path.c_str(), target.c_str());
+  // XeniaDestiny (Windows port): rename does not replace an existing file on Windows, so a second invite in one session
+  // would stay in place and be taken again at every poll; the previous .done / .bad goes first.
+  std::remove(target.c_str());
+  if (std::rename(path.c_str(), target.c_str()) != 0) std::remove(path.c_str());
   if (n != 0x54) {
     XELOGE("XDR: invite file {} has {} bytes (want 84): ignored", path, n);
     return false;
