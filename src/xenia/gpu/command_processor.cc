@@ -236,6 +236,10 @@ void XdrGpuOnSwap() {
           } else if (k == "pgint") {
             g.pg_int_rows = uint32_t(value);
             XELOGI("XDR: gpu ctl pgint {}", g.pg_int_rows);
+          } else if (k == "xferfill") {
+            // XeniaDestiny (E4): transfer half-pixel gap fill, live A/B.
+            g.xfer_fill = uint32_t(value);
+            XELOGI("XDR: gpu ctl xferfill {}", g.xfer_fill);
           } else if (k == "volunscaled") {
             g.vol_unscaled = uint32_t(value);
             XELOGI("XDR: gpu ctl volunscaled {}", g.vol_unscaled);
