@@ -50,6 +50,7 @@
 #include "xenia/base/platform.h"
 #include "xenia/emulator.h"
 #include "xenia/memory.h"
+#include "xenia/kernel/xam/xdr_roster.h"  // XeniaDestiny (PLAN_ROSTER)
 #include "xenia/kernel/xam/xdr_mp.h"
 #include "xenia/cpu/xdr_trace.h"
 #include "xenia/xdr_xcall.h"  // XeniaDestiny: xcall ops 0x40-0x42
@@ -923,6 +924,7 @@ void StartFromEnv(Emulator* emulator) {
   if (const char* st = std::getenv("XDR_PINE_SELFTEST"); st && *st == '1') {
     SelfTest(s);
     xe::kernel::xam::xdr::mp::SelfTest();  // XeniaDestiny: PLAN_MP360 pieces
+    xe::kernel::xam::xdr::roster::SelfTest();  // XeniaDestiny: PLAN_ROSTER X1 / X2
     s->xcall_selftest = std::thread(XcallSelfTest, s);
   }
 }

@@ -33,6 +33,7 @@
 #include "xenia/kernel/kernel_state.h"    // XeniaDestiny: the player's XUID for the notice client
 #include "xenia/kernel/xam/user_profile.h"
 #include "xenia/xdr_notice.h"
+#include "xenia/kernel/xam/xdr_roster.h"  // XeniaDestiny (PLAN_ROSTER)
 #include "xenia/xdr_notice_player.h"  // XeniaDestiny: the player position for the notice channel
 #include "xenia/gpu/command_processor.h"
 #include "xenia/gpu/graphics_system.h"
@@ -154,6 +155,13 @@ EmulatorWindow::EmulatorWindow(Emulator* emulator,
     imgui_drawer_->AddFontsForXdrNotice();
     notice_overlay_ = std::make_unique<NoticeOverlay>(imgui_drawer_.get(), app_context_);
     xdr_notice::SetEmulator(emulator_);  // XeniaDestiny (PT2-A follow-up): "where" / "teleport" requests read the player
+    // XeniaDestiny (PLAN_ROSTER): the kernel's roster takes "roster" / "invite" lines and sends "invite_send" on this link
+    xdr_notice::SetExtraHandler(
+        [](const std::string& type, const std::string& line) {
+          return xe::kernel::xam::xdr::roster::HandleNoticeLine(type, line);
+        },
+        xe::kernel::xam::xdr::roster::Caps());
+    xe::kernel::xam::xdr::roster::SetSender([](const std::string& line) { return xdr_notice::SendLine(line); });
     xdr_notice::Start();
   }
 

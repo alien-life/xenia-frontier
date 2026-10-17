@@ -19,6 +19,8 @@
 #include <thread>
 #include <vector>
 
+#include "xenia/base/byte_order.h"
+#include "xenia/base/memory.h"
 #include "xenia/base/logging.h"
 #include "xenia/kernel/xam/xdr_net.h"
 
@@ -379,7 +381,33 @@ void QosProbe(uint32_t ip, uint64_t xnkid, int probes, QosProbeResult* out) {
 }
 
 // ---- invite ----------------------------------------------------------------
+namespace {
+std::mutex g_offer_mutex;
+bool g_offered = false;
+uint8_t g_offer[0x54];
+}  // namespace
+
+void OfferInvite(const uint8_t bytes[0x54]) {
+  std::lock_guard<std::mutex> lock(g_offer_mutex);
+  std::memcpy(g_offer, bytes, sizeof(g_offer));
+  g_offered = true;
+}
+
+bool HasOfferedInvite() {
+  std::lock_guard<std::mutex> lock(g_offer_mutex);
+  return g_offered;
+}
+
 bool TakeInvite(uint8_t out[0x54]) {
+  {
+    std::lock_guard<std::mutex> lock(g_offer_mutex);
+    if (g_offered) {
+      std::memcpy(out, g_offer, sizeof(g_offer));
+      g_offered = false;
+      XELOGI("XDR: invite taken from the notice link (inviter {:016X})", xe::load_and_swap<uint64_t>(out));
+      return true;
+    }
+  }
   return TakeInviteFrom(Config().invite_file, out);
 }
 
@@ -417,6 +445,17 @@ struct InviteWatcher::Impl {
     std::unique_lock<std::mutex> lock(m);
     while (!stop) {
       std::error_code ec;
+      if (HasOfferedInvite()) {  // PLAN_ROSTER X3: keep announcing until the title takes it
+        lock.unlock();
+        post();
+        lock.lock();
+        cv.wait_for(lock, std::chrono::seconds(1), [this] { return stop; });
+        continue;
+      }
+      if (path.empty()) {
+        cv.wait_for(lock, std::chrono::seconds(1), [this] { return stop; });
+        continue;
+      }
       auto sz = fs::file_size(path, ec);
       if (!ec && sz == 0x54) {
         auto mt = fs::last_write_time(path, ec);

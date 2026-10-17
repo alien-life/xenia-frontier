@@ -63,6 +63,9 @@ void QosProbe(uint32_t ip, uint64_t xnkid, int probes, QosProbeResult* out);
 // XINVITE_INFO, renames the file to <file>.done, returns true once per file.
 bool TakeInvite(uint8_t out[0x54]);
 bool TakeInviteFrom(const std::string& path, uint8_t out[0x54]);
+// PLAN_ROSTER X3: an invite that arrived over the notice link; TakeInvite answers it first (once). A newer offer replaces it.
+void OfferInvite(const uint8_t bytes[0x54]);
+bool HasOfferedInvite();
 
 // G3: "a.b.c.d/n,..." -> (net, mask) pairs in host order; false on a bad item.
 bool ParseCidrs(const std::string& list, std::vector<std::pair<uint32_t, uint32_t>>* out);

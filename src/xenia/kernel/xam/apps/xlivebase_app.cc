@@ -9,12 +9,19 @@
 
 #include "xenia/kernel/xam/apps/xlivebase_app.h"
 
+#include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <cstring>
+#include <vector>
 
 #include "xenia/base/logging.h"
 #include "xenia/base/threading.h"
-#include "xenia/kernel/xam/xdr_mp.h"   // XeniaDestiny
-#include "xenia/kernel/xam/xdr_net.h"  // XeniaDestiny
+#include "xenia/kernel/kernel_state.h"
+#include "xenia/kernel/xam/xdr_mp.h"      // XeniaDestiny
+#include "xenia/kernel/xam/xdr_net.h"     // XeniaDestiny
+#include "xenia/kernel/xam/xdr_roster.h"  // XeniaDestiny (PLAN_ROSTER)
+#include "xenia/kernel/xenumerator.h"
 
 namespace xe {
 namespace kernel {
@@ -23,11 +30,17 @@ namespace apps {
 
 XLiveBaseApp::XLiveBaseApp(KernelState* kernel_state)
     : App(kernel_state, 0xFC) {
-  if (!xdr::Config().invite_file.empty()) {  // XeniaDestiny (PLAN_MP360 G17)
+  // XeniaDestiny (PLAN_MP360 G17): XDR_INVITE_FILE; (PLAN_ROSTER X3): invites over the notice link use the same watcher
+  // (with no file it announces only offered invites).
+  const bool notice_or_roster = std::getenv("XDR_NOTICE") || std::getenv("XDR_ROSTER_FILE");
+  if (!xdr::Config().invite_file.empty() || notice_or_roster) {
     invite_watcher_ = std::make_unique<xdr::mp::InviteWatcher>(
         xdr::Config().invite_file,
         [kernel_state] { kernel_state->BroadcastNotification(0x02000002, 0); });
   }
+  // XeniaDestiny (PLAN_ROSTER X1b / X3): XN_FRIENDS_PRESENCE_CHANGED on a new roster, XN_LIVE_INVITE_ACCEPTED on an offer
+  xdr::roster::SetPosters([kernel_state] { kernel_state->BroadcastNotification(0x04000001, 0); },
+                          [kernel_state] { kernel_state->BroadcastNotification(0x02000002, 0); });
 }
 
 XLiveBaseApp::~XLiveBaseApp() { invite_watcher_.reset(); }
@@ -62,12 +75,60 @@ X_HRESULT XLiveBaseApp::DispatchMessageSync(uint32_t message,
       return 0x80151802;  // ERROR_CONNECTION_INVALID
     }
     case 0x00058020: {
-      // 0x00058004 is called right before this.
-      // We should create a XamEnumerate-able empty list here, but I'm not
-      // sure of the format.
-      // buffer_length seems to be the same ptr sent to 0x00058004.
+      // XeniaDestiny (PLAN_ROSTER X1, NOTES_R1 R1-5): XFriendsCreateEnumerator. buffer_length is a guest table of 16-byte
+      // entries {u32 type, u64 value}; the values (low 32 bits) are guest pointers: +0x08 user, +0x18 start, +0x28 count
+      // (dwords in), +0x38 *pcbBuffer and +0x48 *phEnum (out). Answered from the roster (every console signed in to the
+      // world) when one is known; else as before.
+      if (xdr::roster::Enabled() && buffer_length) {
+        auto* table = memory_->TranslateVirtual(buffer_length);
+        auto val = [&](uint32_t off) { return static_cast<uint32_t>(xe::load_and_swap<uint64_t>(table + off)); };
+        auto in = [&](uint32_t off) -> uint32_t {
+          uint32_t p = val(off);
+          return p ? xe::load_and_swap<uint32_t>(memory_->TranslateVirtual(p)) : 0;
+        };
+        uint32_t user = in(0x08), start = in(0x18), count = in(0x28);
+        uint32_t pcb = val(0x38), ph = val(0x48);
+        uint32_t per = std::max<uint32_t>(1, std::min<uint32_t>(count, xdr::roster::kMaxBuffer / xdr::roster::kFriendSize));
+        auto e = object_ref<XStaticUntypedEnumerator>(
+            new XStaticUntypedEnumerator(kernel_state_, per, xdr::roster::kFriendSize));
+        auto r = e->Initialize(user, 0xFC, 0x58020, 0x58021, 0, 0, nullptr);
+        if (XFAILED(r)) return X_E_FAIL;
+        auto players = xdr::roster::Snapshot();
+        for (size_t i = start; i < players.size() && i < size_t(start) + per; ++i) {
+          xdr::roster::WriteFriend(players[i], e->AppendItem());
+        }
+        if (pcb) xe::store_and_swap<uint32_t>(memory_->TranslateVirtual(pcb), xdr::roster::kFriendSize * per);
+        if (ph) xe::store_and_swap<uint32_t>(memory_->TranslateVirtual(ph), e->handle());
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1) < 20) {
+          XELOGI("XDR: roster friends enumerate user {} start {} count {} -> {} records", user, start, count,
+                 e->item_count());
+        }
+        return X_E_SUCCESS;
+      }
       XELOGD("CXLiveFriends::Enumerate({:08X}, {:08X}) unimplemented",
              buffer_ptr, buffer_length);
+      return X_E_FAIL;
+    }
+    case 0x00050002: {
+      // XeniaDestiny (PLAN_ROSTER X2, NOTES_R1 R1-6 / R1-7): XInviteSend = XMsgStartIORequest(0xFC, 0x50002, ov, buf, 0x28).
+      // buf+0 -> a header (be32 0x583 at +0), the wire at be32(hdr+0x18), its length at be32(hdr+0x1C):
+      // {u32 user, u32 n, n x u64 xuid, u32 cch, cch x UTF-16BE}. Sent to the server as "invite_send".
+      if (buffer_ptr && buffer_length >= 4) {
+        uint32_t hdr = xe::load_and_swap<uint32_t>(buffer);
+        auto* h = hdr ? memory_->TranslateVirtual(hdr) : nullptr;
+        if (h && xe::load_and_swap<uint32_t>(h) == 0x583) {
+          uint32_t wire = xe::load_and_swap<uint32_t>(h + 0x18), len = xe::load_and_swap<uint32_t>(h + 0x1C);
+          std::vector<uint64_t> to;
+          std::u16string text;
+          if (wire && len <= 0x400 &&
+              xdr::roster::ParseInviteWire(memory_->TranslateVirtual(wire), len, &to, &text) &&
+              xdr::roster::SendInvite(to, text)) {
+            return X_E_SUCCESS;
+          }
+        }
+      }
+      XELOGD("XInviteSend({:08X}, {:08X}) not sent", buffer_ptr, buffer_length);
       return X_E_FAIL;
     }
     case 0x00058023: {
@@ -75,7 +136,7 @@ X_HRESULT XLiveBaseApp::DispatchMessageSync(uint32_t message,
       // a guest pointer to a table of 16-byte entries {u32 type, u64 value}; entry 1's
       // value (at +0x18) points at the caller's XINVITE_INFO (0x54 bytes). Answered once
       // from XDR_INVITE_FILE, otherwise as before.
-      if (!xdr::Config().invite_file.empty() && buffer_length) {
+      if ((!xdr::Config().invite_file.empty() || xdr::mp::HasOfferedInvite()) && buffer_length) {
         uint8_t info[0x54];
         auto* table = memory_->TranslateVirtual(buffer_length);
         uint32_t out_ptr = static_cast<uint32_t>(xe::load_and_swap<uint64_t>(table + 0x18));

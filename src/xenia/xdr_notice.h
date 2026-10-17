@@ -81,6 +81,10 @@ bool SnapshotPrompt(Prompt* out);
 // hold completes. false when no link is up (the event is lost; the server re-sends the prompt while the player stays in range).
 bool SendLine(const std::string& line);
 
+// PLAN_ROSTER: lines of a type this client does not handle go to `fn` (the app wires the kernel's roster: "roster", "invite");
+// `caps` are added to the hello. Set before Start(). fn returns true when it consumed the line.
+void SetExtraHandler(std::function<bool(const std::string& type, const std::string& line)> fn, std::vector<std::string> caps);
+
 }  // namespace xdr_notice
 }  // namespace xe
 

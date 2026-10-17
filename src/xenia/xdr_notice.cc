@@ -74,6 +74,9 @@ struct State {
   std::string markers_key;    // the ids and labels of the last set (the log line is written when it changes)
   Prompt prompt;
   std::string prompt_key;     // id, enabled and text of the last prompt (the log line is written when it changes)
+  // XeniaDestiny (PLAN_ROSTER): the app-wired handler for the kernel's line types and its hello caps
+  std::function<bool(const std::string&, const std::string&)> extra_handler;
+  std::vector<std::string> extra_caps;
 };
 
 State* S() {
@@ -565,7 +568,13 @@ void ApplyLine(sock_t fd, const std::string& line) {
     if (applied) NotifyChange();
     return;
   }
-  // "hello" acknowledgements and unknown types are ignored
+  // PLAN_ROSTER: the kernel's roster takes "roster" / "invite"; "hello" acknowledgements and unknown types are ignored
+  std::function<bool(const std::string&, const std::string&)> extra;
+  {
+    std::lock_guard<std::mutex> lock(S()->mu);
+    extra = S()->extra_handler;
+  }
+  if (extra && !type.empty()) extra(type, line);
 }
 
 // Connects to host:port (IPv4 / name). Returns kBadSock on failure.
@@ -669,8 +678,14 @@ void ClientLoop() {
     if (failed_before) Log(fmt::format("connect {}:{} reached again", S()->host, S()->port));
     failed_before = false;
     backoff = 0.5;
+    std::string extra_caps;
+    {
+      std::lock_guard<std::mutex> lock(S()->mu);
+      for (const auto& c : S()->extra_caps) extra_caps += ",\"" + c + "\"";
+    }
     std::string hello = fmt::format(
-        "{{\"hello\":{{\"player\":\"{:016X}\",\"app\":\"xenia\",\"v\":2,\"caps\":[\"markers\",\"prompt\",\"ghost_light\"]}}}}\n", player);
+        "{{\"hello\":{{\"player\":\"{:016X}\",\"app\":\"xenia\",\"v\":2,\"caps\":[\"markers\",\"prompt\",\"ghost_light\"{}]}}}}\n", player,
+        extra_caps);
     if (SendAll(fd, hello)) {
       Log(fmt::format("connected to {}:{}, hello player={:016X}", S()->host, S()->port, player));
       {
@@ -759,6 +774,12 @@ void Stop() {
 }
 
 void SetPlayer(uint64_t xuid) { S()->player.store(xuid); }
+
+void SetExtraHandler(std::function<bool(const std::string& type, const std::string& line)> fn, std::vector<std::string> caps) {
+  std::lock_guard<std::mutex> lock(S()->mu);
+  S()->extra_handler = std::move(fn);
+  S()->extra_caps = std::move(caps);
+}
 
 void SetOnChange(std::function<void()> fn) {
   std::lock_guard<std::mutex> lock(S()->mu);
