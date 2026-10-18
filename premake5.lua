@@ -117,8 +117,11 @@ end
 filter({"platforms:Linux", "kind:*App"})
   linkgroups("On")
   -- XeniaDestiny: the C++ runtime linked in, so the release xenia does not
-  -- depend on the system's libstdc++ version.
-  linkoptions({"-static-libstdc++", "-static-libgcc"})
+  -- depend on the system's libstdc++ version. NOT -static-libgcc: glibc's
+  -- pthread_exit unwinds with the system's libgcc_s.so.1, which then reached
+  -- a static copy of _Unwind_SetGR through our personality routine and
+  -- aborted at the first guest thread exit (2026-10-18, alpha.3).
+  linkoptions({"-static-libstdc++"})
 
 filter({"platforms:Linux", "language:C++", "toolset:gcc"})
   disablewarnings({
