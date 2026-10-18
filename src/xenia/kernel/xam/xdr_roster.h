@@ -62,6 +62,22 @@ bool ParseInviteWire(const uint8_t* wire, uint32_t len, std::vector<uint64_t>* t
 // Sends invite_send for these targets (the link, else XDR_INVITE_OUTBOX). True when it left this process.
 bool SendInvite(const std::vector<uint64_t>& to, const std::u16string& text);
 
+// X4 (NOTES_R3 R3-12): XUserFindUsers. The title's wrapper 0x82C77400 sends XMsgInProcessCall(0xFC, 0x58017) first (a
+// pre-check, answered with success) and then XMsgStartIORequest(0xFC, 0x5000E, ov, buf, 0x28): buf+0 -> a request header
+// {u32 0xA03, ..., +0x18 wire ptr, +0x1C wire length, +0x2C results ptr, +0x30 cbResults}; the wire is little-endian with
+// the user count at +0x28 and count x {u64 xuid (LE), char gamertag[16]} from +0x2C. The answer is the native
+// FIND_USERS_RESPONSE in the results buffer: {u32 count, u32 ptr -> results+8, count x {u64 xuid (BE), char gamertag[16]}}.
+constexpr uint32_t kFindUsersRequestId = 0xA03;
+constexpr uint32_t kFindUserInfoSize = 0x18;
+// The XUIDs asked for (at most 100). false when malformed.
+bool ParseFindUsersWire(const uint8_t* wire, uint32_t len, std::vector<uint64_t>* xuids);
+// The gamertag of a listed player ("" when not listed).
+std::string GamertagOf(uint64_t xuid);
+// Writes the response for the players name_of() knows (others are left out, as Live does for unknown XUIDs) into
+// results[cb] at guest address results_guest. Returns the number of users written, or -1 when cb is too small.
+int WriteFindUsersResponse(const std::vector<uint64_t>& xuids, const std::function<std::string(uint64_t)>& name_of,
+                           uint32_t results_guest, uint8_t* results, uint32_t cb);
+
 // Logs "XDR: roster selftest N checks PASS|FAIL" (XDR_PINE_SELFTEST=1 runs it at boot).
 void SelfTest();
 

@@ -20,6 +20,7 @@
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/xam/xdr_mp.h"      // XeniaDestiny
 #include "xenia/kernel/xam/xdr_net.h"     // XeniaDestiny
+#include "xenia/kernel/xam/user_profile.h"  // XeniaDestiny (NOTES_R3: own gamertag for XUserFindUsers)
 #include "xenia/kernel/xam/xdr_roster.h"  // XeniaDestiny (PLAN_ROSTER)
 #include "xenia/kernel/xenumerator.h"
 
@@ -130,6 +131,41 @@ X_HRESULT XLiveBaseApp::DispatchMessageSync(uint32_t message,
       }
       XELOGD("XInviteSend({:08X}, {:08X}) not sent", buffer_ptr, buffer_length);
       return X_E_FAIL;
+    }
+    case 0x00058017: {
+      // XeniaDestiny (NOTES_R3 R3-12): the pre-check XUserFindUsers (0x82C77400) makes before its 0x5000E request; a1 ->
+      // {u32 0, u32 count*0x18+0xC}. With the roster: success (the title then sends 0x5000E); without: as before.
+      if (xdr::roster::Enabled()) return X_E_SUCCESS;
+      break;
+    }
+    case 0x0005000E: {
+      // XeniaDestiny (NOTES_R3 R3-12): XUserFindUsers = XMsgStartIORequest(0xFC, 0x5000E, ov, buf, 0x28). buf+0 -> header
+      // {u32 0xA03, ..., +0x18 wire, +0x1C wire length, +0x2C results, +0x30 cbResults}; the LE wire lists the XUIDs. Each
+      // XUID is answered with its gamertag from the roster (the console's own from its profile); the title's gamertag check
+      // (0x831E1EC0) reads results {count, ptr, {u64 xuid, char[16]}}. Without the roster: as before.
+      if (!xdr::roster::Enabled() || !buffer_ptr || buffer_length < 4) break;
+      uint32_t hdr = xe::load_and_swap<uint32_t>(buffer);
+      auto* h = hdr ? memory_->TranslateVirtual(hdr) : nullptr;
+      if (!h || xe::load_and_swap<uint32_t>(h) != xdr::roster::kFindUsersRequestId) break;
+      uint32_t wire = xe::load_and_swap<uint32_t>(h + 0x18), len = xe::load_and_swap<uint32_t>(h + 0x1C);
+      uint32_t results = xe::load_and_swap<uint32_t>(h + 0x2C), cb = xe::load_and_swap<uint32_t>(h + 0x30);
+      std::vector<uint64_t> xuids;
+      if (!wire || !results || len > 0x1000 || cb > 0x1000 ||
+          !xdr::roster::ParseFindUsersWire(memory_->TranslateVirtual(wire), len, &xuids)) {
+        break;
+      }
+      const auto& profile = kernel_state_->user_profile();
+      const uint64_t own = xdr::Config().xuid ? xdr::Config().xuid : (profile ? profile->xuid() : 0);
+      const std::string own_name = profile ? profile->name() : std::string();
+      int n = xdr::roster::WriteFindUsersResponse(
+          xuids,
+          [&](uint64_t x) { return (own && x == own) ? own_name : xdr::roster::GamertagOf(x); },
+          results, memory_->TranslateVirtual(results), cb);
+      static std::atomic<int> logged{0};
+      if (logged.fetch_add(1) < 20) {
+        XELOGI("XDR: roster find_users asked {} first {:016X} -> {} answered (cb {})", xuids.size(), xuids[0], n, cb);
+      }
+      return n >= 0 ? X_E_SUCCESS : X_E_FAIL;
     }
     case 0x00058023: {
       // XeniaDestiny (PLAN_MP360 G8 / G14, NOTES_W7 W7-1): XInviteGetAcceptedInfo. arg2 is
