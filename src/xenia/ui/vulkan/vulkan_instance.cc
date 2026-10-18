@@ -554,25 +554,38 @@ VulkanInstance::~VulkanInstance() {
 void VulkanInstance::EnumeratePhysicalDevices(
     std::vector<VkPhysicalDevice>& physical_devices_out) const {
   physical_devices_out.clear();
+  uint32_t physical_device_count = 0;
+  const VkResult get_physical_device_count_result =
+      functions_.vkEnumeratePhysicalDevices(instance_, &physical_device_count,
+                                            nullptr);
+  if ((get_physical_device_count_result != VK_SUCCESS &&
+       get_physical_device_count_result != VK_INCOMPLETE) ||
+      !physical_device_count) {
+    return;
+  }
+  // XeniaDestiny: room for more devices than the count said, growing on
+  // VK_INCOMPLETE instead of asking for the count again. The Vulkan loader
+  // 1.4.341 on a Windows 11 hybrid laptop with the power-saving GPU preference
+  // counts 1 device, then has 2 to write ("Trimming device count from 2 to
+  // 1") on every call, so re-counting looped forever and Xenia hung at
+  // startup; with NVIDIA's Optimus layer active, the second count was 0 and
+  // Xenia found no device at all.
+  uint32_t capacity = physical_device_count + 16;
   while (true) {
-    uint32_t physical_device_count = 0;
-    const VkResult get_physical_device_count_result =
-        functions_.vkEnumeratePhysicalDevices(instance_, &physical_device_count,
-                                              nullptr);
-    if ((get_physical_device_count_result != VK_SUCCESS &&
-         get_physical_device_count_result != VK_INCOMPLETE) ||
-        !physical_device_count) {
-      return;
-    }
-    physical_devices_out.resize(physical_device_count);
+    physical_devices_out.resize(capacity);
+    uint32_t written = capacity;
     const VkResult get_physical_devices_result =
-        functions_.vkEnumeratePhysicalDevices(instance_, &physical_device_count,
+        functions_.vkEnumeratePhysicalDevices(instance_, &written,
                                               physical_devices_out.data());
-    if (get_physical_devices_result == VK_INCOMPLETE) {
+    if (get_physical_devices_result == VK_INCOMPLETE && capacity < 1024) {
+      capacity *= 2;
       continue;
     }
     physical_devices_out.resize(
-        get_physical_devices_result == VK_SUCCESS ? physical_device_count : 0);
+        get_physical_devices_result == VK_SUCCESS ||
+                get_physical_devices_result == VK_INCOMPLETE
+            ? written
+            : 0);
     return;
   }
 }
