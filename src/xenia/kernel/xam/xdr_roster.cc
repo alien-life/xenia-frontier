@@ -195,6 +195,42 @@ bool ParseInviteWire(const uint8_t* wire, uint32_t len, std::vector<uint64_t>* t
   return true;
 }
 
+bool ParseFindUsersWire(const uint8_t* wire, uint32_t len, std::vector<uint64_t>* xuids) {
+  // XeniaDestiny (NOTES_R3 R3-12): little-endian wire, count at +0x28, users (0x18 each) from +0x2C
+  if (!wire || len < 0x2C) return false;
+  uint32_t n = xe::load<uint32_t>(wire + 0x28);
+  if (n < 1 || n > 100 || 0x2Cull + uint64_t(n) * kFindUserInfoSize > len) return false;
+  xuids->clear();
+  for (uint32_t i = 0; i < n; ++i) xuids->push_back(xe::load<uint64_t>(wire + 0x2C + kFindUserInfoSize * i));
+  return true;
+}
+
+std::string GamertagOf(uint64_t xuid) {
+  for (const auto& p : Snapshot()) {
+    if (p.xuid == xuid) return p.gamertag;
+  }
+  return std::string();
+}
+
+int WriteFindUsersResponse(const std::vector<uint64_t>& xuids, const std::function<std::string(uint64_t)>& name_of,
+                           uint32_t results_guest, uint8_t* results, uint32_t cb) {
+  std::vector<std::pair<uint64_t, std::string>> found;
+  for (uint64_t x : xuids) {
+    std::string gt = name_of ? name_of(x) : std::string();
+    if (!gt.empty()) found.emplace_back(x, gt.substr(0, 15));
+  }
+  if (!results || cb < 8 + kFindUserInfoSize * found.size()) return -1;
+  std::memset(results, 0, 8 + kFindUserInfoSize * found.size());
+  xe::store_and_swap<uint32_t>(results + 0, uint32_t(found.size()));
+  xe::store_and_swap<uint32_t>(results + 4, found.empty() ? 0 : results_guest + 8);
+  for (size_t i = 0; i < found.size(); ++i) {
+    uint8_t* e = results + 8 + kFindUserInfoSize * i;
+    xe::store_and_swap<uint64_t>(e, found[i].first);
+    std::memcpy(e + 8, found[i].second.data(), found[i].second.size());
+  }
+  return int(found.size());
+}
+
 bool SendInvite(const std::vector<uint64_t>& to, const std::u16string& text) {
   std::string list;
   for (uint64_t x : to) list += (list.empty() ? "\"" : ",\"") + HexXuid(x) + "\"";
@@ -308,6 +344,30 @@ void SelfTest() {
   xe::store_and_swap<uint32_t>(wire + 4, 17);
   check(!ParseInviteWire(wire, 34, &to, &text), "17 targets refused");
   check(!ParseInviteWire(wire, 10, &to, &text), "short wire refused");
+  // X4: the XUserFindUsers wire (R3-12: LE, count at +0x28, 0x18-byte users from +0x2C) and the response layout
+  {
+    uint8_t fw[0x2C + 2 * kFindUserInfoSize] = {};
+    xe::store<uint32_t>(fw + 0x00, 0x429);
+    xe::store<uint32_t>(fw + 0x28, 2);
+    xe::store<uint64_t>(fw + 0x2C, 0x0009F1000000000Aull);                      // Bob (listed)
+    xe::store<uint64_t>(fw + 0x2C + kFindUserInfoSize, 0x0009F100000000EEull);  // not listed
+    std::vector<uint64_t> asked;
+    bool fparsed = ParseFindUsersWire(fw, sizeof(fw), &asked);
+    check(fparsed && asked.size() == 2 && asked[0] == 0x0009F1000000000Aull && asked[1] == 0x0009F100000000EEull,
+          "find-users wire parsed");
+    auto name_of = [&snap](uint64_t x) {
+      for (const auto& q : snap) if (q.xuid == x) return q.gamertag;
+      return std::string();
+    };
+    uint8_t res[8 + 2 * kFindUserInfoSize];
+    int got = WriteFindUsersResponse(asked, name_of, 0x40001000, res, sizeof(res));
+    check(got == 1 && xe::load_and_swap<uint32_t>(res) == 1 && xe::load_and_swap<uint32_t>(res + 4) == 0x40001008 &&
+              xe::load_and_swap<uint64_t>(res + 8) == 0x0009F1000000000Aull && std::memcmp(res + 0x10, "Bob\0", 4) == 0,
+          "find-users response: count, pointer, BE xuid, gamertag; unknown XUID left out");
+    check(WriteFindUsersResponse(asked, name_of, 0x40001000, res, 8) == -1, "find-users response refused when cb is too small");
+    xe::store<uint32_t>(fw + 0x28, 3);
+    check(!ParseFindUsersWire(fw, sizeof(fw), &asked), "find-users wire longer than its length refused");
+  }
   // the test list must not stay visible to the title: back to "no roster"; XDR_ROSTER_FILE is read again at the next enumerate
   {
     std::lock_guard<std::mutex> lock(S()->mu);
