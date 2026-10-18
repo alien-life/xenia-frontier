@@ -41,6 +41,8 @@ struct TeleportResult {
 
 // Set once by the emulator window (the notice feature only).
 void SetEmulator(Emulator* emulator);
+// XeniaDestiny (SA2): the emulator SetEmulator stored (nullptr before), for xdr_fireteam.cc.
+Emulator* CurrentEmulator();
 // Reads the local player's position at a safe point (blocks up to ~2 s; the caller is the notice client thread).
 WhereResult Where();
 // Moves the local player to `target`, refused beyond max_m metres. Verifies the position held (a snap-back retries, 3 writes at most).

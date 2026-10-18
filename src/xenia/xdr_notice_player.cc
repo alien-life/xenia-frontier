@@ -320,6 +320,7 @@ std::string RcText(uint32_t rc) {
 }  // namespace
 
 void SetEmulator(Emulator* emulator) { g_emulator.store(emulator); }
+Emulator* CurrentEmulator() { return g_emulator.load(); }  // XeniaDestiny (SA2)
 
 bool PlayerPositionNow(Vec3* out) {
   std::lock_guard<std::mutex> lock(g_last_mu);
