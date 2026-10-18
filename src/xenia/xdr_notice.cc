@@ -22,6 +22,7 @@
 #include "third_party/fmt/include/fmt/format.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/platform.h"
+#include "xenia/xdr_fireteam.h"  // XeniaDestiny (SA2): the "fireteam" op (promote, state, watch)
 #include "xenia/xdr_notice_player.h"  // XeniaDestiny (PT2-A follow-up): "where" and "teleport" requests; PT5-E1b: "ghost_light"
 
 #if XE_PLATFORM_WIN32
@@ -519,6 +520,12 @@ void ApplyLine(sock_t fd, const std::string& line) {
     HandlePlayerRequest(fd, type, m);
     return;
   }
+  if (type == "fireteam") {
+    // XeniaDestiny (SA2): the admin layer's fireteam op; one reply line (the work is at the xcall safe point, xdr_fireteam.cc)
+    const std::string on = Str(m, "on");
+    SendAll(fd, FireteamRequest(Str(m, "op"), Str(m, "xuid"), static_cast<long long>(Num(m, "req", -1)), on != "false" && on != "0"));
+    return;
+  }
   if (type == "markers" || type == "prompt" || type == "prompt_clear" || type == "ghost_light") {
     // PT5-E1b: the messages with nested values (arrays of objects); one full parse
     JVal root;
@@ -641,6 +648,8 @@ void ReadLoop(sock_t fd) {
 #endif
       return;
     }
+    // XeniaDestiny (SA2): only after the server asked for fireteam events (one relaxed load otherwise)
+    if (FireteamWatching()) FireteamTick([fd](const std::string& l) { return SendAll(fd, l); });
     if (r == 0) continue;
     auto n = recv(fd, chunk, sizeof(chunk), 0);
     if (n <= 0) return;
@@ -684,7 +693,7 @@ void ClientLoop() {
       for (const auto& c : S()->extra_caps) extra_caps += ",\"" + c + "\"";
     }
     std::string hello = fmt::format(
-        "{{\"hello\":{{\"player\":\"{:016X}\",\"app\":\"xenia\",\"v\":2,\"caps\":[\"markers\",\"prompt\",\"ghost_light\"{}]}}}}\n", player,
+        "{{\"hello\":{{\"player\":\"{:016X}\",\"app\":\"xenia\",\"v\":2,\"caps\":[\"markers\",\"prompt\",\"ghost_light\",\"fireteam\"{}]}}}}\n", player,
         extra_caps);
     if (SendAll(fd, hello)) {
       Log(fmt::format("connected to {}:{}, hello player={:016X}", S()->host, S()->port, player));
@@ -716,6 +725,7 @@ void ClientLoop() {
       S()->markers.clear();
       S()->markers_until = 0;
     }
+    FireteamReset();  // XeniaDestiny (SA2): fireteam events stop with the link
     if (!S()->stop.load()) Log("link closed");
     if (was_visible || had_prompt) NotifyChange();
   }

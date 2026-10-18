@@ -91,6 +91,7 @@ struct Mgr {
 
 Mgr* g_mgr = nullptr;
 thread_local bool tl_in_xcall = false;
+thread_local bool tl_in_work = false;  // XeniaDestiny (SA2): inside a SubmitWork item (CallHere is allowed)
 
 bool AllowedByFile(Mgr* m, uint32_t target) {
   for (uint32_t f : kSelfTestFns) {
@@ -161,7 +162,9 @@ bool IsSafeThread(Mgr* m, kernel::XThread* thread) {
 void RunOne(Mgr* m, Entry* e, kernel::XThread* thread) {
   if (e->work) {
     auto t0 = Clock::now();
+    tl_in_work = true;
     e->work();
+    tl_in_work = false;
     e->res.rc = kRcOk;
     e->res.exec_us = uint32_t(std::chrono::duration_cast<std::chrono::microseconds>(
                                   Clock::now() - t0)
@@ -475,6 +478,34 @@ void SubmitWork(std::function<void()> work, uint32_t timeout_ms, CallResult* out
   e->req.target = 0;
   e->work = std::move(work);
   RunQueued(m, e, timeout_ms, out);
+}
+
+// XeniaDestiny (SA2): see xdr_xcall.h.
+bool CallHere(uint32_t target, const uint64_t* args, int nargs, uint64_t* r3) {
+  Mgr* m = g_mgr;
+  if (!m || !tl_in_work || tl_in_xcall || nargs < 0 || nargs > 8 || (target & 3) || target < kCodeLo || target >= kCodeHi) {
+    return false;
+  }
+  cpu::ThreadState* ts = cpu::ThreadState::Get();
+  if (!ts) return false;
+  cpu::ppc::PPCContext* ctx = ts->context();
+  auto saved = std::make_unique<cpu::ppc::PPCContext>();
+  std::memcpy(saved.get(), ctx, sizeof(cpu::ppc::PPCContext));
+  for (int i = 0; i < nargs; ++i) {
+    ctx->r[3 + i] = args[i];
+  }
+  ctx->r[1] = (saved->r[1] - kRedZone) & ~uint64_t(0xF);
+  bool ran = false;
+  tl_in_xcall = true;
+  try {
+    ran = m->emulator->kernel_state()->processor()->Execute(ts, target);
+  } catch (...) {
+    ran = false;
+  }
+  tl_in_xcall = false;
+  if (r3) *r3 = ctx->r[3];
+  std::memcpy(ctx, saved.get(), sizeof(cpu::ppc::PPCContext));
+  return ran;
 }
 
 void GetScratch(uint32_t* rc, uint32_t* base, uint32_t* size) {

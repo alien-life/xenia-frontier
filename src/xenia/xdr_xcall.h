@@ -66,6 +66,10 @@ struct CallResult {
 void Submit(const CallRequest& req, CallResult* out);
 // XDR_SAFEWRITE: runs `work` on the safe-point thread at a safe point (shares the call queue).
 void SubmitWork(std::function<void()> work, uint32_t timeout_ms, CallResult* out);
+// XeniaDestiny (SA2): a guest call made from INSIDE a SubmitWork work item (so on the safe-point thread, at the safe point): r3..r3+n-1
+// = args (n <= 8), the same context save / Execute / restore as a queued call. -> false when not called from a work item or the
+// target did not run; *r3 = the guest's r3. For host code that needs a title function between its own reads (xdr_fireteam.cc).
+bool CallHere(uint32_t target, const uint64_t* args, int nargs, uint64_t* r3);
 // 0x41: rc, base, size.
 void GetScratch(uint32_t* rc, uint32_t* base, uint32_t* size);
 // 0x42: rc, safe_point_hits, safe_point_thread, calls_done, last_rc, queue_len.
