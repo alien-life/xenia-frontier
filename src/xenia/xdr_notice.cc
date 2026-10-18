@@ -523,7 +523,9 @@ void ApplyLine(sock_t fd, const std::string& line) {
   if (type == "fireteam") {
     // XeniaDestiny (SA2): the admin layer's fireteam op; one reply line (the work is at the xcall safe point, xdr_fireteam.cc)
     const std::string on = Str(m, "on");
-    SendAll(fd, FireteamRequest(Str(m, "op"), Str(m, "xuid"), static_cast<long long>(Num(m, "req", -1)), on != "false" && on != "0"));
+    std::string reply = FireteamRequest(Str(m, "op"), Str(m, "xuid"), static_cast<long long>(Num(m, "req", -1)), on != "false" && on != "0");
+    const bool sent = SendAll(fd, reply);
+    Log(fmt::format("fireteam reply sent={} {}", sent ? "true" : "false", reply.substr(0, reply.size() - 1)));  // capped (kLogCap)
     return;
   }
   if (type == "markers" || type == "prompt" || type == "prompt_clear" || type == "ghost_light") {
