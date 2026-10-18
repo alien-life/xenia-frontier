@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
 
 #include "config.h"
 #include "third_party/fmt/include/fmt/format.h"
@@ -51,6 +52,7 @@
 #include "xenia/vfs/devices/stfs_container_device.h"
 #include "xenia/vfs/virtual_file_system.h"
 #include "xenia/xdr_pine.h"  // XeniaDestiny: PINE memory server
+#include "xenia/xdr_xcall.h"  // XeniaDestiny: xcall for the notice client without PINE
 
 #if XE_ARCH_AMD64
 #include "xenia/cpu/backend/x64/x64_backend.h"
@@ -169,6 +171,16 @@ X_STATUS Emulator::Setup(
   }
   // XeniaDestiny: PINE memory server (XDR_PINE_SOCK; XDR_PINE_SELFTEST=1).
   xdr_pine::StartFromEnv(this);
+  // XeniaDestiny (2026-10-18): the notice client's requests ("where",
+  // "teleport", "ghost_light": the beacon prompts, the Ghost light, the
+  // instance placements) run at the xcall safe point, and xcall started only
+  // with PINE, which the release launcher never opens and Windows does not
+  // have: every request failed with "xcall is off". With XDR_NOTICE set it
+  // runs for those requests alone - no socket, so nothing outside this
+  // process can queue a call. XDR_XCALL=0 still turns it off.
+  if (const char* notice = std::getenv("XDR_NOTICE"); notice && *notice) {
+    xdr_xcall::Enable(this);
+  }
 
   // Shared export resolver used to attach and query for HLE exports.
   export_resolver_ = std::make_unique<xe::cpu::ExportResolver>();
