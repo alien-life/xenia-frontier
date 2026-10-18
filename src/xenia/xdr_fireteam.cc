@@ -30,7 +30,7 @@ constexpr uint32_t kSessionSlotStride = 0x11B08u;  // per session index (0x824C6
 constexpr uint32_t kSessionStride = 0x8D80u;       // double buffer inside a slot
 constexpr uint32_t kOffUpdate = 0x18, kOffLeader = 0x1C, kOffHost = 0x20, kOffLocal = 0x5D14, kOffState = 0x7FA0;
 constexpr uint32_t kOffPlayerMask = 0x1D04, kOffPlayers = 0x1D08, kPlayerSize = 0xE0, kPlayerMax = 20;
-constexpr uint32_t kPlayerXuid = 0x4, kPlayerPeer = 0xC;
+constexpr uint32_t kPlayerXuid = 0x48, kPlayerPeer = 0xC;  // live sa2b: +0x48 = the XUID; +4 is another per-player id
 constexpr uint32_t kDelegateLeadership = 0x82BACE88u;  // (session index, player index) -> 1 sent / applied
 constexpr uint32_t kSafeTimeoutMs = 2000;
 constexpr int kLogCap = 60;
