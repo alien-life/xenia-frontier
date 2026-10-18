@@ -107,8 +107,18 @@ filter("platforms:Linux")
     "rt",
   })
 
+-- XeniaDestiny (2026-10-18): the static SDL2 of XDR_SDL2_PREFIX (see
+-- third_party/SDL2.lua) is found before the system's libSDL2.so.
+if os.getenv("XDR_SDL2_PREFIX") and os.getenv("XDR_SDL2_PREFIX") ~= "" then
+  filter("platforms:Linux")
+    libdirs({os.getenv("XDR_SDL2_PREFIX") .. "/lib"})
+end
+
 filter({"platforms:Linux", "kind:*App"})
   linkgroups("On")
+  -- XeniaDestiny: the C++ runtime linked in, so the release xenia does not
+  -- depend on the system's libstdc++ version.
+  linkoptions({"-static-libstdc++", "-static-libgcc"})
 
 filter({"platforms:Linux", "language:C++", "toolset:gcc"})
   disablewarnings({

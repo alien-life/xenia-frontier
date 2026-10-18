@@ -11,7 +11,16 @@ if os.istarget("windows") then
   include("SDL2-static.lua")
 else
   -- use system libraries
-  local result, code, what = os.outputof("sdl2-config --cflags")
+  -- XeniaDestiny (2026-10-18): XDR_SDL2_PREFIX = a static SDL2 built from
+  -- third_party/SDL2 (XeniaDestiny tools/build_sdl2_static.sh: no libSDL2.so,
+  -- the video / audio backends loaded at run time): its headers here, its
+  -- lib/ in premake5.lua, so the release xenia needs no system SDL2.
+  local sdl2_config = "sdl2-config"
+  local sdl2_prefix = os.getenv("XDR_SDL2_PREFIX")
+  if sdl2_prefix and sdl2_prefix ~= "" then
+    sdl2_config = sdl2_prefix .. "/bin/sdl2-config"
+  end
+  local result, code, what = os.outputof(sdl2_config .. " --cflags")
   if result then
     for inc in string.gmatch(result, "-I([%S]+)") do
       table.insert(sdl2_sys_includedirs, inc)
