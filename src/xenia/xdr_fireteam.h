@@ -11,7 +11,8 @@
  * The title's facts (360 build 41375, NOTES_SA2): the fireteam is network session 0 (manager *0x8353A740, slot +8 + 0x11B08 * i,
  * session = slot + 8 + 0x8D80 * *(slot)); its membership is at session+0x10: +0x18 update number (-1 = none), +0x1C the LEADER's peer,
  * +0x20 the host's peer, +0x5D14 the local peer, +0x7FA0 the session state (4-9 established), +0x1D04 the player mask, players at
- * +0x1D08 (0xE0 each, 20 at most: +4 u64 XUID, +0xC peer). The roster's Promote to Leader (action 3, 0x82B74400) ends in
+ * +0x1D08 (0xE0 each, 20 at most: +0x48 u64 XUID, +0xC peer, +0x20 the gamertag in UTF-16; +4 is a
+ * per-player id that is NOT the XUID - live set sa2b). The roster's Promote to Leader (action 3, 0x82B74400) ends in
  * 0x82BACE88(session 0, player index) = network_session_delegate_leadership, which refuses unless this console is the leader. A
  * console that is not the leader cannot claim it: the host accepts a delegate-leadership message only from the current leader's
  * channel (0x82C1C818).
