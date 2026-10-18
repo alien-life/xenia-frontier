@@ -9,6 +9,7 @@
 
 #include "xenia/ui/vulkan/vulkan_provider.h"
 
+#include <algorithm>
 #include <vector>
 
 #include "xenia/base/cvar.h"
@@ -76,7 +77,32 @@ std::unique_ptr<VulkanProvider> VulkanProvider::Create(
   }
 
   if (!provider->vulkan_device_) {
-    for (const VkPhysicalDevice physical_device : physical_devices) {
+    // XeniaDestiny: without a chosen device, dedicated GPUs are tried before
+    // integrated ones. On a laptop with both, the loader's order is not
+    // reliable (2026-10-18: Windows 11 listed an AMD Radeon iGPU with a 2021
+    // driver before the RTX 3070 despite the per-app high-performance
+    // preference, and Xenia crashed in amdvlk64.dll creating pipelines).
+    auto device_type_rank = [&ifn](VkPhysicalDevice physical_device) {
+      VkPhysicalDeviceProperties properties;
+      ifn.vkGetPhysicalDeviceProperties(physical_device, &properties);
+      switch (properties.deviceType) {
+        case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:
+          return 0;
+        case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU:
+          return 1;
+        case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:
+          return 2;
+        default:
+          return 3;
+      }
+    };
+    std::vector<VkPhysicalDevice> physical_devices_by_type(physical_devices);
+    std::stable_sort(
+        physical_devices_by_type.begin(), physical_devices_by_type.end(),
+        [&device_type_rank](VkPhysicalDevice a, VkPhysicalDevice b) {
+          return device_type_rank(a) < device_type_rank(b);
+        });
+    for (const VkPhysicalDevice physical_device : physical_devices_by_type) {
       provider->vulkan_device_ = VulkanDevice::CreateIfSupported(
           provider->vulkan_instance_.get(), physical_device, with_gpu_emulation,
           with_presentation);

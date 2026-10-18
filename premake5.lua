@@ -156,6 +156,9 @@ filter("platforms:Android-*")
 filter("platforms:Windows")
   system("windows")
   toolset("msc")
+  -- XeniaDestiny: the C/C++ runtime linked in (/MT), so xenia.exe runs on a
+  -- PC without the Visual C++ Redistributable (msvcp140 / vcruntime140).
+  staticruntime("On")
   buildoptions({
     "/utf-8",   -- 'build correctly on systems with non-Latin codepages'.
     -- Mark warnings as severe
