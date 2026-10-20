@@ -17,7 +17,26 @@
 #include "xenia/ui/windowed_app.h"
 #include "xenia/ui/windowed_app_context_gtk.h"
 
+// XeniaDestiny: for XInitThreads (included last so Xlib's macros such as None
+// and Bool do not reach the Xenia headers above).
+#include <X11/Xlib.h>
+
 extern "C" int main(int argc_pre_gtk, char** argv_pre_gtk) {
+  // XeniaDestiny: make Xlib thread-safe before anything opens a display. The
+  // Vulkan presenter's surface is VK_KHR_xcb_surface on GDK's own connection
+  // (XGetXCBConnection of GDK's Display, window_gtk.cc), and the swapchain is
+  // acquired and presented from the guest output thread (and Mesa's X11 WSI
+  // threads) while GTK / cairo issue Xlib requests on the UI thread. libX11
+  // shares the socket with xcb through xcb_take_socket; without XInitThreads
+  // the callback that hands the socket back runs on the presenting thread
+  // with no Display lock, so the request stream and the XID allocator get
+  // corrupted: GDK aborts with BadIDChoice (CreatePixmap) or RenderBadPicture.
+  // libX11 1.8+ (Ubuntu 24.04) does this itself at load; 1.7 (Ubuntu 22.04)
+  // does not. Must be the first Xlib call of the process.
+  if (!XInitThreads()) {
+    std::fputs("XInitThreads failed; X11 calls are not thread-safe\n", stderr);
+  }
+
   // Before touching anything GTK+, make sure that when running on Wayland,
   // we'll still get an X11 (Xwayland) window
   setenv("GDK_BACKEND", "x11", 1);
