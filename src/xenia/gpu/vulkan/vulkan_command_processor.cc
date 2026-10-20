@@ -748,8 +748,12 @@ bool VulkanCommandProcessor::SetupContext() {
       while (draw_resolution_scale_x * draw_resolution_scale_y > 1 &&
              need_mb(draw_resolution_scale_x, draw_resolution_scale_y) >
                  xdr_vram_mb) {
-        // The larger axis first, so 3x3 becomes 2x2 and not 3x2.
-        if (draw_resolution_scale_x >= draw_resolution_scale_y) {
+        // A square scale stays square (3x3 -> 2x2, never 2x3); otherwise the
+        // larger axis first.
+        if (draw_resolution_scale_x == draw_resolution_scale_y) {
+          --draw_resolution_scale_x;
+          --draw_resolution_scale_y;
+        } else if (draw_resolution_scale_x > draw_resolution_scale_y) {
           --draw_resolution_scale_x;
         } else {
           --draw_resolution_scale_y;
