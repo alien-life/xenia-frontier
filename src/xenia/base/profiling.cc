@@ -52,6 +52,15 @@
 DEFINE_bool(profiler_dpi_scaling, false,
             "Apply window DPI scaling to the profiler.", "UI");
 DEFINE_bool(show_profiler, false, "Show profiling UI by default.", "UI");
+// XeniaDestiny (perf, 2026-10-20): Windows builds have the profiler compiled
+// in (XE_OPTION_PROFILING), and Initialize force-enabled its groups, so every
+// SCOPE_profile_cpu_* read the timer and logged on entry and exit: ~5% of the
+// GPU command thread in QueryPerformanceCounter alone on the LAN laptop
+// (research/release/NOTES_WINPERF.md). Linux builds have none of it.
+DEFINE_bool(xdr_profiler, false,
+            "XeniaDestiny: collect profiler timings from startup (Windows "
+            "builds); false = the scopes cost a group mask check only.",
+            "UI");
 
 namespace xe {
 
@@ -74,10 +83,12 @@ bool Profiler::is_visible() { return is_enabled() && MicroProfileIsDrawing(); }
 void Profiler::Initialize() {
   // Custom groups.
   MicroProfileSetEnableAllGroups(false);
-  MicroProfileForceEnableGroup("apu", MicroProfileTokenTypeCpu);
-  MicroProfileForceEnableGroup("cpu", MicroProfileTokenTypeCpu);
-  MicroProfileForceEnableGroup("gpu", MicroProfileTokenTypeCpu);
-  MicroProfileForceEnableGroup("internal", MicroProfileTokenTypeCpu);
+  if (cvars::xdr_profiler || cvars::show_profiler) {  // XeniaDestiny (perf)
+    MicroProfileForceEnableGroup("apu", MicroProfileTokenTypeCpu);
+    MicroProfileForceEnableGroup("cpu", MicroProfileTokenTypeCpu);
+    MicroProfileForceEnableGroup("gpu", MicroProfileTokenTypeCpu);
+    MicroProfileForceEnableGroup("internal", MicroProfileTokenTypeCpu);
+  }
   g_MicroProfile.nGroupMask = g_MicroProfile.nForceGroup;
   g_MicroProfile.nActiveGroup = g_MicroProfile.nActiveGroupWanted =
       g_MicroProfile.nGroupMask;

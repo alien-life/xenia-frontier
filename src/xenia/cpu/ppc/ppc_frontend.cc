@@ -10,12 +10,19 @@
 #include "xenia/cpu/ppc/ppc_frontend.h"
 
 #include "xenia/base/atomic.h"
+#include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/cpu/ppc/ppc_context.h"
 #include "xenia/cpu/ppc/ppc_emit.h"
 #include "xenia/cpu/ppc/ppc_opcode_info.h"
 #include "xenia/cpu/ppc/ppc_translator.h"
 #include "xenia/cpu/processor.h"
+
+// XeniaDestiny (perf, 2026-10-20): see CheckGlobalLock.
+DEFINE_bool(xdr_mfmsr_lockfree, true,
+            "XeniaDestiny: mfmsr reads the calling thread's own global lock "
+            "depth instead of taking the global lock (false = upstream).",
+            "CPU");
 
 namespace xe {
 namespace cpu {
@@ -53,9 +60,25 @@ PPCFrontend::~PPCFrontend() {
 
 Memory* PPCFrontend::memory() const { return processor_->memory(); }
 
+// XeniaDestiny (perf, 2026-10-20): the calling guest thread's own depth of
+// EnterGlobalLock (mtmsr / mtmsrd from r13). It is what CheckGlobalLock read
+// from global_lock_count once it held the lock: no other thread can hold it
+// then, so the count was this thread's depth alone.
+static thread_local int32_t xdr_guest_lock_depth = 0;
+
 // Checks the state of the global lock and sets scratch to the current MSR
 // value.
 void CheckGlobalLock(PPCContext* ppc_context, void* arg0, void* arg1) {
+  // XeniaDestiny (perf): mfmsr reads this thread's depth without taking the
+  // lock. Destiny's job threads run mfmsr constantly; taking the lock for it
+  // made them and the GPU command thread contend for the global lock (on
+  // Windows ~18% of a job thread's time in CheckGlobalLock alone, the GPU
+  // thread spinning on the lock in SharedMemory / TextureCache, 20 fps in the
+  // Cosmodrome patrol; research/release/NOTES_WINPERF.md).
+  if (cvars::xdr_mfmsr_lockfree) {
+    ppc_context->scratch = xdr_guest_lock_depth ? 0 : 0x8000;
+    return;
+  }
   auto global_mutex = reinterpret_cast<std::recursive_mutex*>(arg0);
   auto global_lock_count = reinterpret_cast<int32_t*>(arg1);
   std::lock_guard<std::recursive_mutex> lock(*global_mutex);
@@ -68,12 +91,14 @@ void EnterGlobalLock(PPCContext* ppc_context, void* arg0, void* arg1) {
   auto global_lock_count = reinterpret_cast<int32_t*>(arg1);
   global_mutex->lock();
   xe::atomic_inc(global_lock_count);
+  ++xdr_guest_lock_depth;  // XeniaDestiny (perf)
 }
 
 // Leaves the global lock. Safe to recursion.
 void LeaveGlobalLock(PPCContext* ppc_context, void* arg0, void* arg1) {
   auto global_mutex = reinterpret_cast<std::recursive_mutex*>(arg0);
   auto global_lock_count = reinterpret_cast<int32_t*>(arg1);
+  --xdr_guest_lock_depth;  // XeniaDestiny (perf)
   auto new_lock_count = xe::atomic_dec(global_lock_count);
   assert_true(new_lock_count >= 0);
   global_mutex->unlock();
