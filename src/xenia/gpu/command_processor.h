@@ -99,6 +99,15 @@ struct XdrGpuState {
   // XeniaDestiny: ctl xferskip=<mask> - skip render target ownership transfers
   // whose TransferMode index bit is set (diagnostic bisection, scaled only).
   uint32_t xfer_skip_mask = 0;
+  // XeniaDestiny (E4, NOTES_E4.md): ctl xferfill=<0|1> (default 1; 0 =
+  // upstream). With draw resolution scaling, a render target ownership
+  // transfer between color and depth / stencil (40-sample columns swapped)
+  // reads the source's uncovered half-pixel-offset gap (host column 0 / row 0
+  // of a 1x-MSAA source) from the first covered host pixel instead. Destiny
+  // restores its depth through a color alias of the depth EDRAM (PS
+  // 5A85A043); the swap moved the gap column to guest x = 40, where the water
+  // and cloud passes then failed the depth test: the 1-pixel line at 2x.
+  uint32_t xfer_fill = 1;
   // XeniaDestiny: ctl edramdump=<guest address> - after the next resolve whose
   // written range contains it, the whole host EDRAM buffer (scaled) into
   // <XDR_DUMP_DIR>/edram_<address>.bin (diagnostic, one shot).

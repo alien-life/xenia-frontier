@@ -34,6 +34,10 @@
 #include "xenia/gpu/vulkan/vulkan_command_processor.h"
 #include "xenia/gpu/xenos.h"
 #include "xenia/ui/vulkan/vulkan_util.h"
+#include "xenia/gpu/gpu_flags.h"  // XeniaDestiny (E4): half_pixel_offset
+
+// XeniaDestiny (E4): defined in draw_util.cc (the resolve fill hack).
+DECLARE_bool(resolve_resolution_scale_fill_half_pixel_offset);
 
 DEFINE_string(
     render_target_path_vulkan, "",
@@ -3191,6 +3195,38 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(
       spv::OpUDiv, type_uint, source_tile_index, source_pitch_tiles);
   spv::Id source_tile_index_x = builder.createBinOp(
       spv::OpUMod, type_uint, source_tile_index, source_pitch_tiles);
+  // XeniaDestiny (E4, NOTES_E4.md): with draw resolution scaling and the
+  // half-pixel offset, a fullscreen pass leaves the first scale / 2 host
+  // columns and rows of its target uncovered (the gap the resolve fill hack
+  // hides). Swapping 40-sample columns between color and depth moves that
+  // column to the middle of the destination (guest x = 40 of each row), so read
+  // it from the first surely covered host pixel, as the resolves do (key bit
+  // set only for 1x-MSAA color <-> depth / stencil transfers, scaled, ctl
+  // xferfill).
+  if (key.xdr_half_pixel_fill && source_is_color != dest_is_color) {
+    uint32_t fill_x = draw_resolution_scale_x() >> 1;
+    uint32_t fill_y = draw_resolution_scale_y() >> 1;
+    if (fill_x) {
+      source_tile_pixel_x = builder.createTriOp(
+          spv::OpSelect, type_uint,
+          builder.createBinOp(spv::OpIEqual, type_bool, source_tile_index_x,
+                              builder.makeUintConstant(0)),
+          builder.createBinBuiltinCall(type_uint, ext_inst_glsl_std_450,
+                                       GLSLstd450UMax, source_tile_pixel_x,
+                                       builder.makeUintConstant(fill_x)),
+          source_tile_pixel_x);
+    }
+    if (fill_y) {
+      source_tile_pixel_y = builder.createTriOp(
+          spv::OpSelect, type_uint,
+          builder.createBinOp(spv::OpIEqual, type_bool, source_tile_index_y,
+                              builder.makeUintConstant(0)),
+          builder.createBinBuiltinCall(type_uint, ext_inst_glsl_std_450,
+                                       GLSLstd450UMax, source_tile_pixel_y,
+                                       builder.makeUintConstant(fill_y)),
+          source_tile_pixel_y);
+    }
+  }
   // Finally calculate the source texture coordinates.
   spv::Id source_pixel_x_int = builder.createUnaryOp(
       spv::OpBitcast, type_int,
@@ -5158,6 +5194,14 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
                                                  : TransferMode::kColorToColor;
             }
           }
+          // XeniaDestiny (E4): the half-pixel gap fill of color <-> depth /
+          // stencil transfers (ctl xferfill; scaled only, so 1x is unchanged).
+          new_transfer_shader_key.xdr_half_pixel_fill = uint32_t(
+              XdrGpu().xfer_fill && IsDrawResolutionScaled() &&
+              cvars::half_pixel_offset &&
+              cvars::resolve_resolution_scale_fill_half_pixel_offset &&
+              source_rt_key.msaa_samples == xenos::MsaaSamples::k1X &&
+              source_rt_key.is_depth != dest_rt_key.is_depth);
           current_transfer_invocations_.emplace_back(transfer,
                                                      new_transfer_shader_key);
           if (j) {

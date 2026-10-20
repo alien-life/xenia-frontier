@@ -597,6 +597,11 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
       xenos::MsaaSamples host_depth_source_msaa_samples
           : xenos::kMsaaSamplesBits;
       uint32_t source_resource_format : xenos::kRenderTargetFormatBits;
+      // XeniaDestiny (E4): color <-> depth / stencil transfer from a 1x-MSAA
+      // source with draw resolution scaling - the source's first host column /
+      // row, left uncovered by half-pixel-offset fullscreen passes, is read
+      // from the first surely covered one (as the resolve fill hack does).
+      uint32_t xdr_half_pixel_fill : 1;
 
       // Last bits because this affects the pipeline layout - after sorting,
       // only change it as fewer times as possible. Depth buffers have an
