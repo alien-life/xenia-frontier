@@ -43,6 +43,25 @@
 #include "xenia/ui/vulkan/vulkan_presenter.h"
 #include "xenia/ui/vulkan/vulkan_util.h"
 
+// XeniaDestiny (SP2): the draw resolution scale is reduced to what the GPU's
+// video memory holds. Destiny measured on Vulkan (FINDINGS X602 / NOTES_E1):
+// Xenia's own VRAM 2.15 / 5.2 / 9.6 GB at 1x / 2x / 3x, about 0.93 GB per
+// extra unit of scale area. At 3x on an 8 GB card the render targets failed
+// to be created (the 2026-10-20 Windows "4K is broken" report, NOTES_SP2).
+DEFINE_bool(xdr_draw_scale_vram_clamp, true,
+            "XeniaDestiny: reduce draw_resolution_scale_x/y until the estimate "
+            "xdr_draw_scale_vram_base_mb + xdr_draw_scale_vram_per_area_mb * "
+            "(x * y - 1) fits in the largest device-local Vulkan memory heap.",
+            "GPU");
+DEFINE_uint32(xdr_draw_scale_vram_base_mb, 2650,
+              "XeniaDestiny: estimated video memory at draw resolution scale "
+              "1x, including about 500 MB for the desktop and other programs.",
+              "GPU");
+DEFINE_uint32(xdr_draw_scale_vram_per_area_mb, 930,
+              "XeniaDestiny: estimated extra video memory per extra unit of "
+              "draw resolution scale area (2x2 = 3 units, 3x3 = 8 units).",
+              "GPU");
+
 namespace xe {
 namespace gpu {
 namespace vulkan {
@@ -702,10 +721,59 @@ bool VulkanCommandProcessor::SetupContext() {
         "the emulator, reducing to {}x{}",
         draw_resolution_scale_x, draw_resolution_scale_y);
   }
+  // XeniaDestiny (SP2): reduce the scale to what the video memory holds.
+  uint64_t xdr_vram_mb = 0;
+  uint64_t xdr_vram_need_mb = 0;
+  bool xdr_vram_clamped = false;
+  {
+    VkPhysicalDeviceMemoryProperties memory_properties;
+    vulkan_device->vulkan_instance()
+        ->functions()
+        .vkGetPhysicalDeviceMemoryProperties(vulkan_device->physical_device(),
+                                             &memory_properties);
+    for (uint32_t i = 0; i < memory_properties.memoryHeapCount; ++i) {
+      if (memory_properties.memoryHeaps[i].flags &
+          VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+        xdr_vram_mb =
+            std::max(xdr_vram_mb, memory_properties.memoryHeaps[i].size >> 20);
+      }
+    }
+    auto need_mb = [](uint32_t x, uint32_t y) {
+      return uint64_t(cvars::xdr_draw_scale_vram_base_mb) +
+             uint64_t(cvars::xdr_draw_scale_vram_per_area_mb) * (x * y - 1);
+    };
+    xdr_vram_need_mb =
+        need_mb(draw_resolution_scale_x, draw_resolution_scale_y);
+    if (cvars::xdr_draw_scale_vram_clamp && xdr_vram_mb) {
+      while (draw_resolution_scale_x * draw_resolution_scale_y > 1 &&
+             need_mb(draw_resolution_scale_x, draw_resolution_scale_y) >
+                 xdr_vram_mb) {
+        // The larger axis first, so 3x3 becomes 2x2 and not 3x2.
+        if (draw_resolution_scale_x >= draw_resolution_scale_y) {
+          --draw_resolution_scale_x;
+        } else {
+          --draw_resolution_scale_y;
+        }
+        xdr_vram_clamped = true;
+      }
+    }
+  }
+  if (xdr_vram_clamped) {
+    XELOGW(
+        "XDR: draw resolution scale {}x{} needs about {} MB of video memory, "
+        "the GPU has {} MB: reducing to {}x{} (xdr_draw_scale_vram_clamp)",
+        xdr_requested_scale_x, xdr_requested_scale_y, xdr_vram_need_mb,
+        xdr_vram_mb, draw_resolution_scale_x, draw_resolution_scale_y);
+  }
   // XeniaDestiny: one line per run proving the scale used (render presets).
-  XELOGI("XDR: draw resolution scale {}x{} (requested {}x{})",
+  XELOGI("XDR: draw resolution scale {}x{} (requested {}x{}){}",
          draw_resolution_scale_x, draw_resolution_scale_y,
-         xdr_requested_scale_x, xdr_requested_scale_y);
+         xdr_requested_scale_x, xdr_requested_scale_y,
+         xdr_vram_mb
+             ? fmt::format(", video memory {} MB, {}x{} needs about {} MB",
+                           xdr_vram_mb, xdr_requested_scale_x,
+                           xdr_requested_scale_y, xdr_vram_need_mb)
+             : std::string());
 
   render_target_cache_ = std::make_unique<VulkanRenderTargetCache>(
       *register_file_, *memory_, trace_writer_, draw_resolution_scale_x,
