@@ -116,6 +116,7 @@ enum XmmConst {
   XMMQNaN,
   XMMInt127,
   XMM2To32,
+  XMMNegQNaN,  // XeniaDestiny (RB): x86's generated NaN, 0xFFC00000
 };
 
 // Unfortunately due to the design of xbyak we have to pass this to the ctor.

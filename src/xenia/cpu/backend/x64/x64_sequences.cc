@@ -29,6 +29,7 @@
 
 #include "xenia/base/assert.h"
 #include "xenia/base/clock.h"
+#include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/string.h"
 #include "xenia/base/threading.h"
@@ -39,10 +40,35 @@
 #include "xenia/cpu/hir/hir_builder.h"
 #include "xenia/cpu/processor.h"
 
+// XeniaDestiny (RB, research/playtest/pt_20261020/NOTES_RB.md): the sign of a NaN that a VMX float operation GENERATES.
+// For an invalid operation (inf - inf, 0 * inf, 0 / 0, sqrt of a negative) the Xenon's VMX unit returns the default QNaN
+// 0x7FC00000 (sign clear); x86 SSE/AVX returns the "QNaN floating-point indefinite" 0xFFC00000 (sign set). Both propagate an
+// input NaN unchanged apart from quieting. Guest code that tests the sign bit of a result that may be NaN takes the other branch
+// under Xenia: Havok Cloth's plane collision (0x82F2CE08) reads a no-hit plane (+inf, -inf, -inf, NaN) as "penetrating" and writes
+// NaN into the particle, so the Warlock's lower robe vanishes on the own model. With the cvar on, the V128 float sequences rewrite
+// lanes equal to 0xFFC00000 to 0x7FC00000 (3 instructions; a propagated guest NaN keeps its sign and payload, except a guest NaN that is
+// exactly 0xFFC00000, which then turns positive: rare, as no VMX operation generates it), and NEG (vnmsubfp's negation) leaves NaN lanes unnegated, as the PPC fnmsub /
+// vnmsubfp definition does. Read at code generation: off emits exactly the upstream code.
+DEFINE_bool(xdr_vmx_ppc_nan, false,
+            "XeniaDestiny: VMX float operations generate the PowerPC default "
+            "QNaN 0x7FC00000 instead of x86's 0xFFC00000 (Havok cloth: the "
+            "Warlock robe on the own model).",
+            "CPU");
+
 namespace xe {
 namespace cpu {
 namespace backend {
 namespace x64 {
+
+// XeniaDestiny (RB): see xdr_vmx_ppc_nan above. Clobbers xmm0.
+static void EmitXdrPpcNan(X64Emitter& e, const Xbyak::Xmm& v) {
+  if (!cvars::xdr_vmx_ppc_nan) {
+    return;
+  }
+  e.vpcmpeqd(e.xmm0, v, e.GetXmmConstPtr(XMMNegQNaN));
+  e.vpand(e.xmm0, e.xmm0, e.GetXmmConstPtr(XMMSignMaskPS));
+  e.vpxor(v, v, e.xmm0);
+}
 
 using namespace Xbyak;
 
@@ -1230,6 +1256,7 @@ struct ADD_V128 : Sequence<ADD_V128, I<OPCODE_ADD, V128Op, V128Op, V128Op>> {
                                [](X64Emitter& e, Xmm dest, Xmm src1, Xmm src2) {
                                  e.vaddps(dest, src1, src2);
                                });
+    EmitXdrPpcNan(e, i.dest);  // XeniaDestiny (RB)
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_ADD, ADD_I8, ADD_I16, ADD_I32, ADD_I64, ADD_F32,
@@ -1355,6 +1382,7 @@ struct SUB_V128 : Sequence<SUB_V128, I<OPCODE_SUB, V128Op, V128Op, V128Op>> {
                                [](X64Emitter& e, Xmm dest, Xmm src1, Xmm src2) {
                                  e.vsubps(dest, src1, src2);
                                });
+    EmitXdrPpcNan(e, i.dest);  // XeniaDestiny (RB)
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_SUB, SUB_I8, SUB_I16, SUB_I32, SUB_I64, SUB_F32,
@@ -1555,6 +1583,7 @@ struct MUL_V128 : Sequence<MUL_V128, I<OPCODE_MUL, V128Op, V128Op, V128Op>> {
                                [](X64Emitter& e, Xmm dest, Xmm src1, Xmm src2) {
                                  e.vmulps(dest, src1, src2);
                                });
+    EmitXdrPpcNan(e, i.dest);  // XeniaDestiny (RB)
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_MUL, MUL_I8, MUL_I16, MUL_I32, MUL_I64, MUL_F32,
@@ -1965,6 +1994,7 @@ struct DIV_V128 : Sequence<DIV_V128, I<OPCODE_DIV, V128Op, V128Op, V128Op>> {
                                [](X64Emitter& e, Xmm dest, Xmm src1, Xmm src2) {
                                  e.vdivps(dest, src1, src2);
                                });
+    EmitXdrPpcNan(e, i.dest);  // XeniaDestiny (RB)
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_DIV, DIV_I8, DIV_I16, DIV_I32, DIV_I64, DIV_F32,
@@ -2127,6 +2157,7 @@ struct MUL_ADD_V128
 
       e.vaddps(i.dest, i.dest, src3);  // $0 = $1 + $2
     }
+    EmitXdrPpcNan(e, i.dest);  // XeniaDestiny (RB)
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_MUL_ADD, MUL_ADD_F32, MUL_ADD_F64, MUL_ADD_V128);
@@ -2289,6 +2320,7 @@ struct MUL_SUB_V128
 
       e.vsubps(i.dest, i.dest, src3);  // $0 = $1 - $2
     }
+    EmitXdrPpcNan(e, i.dest);  // XeniaDestiny (RB)
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_MUL_SUB, MUL_SUB_F32, MUL_SUB_F64, MUL_SUB_V128);
@@ -2335,6 +2367,14 @@ struct NEG_F64 : Sequence<NEG_F64, I<OPCODE_NEG, F64Op, F64Op>> {
 struct NEG_V128 : Sequence<NEG_V128, I<OPCODE_NEG, V128Op, V128Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
     assert_true(!i.instr->flags);
+    if (cvars::xdr_vmx_ppc_nan) {
+      // XeniaDestiny (RB): a NaN lane keeps its sign (PPC: "QNaNs propagate
+      // with no effect on their sign bit"); the other lanes are negated.
+      e.vcmpunordps(e.xmm0, i.src1, i.src1);
+      e.vandnps(e.xmm0, e.xmm0, e.GetXmmConstPtr(XMMSignMaskPS));
+      e.vxorps(i.dest, i.src1, e.xmm0);
+      return;
+    }
     e.vxorps(i.dest, i.src1, e.GetXmmConstPtr(XMMSignMaskPS));
   }
 };
@@ -2377,6 +2417,7 @@ struct SQRT_F64 : Sequence<SQRT_F64, I<OPCODE_SQRT, F64Op, F64Op>> {
 struct SQRT_V128 : Sequence<SQRT_V128, I<OPCODE_SQRT, V128Op, V128Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
     e.vsqrtps(i.dest, i.src1);
+    EmitXdrPpcNan(e, i.dest);  // XeniaDestiny (RB)
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_SQRT, SQRT_F32, SQRT_F64, SQRT_V128);
@@ -2417,6 +2458,7 @@ struct RSQRT_V128 : Sequence<RSQRT_V128, I<OPCODE_RSQRT, V128Op, V128Op>> {
       e.vsqrtps(e.xmm1, i.src1);
       e.vdivps(i.dest, e.xmm0, e.xmm1);
     }
+    EmitXdrPpcNan(e, i.dest);  // XeniaDestiny (RB)
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_RSQRT, RSQRT_F32, RSQRT_F64, RSQRT_V128);
@@ -2626,6 +2668,7 @@ struct DOT_PRODUCT_3_V128
         e, i, [](X64Emitter& e, Xmm dest, Xmm src1, Xmm src2) {
           DOT_PRODUCT_V128::Emit(e, dest, src1, src2, 0b01110001);
         });
+    EmitXdrPpcNan(e, i.dest);  // XeniaDestiny (RB)
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_DOT_PRODUCT_3, DOT_PRODUCT_3_V128);
@@ -2642,6 +2685,7 @@ struct DOT_PRODUCT_4_V128
         e, i, [](X64Emitter& e, Xmm dest, Xmm src1, Xmm src2) {
           DOT_PRODUCT_V128::Emit(e, dest, src1, src2, 0b11110001);
         });
+    EmitXdrPpcNan(e, i.dest);  // XeniaDestiny (RB)
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_DOT_PRODUCT_4, DOT_PRODUCT_4_V128);

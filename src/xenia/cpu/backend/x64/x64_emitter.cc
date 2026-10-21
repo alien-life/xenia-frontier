@@ -777,6 +777,8 @@ static const vec128_t xmm_consts[] = {
     /* XMMQNaN                */ vec128i(0x7FC00000u),
     /* XMMInt127              */ vec128i(0x7Fu),
     /* XMM2To32               */ vec128f(0x1.0p32f),
+    // XeniaDestiny (RB): the "QNaN floating-point indefinite" x86 generates
+    /* XMMNegQNaN             */ vec128i(0xFFC00000u),
 };
 
 // First location to try and place constants.
