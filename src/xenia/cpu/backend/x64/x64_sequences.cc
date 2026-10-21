@@ -49,7 +49,8 @@
 // lanes equal to 0xFFC00000 to 0x7FC00000 (3 instructions; a propagated guest NaN keeps its sign and payload, except a guest NaN that is
 // exactly 0xFFC00000, which then turns positive: rare, as no VMX operation generates it), and NEG (vnmsubfp's negation) leaves NaN lanes unnegated, as the PPC fnmsub /
 // vnmsubfp definition does. Read at code generation: off emits exactly the upstream code.
-DEFINE_bool(xdr_vmx_ppc_nan, false,
+// XeniaDestiny (RB): on by default in the staging client (the A/B in NOTES_RB RB-10 showed no cost).
+DEFINE_bool(xdr_vmx_ppc_nan, true,
             "XeniaDestiny: VMX float operations generate the PowerPC default "
             "QNaN 0x7FC00000 instead of x86's 0xFFC00000 (Havok cloth: the "
             "Warlock robe on the own model).",
