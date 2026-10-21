@@ -14,13 +14,46 @@
 
 #include "xenia/base/assert.h"
 #include "xenia/base/bit_range.h"
+#include "xenia/base/cvar.h"
+#include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/memory.h"
 #include "xenia/base/profiling.h"
+#include "xenia/gpu/xdr_relaxed.h"
 #include "xenia/memory.h"
+
+// XeniaDestiny (perf, CF2, 2026-10-21; research/release/perf/NOTES_CF2.md):
+// see SharedMemory::RequestRange.
+DEFINE_bool(xdr_shared_memory_fastpath, true,
+            "XeniaDestiny: the GPU command thread checks that a requested "
+            "range is already up to date (SharedMemory::RequestRange), whether "
+            "a texture range holds a scaled resolve and whether a texture is "
+            "outdated without taking the global lock when nothing has to be "
+            "done (false = upstream: always under the global lock).",
+            "GPU");
 
 namespace xe {
 namespace gpu {
+
+namespace {
+// XeniaDestiny (CF2): RequestRange runs on the command processor thread only,
+// so plain counters; one line at 10^4 .. 10^9 calls.
+uint64_t xdr_request_range_calls = 0;
+uint64_t xdr_request_range_lock_free = 0;
+void XdrCountRequestRange(bool lock_free) {
+  ++xdr_request_range_calls;
+  xdr_request_range_lock_free += lock_free ? 1 : 0;
+  uint64_t n = xdr_request_range_calls;
+  if (n == 10000 || n == 100000 || n == 1000000 || n == 10000000 ||
+      n == 100000000 || n == 1000000000) {
+    XELOGI(
+        "XDR: shared memory fast path: {} RequestRange calls, {} without the "
+        "global lock ({:.1f}%)",
+        n, xdr_request_range_lock_free,
+        100.0 * double(xdr_request_range_lock_free) / double(n));
+  }
+}
+}  // namespace
 
 SharedMemory::SharedMemory(Memory& memory) : memory_(memory) {
   page_size_log2_ = xe::log2_ceil(uint32_t(xe::memory::page_size()));
@@ -107,7 +140,8 @@ void SharedMemory::ClearCache() {
   {
     auto global_lock = global_critical_region_.Acquire();
     for (SystemPageFlagsBlock& block : system_page_flags_) {
-      block.valid = block.valid_and_gpu_written;
+      // XeniaDestiny (CF2): one store (read by RequestRange's fast path).
+      XdrStoreRelaxed(block.valid, block.valid_and_gpu_written);
     }
   }
 }
@@ -296,7 +330,8 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length,
         valid_bits &= (uint64_t(1) << ((valid_page_last & 63) + 1)) - 1;
       }
       SystemPageFlagsBlock& block = system_page_flags_[i];
-      block.valid |= valid_bits;
+      // XeniaDestiny (CF2): one store (read by RequestRange's fast path).
+      XdrStoreRelaxed(block.valid, block.valid | valid_bits);
       if (written_by_gpu) {
         block.valid_and_gpu_written |= valid_bits;
       } else {
@@ -358,6 +393,54 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length) {
   bool any_data_resolved = false;
   uint32_t block_first = page_first >> 6;
   uint32_t block_last = page_last >> 6;
+
+  // XeniaDestiny (perf, CF2, 2026-10-21; research/release/perf/NOTES_CF2.md):
+  // the common case - every page of the range is already up to date - is
+  // answered without the global lock (on Windows 14% of the GPU command
+  // thread waited for it here in combat, the job threads holding it for guest
+  // mtmsrd). Only this thread (the command processor) ever sets valid bits
+  // (UploadRanges -> MakeRangeValid, RangeWrittenByGpu); every other thread
+  // only clears them, always under the global lock, and the write-watch paths
+  // (the access violation callback, TriggerPhysicalMemoryCallbacks before
+  // kernel writes, PhysicalHeap Protect / Release / Decommit) clear them
+  // before they unprotect the page, so before a CPU write can land. Each
+  // 64-bit word is read with one atomic load, the writers store it with one
+  // store. If every bit of the range reads 1, nothing set any of them since
+  // this thread last released the lock and nothing cleared them before the
+  // loads: they were all 1 at one instant, the answer a locked scan gives
+  // then (and that answer can go stale the moment the lock is released, as
+  // upstream's). Any 0 bit falls through to the locked upstream path, which
+  // recomputes the upload ranges from scratch.
+  // --xdr_shared_memory_fastpath=false = upstream.
+  static bool xdr_mode_logged = false;
+  if (!xdr_mode_logged) {
+    xdr_mode_logged = true;
+    XELOGI("XDR: shared memory fast path {}",
+           cvars::xdr_shared_memory_fastpath
+               ? "on"
+               : "off (--xdr_shared_memory_fastpath=false, upstream)");
+  }
+  if (cvars::xdr_shared_memory_fastpath) {
+    bool xdr_all_valid = true;
+    for (uint32_t i = block_first; i <= block_last; ++i) {
+      uint64_t block_valid = XdrLoadRelaxed(system_page_flags_[i].valid);
+      if (i == block_first) {
+        block_valid |= (uint64_t(1) << (page_first & 63)) - 1;
+      }
+      if (i == block_last && (page_last & 63) != 63) {
+        block_valid |= ~((uint64_t(1) << ((page_last & 63) + 1)) - 1);
+      }
+      if (block_valid != UINT64_MAX) {
+        xdr_all_valid = false;
+        break;
+      }
+    }
+    XdrCountRequestRange(xdr_all_valid);
+    if (xdr_all_valid) {
+      return true;
+    }
+  }
+
   uint32_t range_start = UINT32_MAX;
   {
     auto global_lock = global_critical_region_.Acquire();
@@ -470,7 +553,8 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
       invalidate_bits &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
     }
     SystemPageFlagsBlock& block = system_page_flags_[i];
-    block.valid &= ~invalidate_bits;
+    // XeniaDestiny (CF2): one store (read by RequestRange's fast path).
+    XdrStoreRelaxed(block.valid, block.valid & ~invalidate_bits);
     block.valid_and_gpu_written &= ~invalidate_bits;
   }
 
@@ -496,7 +580,8 @@ void SharedMemory::PrepareForTraceDownload() {
     SystemPageFlagsBlock& page_flags_block = system_page_flags_[i];
     uint64_t previously_valid_block = page_flags_block.valid;
     uint64_t gpu_written_block = page_flags_block.valid_and_gpu_written;
-    page_flags_block.valid = gpu_written_block;
+    // XeniaDestiny (CF2): one store (read by RequestRange's fast path).
+    XdrStoreRelaxed(page_flags_block.valid, gpu_written_block);
 
     // Fire watches on the invalidated pages.
     uint64_t fire_watches_block = previously_valid_block & ~gpu_written_block;

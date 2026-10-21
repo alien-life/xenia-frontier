@@ -245,6 +245,10 @@ class TextureCache {
     }
     void MakeUpToDateAndWatch(
         const std::unique_lock<std::recursive_mutex>& global_lock);
+    // XeniaDestiny (perf, CF2): neither the base nor the mips are outdated,
+    // read without the global lock (command processor thread only; see
+    // texture_cache.cc).
+    bool XdrUpToDateUnlocked() const;
 
     void WatchCallback(
         const std::unique_lock<std::recursive_mutex>& global_lock, bool is_mip);

@@ -25,6 +25,7 @@
 #include "xenia/gpu/shared_memory.h"
 #include "xenia/gpu/texture_info.h"
 #include "xenia/gpu/texture_util.h"
+#include "xenia/gpu/xdr_relaxed.h"  // XeniaDestiny (CF2)
 #include "xenia/gpu/xenos.h"
 
 DEFINE_int32(
@@ -294,8 +295,13 @@ void TextureCache::MarkRangeAsResolved(uint32_t start_unscaled,
       if (i == block_last && (page_last & 31) != 31) {
         add_bits &= (UINT32_C(1) << ((page_last & 31) + 1)) - 1;
       }
-      scaled_resolve_pages_[i] |= add_bits;
-      scaled_resolve_pages_l2_[i >> 6] |= UINT64_C(1) << (i & 63);
+      // XeniaDestiny (CF2): single stores (IsRangeScaledResolved's fast
+      // path); the level 1 word first, then its level 2 bit, as upstream.
+      XdrStoreRelaxed(scaled_resolve_pages_[i],
+                      scaled_resolve_pages_[i] | add_bits);
+      XdrStoreRelaxed(scaled_resolve_pages_l2_[i >> 6],
+                      scaled_resolve_pages_l2_[i >> 6] |
+                          (UINT64_C(1) << (i & 63)));
     }
   }
 
@@ -315,7 +321,10 @@ void TextureCache::XdrUnmarkRangeScaledResolved(uint32_t start_unscaled,
   uint32_t page_last = (start_unscaled + length_unscaled - 1) >> 12;
   auto global_lock = global_critical_region_.Acquire();
   for (uint32_t page = page_first; page <= page_last; ++page) {
-    scaled_resolve_pages_[page >> 5] &= ~(UINT32_C(1) << (page & 31));
+    // XeniaDestiny (CF2): one store (IsRangeScaledResolved's fast path).
+    XdrStoreRelaxed(scaled_resolve_pages_[page >> 5],
+                    scaled_resolve_pages_[page >> 5] &
+                        ~(UINT32_C(1) << (page & 31)));
   }
 }
 
@@ -531,14 +540,14 @@ void TextureCache::Texture::MakeUpToDateAndWatch(
   SharedMemory& shared_memory = texture_cache().shared_memory();
   if (base_outdated_) {
     assert_not_zero(GetGuestBaseSize());
-    base_outdated_ = false;
+    XdrStoreRelaxed(base_outdated_, false);  // XeniaDestiny (CF2)
     base_watch_handle_ = shared_memory.WatchMemoryRange(
         key().base_page << 12, GetGuestBaseSize(), TextureCache::WatchCallback,
         this, nullptr, 0);
   }
   if (mips_outdated_) {
     assert_not_zero(GetGuestMipsSize());
-    mips_outdated_ = false;
+    XdrStoreRelaxed(mips_outdated_, false);  // XeniaDestiny (CF2)
     mips_watch_handle_ = shared_memory.WatchMemoryRange(
         key().mip_page << 12, GetGuestMipsSize(), TextureCache::WatchCallback,
         this, nullptr, 1);
@@ -576,11 +585,11 @@ void TextureCache::Texture::WatchCallback(
     bool is_mip) {
   if (is_mip) {
     assert_not_zero(GetGuestMipsSize());
-    mips_outdated_ = true;
+    XdrStoreRelaxed(mips_outdated_, true);  // XeniaDestiny (CF2)
     mips_watch_handle_ = nullptr;
   } else {
     assert_not_zero(GetGuestBaseSize());
-    base_outdated_ = true;
+    XdrStoreRelaxed(base_outdated_, true);  // XeniaDestiny (CF2)
     base_watch_handle_ = nullptr;
   }
 }
@@ -669,7 +678,22 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
   return texture;
 }
 
+// XeniaDestiny (perf, CF2): the outdated flags are cleared only by the
+// command processor thread (MakeUpToDateAndWatch) and set by any thread under
+// the global lock (WatchCallback, fired by the write-watch invalidation before
+// the page is unprotected). Both read false means both were false when the
+// first was read: nothing to load at that instant, as a locked read says.
+bool TextureCache::Texture::XdrUpToDateUnlocked() const {
+  return !XdrLoadRelaxed(base_outdated_) && !XdrLoadRelaxed(mips_outdated_);
+}
+
 bool TextureCache::LoadTextureData(Texture& texture) {
+  // XeniaDestiny (perf, CF2): an up-to-date texture is answered without the
+  // global lock (2% of the Windows GPU command thread waited here in combat).
+  // --xdr_shared_memory_fastpath=false = upstream.
+  if (cvars::xdr_shared_memory_fastpath && texture.XdrUpToDateUnlocked()) {
+    return true;
+  }
   // Check what needs to be uploaded.
   bool base_outdated, mips_outdated;
   {
@@ -888,9 +912,23 @@ bool TextureCache::IsRangeScaledResolved(uint32_t start_unscaled,
   uint32_t block_last = page_last >> 5;
   uint32_t l2_block_first = block_first >> 6;
   uint32_t l2_block_last = block_last >> 6;
-  auto global_lock = global_critical_region_.Acquire();
+  // XeniaDestiny (perf, CF2, 2026-10-21; research/release/perf/NOTES_CF2.md):
+  // read without the global lock on the command processor thread (3.6% of the
+  // Windows GPU command thread waited here in combat). Pages are marked
+  // scaled only by this thread (MarkRangeAsResolved); other threads only
+  // unmark them, under the global lock (ScaledResolveGlobalWatchCallback,
+  // level 1 word first, then the level 2 bit once the word is 0), so a level 2
+  // bit read as 0 means its word was 0 then. A word read nonzero in the range
+  // answers true for that instant; all read 0 stay 0 until the scan ends (no
+  // other thread marks), so false is the answer at that instant. Each word is
+  // one atomic load and one store on the writer side. Under the lock with
+  // --xdr_shared_memory_fastpath=false (upstream).
+  std::unique_lock<std::recursive_mutex> global_lock;
+  if (!cvars::xdr_shared_memory_fastpath) {
+    global_lock = global_critical_region_.Acquire();
+  }
   for (uint32_t i = l2_block_first; i <= l2_block_last; ++i) {
-    uint64_t l2_block = scaled_resolve_pages_l2_[i];
+    uint64_t l2_block = XdrLoadRelaxed(scaled_resolve_pages_l2_[i]);
     if (i == l2_block_first) {
       l2_block &= ~((UINT64_C(1) << (block_first & 63)) - 1);
     }
@@ -908,7 +946,7 @@ bool TextureCache::IsRangeScaledResolved(uint32_t start_unscaled,
       if (block_index == block_last && (page_last & 31) != 31) {
         check_bits &= (UINT32_C(1) << ((page_last & 31) + 1)) - 1;
       }
-      if (scaled_resolve_pages_[block_index] & check_bits) {
+      if (XdrLoadRelaxed(scaled_resolve_pages_[block_index]) & check_bits) {
         return true;
       }
     }
@@ -963,10 +1001,15 @@ void TextureCache::ScaledResolveGlobalWatchCallback(
         resolve_keep_bits |=
             ~((UINT32_C(1) << ((resolve_page_last & 31) + 1)) - 1);
       }
-      scaled_resolve_pages_[resolve_block_index] &= resolve_keep_bits;
+      // XeniaDestiny (CF2): single stores (IsRangeScaledResolved's fast
+      // path), the word before its level 2 bit as upstream.
+      XdrStoreRelaxed(scaled_resolve_pages_[resolve_block_index],
+                      scaled_resolve_pages_[resolve_block_index] &
+                          resolve_keep_bits);
       if (scaled_resolve_pages_[resolve_block_index] == 0) {
-        scaled_resolve_pages_l2_[i] &=
-            ~(UINT64_C(1) << resolve_block_relative_index);
+        XdrStoreRelaxed(scaled_resolve_pages_l2_[i],
+                        scaled_resolve_pages_l2_[i] &
+                            ~(UINT64_C(1) << resolve_block_relative_index));
       }
     }
   }

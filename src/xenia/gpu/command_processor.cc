@@ -30,6 +30,7 @@
 #include "xenia/gpu/graphics_system.h"
 #include "xenia/gpu/sampler_info.h"
 #include "xenia/gpu/texture_info.h"
+#include "xenia/gpu/xdr_relaxed.h"  // XeniaDestiny (CF2): ctl smfast
 #include "xenia/gpu/xenos.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/user_module.h"
@@ -261,6 +262,12 @@ void XdrGpuOnSwap() {
           } else if (k == "drawmap") {
             g.draw_map_frames = uint32_t(value);
             g.draw_map_lines = 0;
+          } else if (k == "smfast") {
+            // XeniaDestiny (perf, CF2): live A/B of the lock-free shared
+            // memory / texture cache checks (read on this thread only).
+            cvars::xdr_shared_memory_fastpath = value != 0;
+            XELOGI("XDR: gpu ctl smfast {}",
+                   int(cvars::xdr_shared_memory_fastpath));
           }
         }
         std::fclose(f);
