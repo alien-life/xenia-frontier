@@ -12,6 +12,7 @@
 #include "xenia/apu/apu_flags.h"
 #include "xenia/apu/conversion.h"
 #include "xenia/apu/xaudio2/xaudio2_api.h"
+#include "xenia/apu/xdr_audio_diag.h"  // XeniaDestiny (AU): audio latency diagnostic
 #include "xenia/base/assert.h"
 #include "xenia/base/clock.h"
 #include "xenia/base/logging.h"
@@ -201,6 +202,13 @@ void XAudio2AudioDriver::SubmitFrame(uint32_t frame_ptr) {
     objects_.api_2_7.pcm_voice->GetState(&state);
   }
   assert_true(state.BuffersQueued < frame_count_);
+  if (xdr_audio::On()) {  // XeniaDestiny (AU): voice queue depth at each submit; 0 after the first = the voice ran dry
+    xdr_audio::OnQueueDepth(uint32_t(state.BuffersQueued));
+    if (state.BuffersQueued == 0) {
+      xdr_audio::OnDeviceEmpty();
+    }
+    xdr_audio::S().played_any = true;
+  }
 
   auto input_frame = memory_->TranslateVirtual<float*>(frame_ptr);
   auto output_frame = reinterpret_cast<float*>(frames_[current_frame_]);

@@ -9,6 +9,11 @@
 
 #include "xenia/apu/audio_system.h"
 
+#include <algorithm>
+#include <fstream>
+#include <iterator>
+#include <string>
+
 #include "xenia/apu/apu_flags.h"
 #include "xenia/apu/audio_driver.h"
 #include "xenia/apu/xma_decoder.h"
@@ -43,6 +48,10 @@ AudioSystem::AudioSystem(cpu::Processor* processor)
       processor_(processor),
       worker_running_(false) {
   std::memset(clients_, 0, sizeof(clients_));
+  // XeniaDestiny (AU): the queue bound from the cvar (Canary's clamp 4-64); 64 = upstream.
+  queued_frames_ = std::clamp(uint32_t(cvars::apu_max_queued_frames), uint32_t(kXdrMinimumQueuedFrames),
+                              uint32_t(kMaximumQueuedFrames));
+  xdr_audio::S().qcap = queued_frames_;
 
   for (size_t i = 0; i < kMaximumClientCount; ++i) {
     client_semaphores_[i] =
@@ -82,6 +91,9 @@ X_STATUS AudioSystem::Setup(kernel::KernelState* kernel_state) {
   worker_thread_->set_can_debugger_suspend(true);
   worker_thread_->set_name("Audio Worker");
   worker_thread_->Create();
+  // XeniaDestiny (AU): one line per boot.
+  XELOGI("XDR: audio max queued frames {} ({:.1f} ms; apu_max_queued_frames {})", queued_frames_,
+         queued_frames_ * 256 * 1000.0 / 48000.0, uint32_t(cvars::apu_max_queued_frames));
 
   return X_STATUS_SUCCESS;
 }
@@ -121,6 +133,11 @@ void AudioSystem::WorkerThreadMain() {
       auto global_lock = global_critical_region_.Acquire();
       uint32_t client_callback = clients_[index].callback;
       uint32_t client_callback_arg = clients_[index].wrapped_callback_arg;
+      // XeniaDestiny (AU): a count taken back by a live lower queue bound (diagnostic ctl only; never set otherwise).
+      if (xdr_queue_debt_[index]) {
+        xdr_queue_debt_[index]--;
+        client_callback = 0;
+      }
       global_lock.unlock();
 
       if (client_callback) {
@@ -141,6 +158,9 @@ void AudioSystem::WorkerThreadMain() {
     }
 
     xdr_audio::Report();  // XeniaDestiny: audio diagnostic
+    if (xdr_audio::On()) {
+      XdrPollQueueCtl();  // XeniaDestiny (AU): diagnostic live queue bound
+    }
     if (!pumped) {
       SCOPE_profile_cpu_i("apu", "Sleep");
       xe::threading::Sleep(std::chrono::milliseconds(500));
@@ -149,6 +169,60 @@ void AudioSystem::WorkerThreadMain() {
   worker_running_ = false;
 
   // TODO(benvanik): call module API to kill?
+}
+
+// XeniaDestiny (AU): diagnostic only (runs with XDR_AUDIO_DIAG): <XDR_DUMP_DIR>/xdr_audio.ctl "q=<n>" sets the queue bound live,
+// checked twice a second on the worker thread, so one session can step through values. Raising releases the extra counts
+// (first cancelling any debt); lowering adds debt, paid by the next semaphore wakes. Logs "XDR: audio ctl q <old> -> <new>".
+void AudioSystem::XdrPollQueueCtl() {
+  static const std::string path = [] {
+    const char* d = std::getenv("XDR_DUMP_DIR");
+    return (d && *d) ? std::string(d) + "/xdr_audio.ctl" : std::string();
+  }();
+  static auto next_check = std::chrono::steady_clock::now();
+  static std::string last_text;
+  if (path.empty() || std::chrono::steady_clock::now() < next_check) {
+    return;
+  }
+  next_check = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+  std::ifstream f(path);
+  if (!f) {
+    return;
+  }
+  std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  if (text == last_text) {
+    return;
+  }
+  last_text = text;
+  auto pos = text.find("q=");
+  if (pos == std::string::npos) {
+    return;
+  }
+  uint32_t want = std::clamp(uint32_t(std::strtoul(text.c_str() + pos + 2, nullptr, 10)),
+                             uint32_t(kXdrMinimumQueuedFrames), uint32_t(kMaximumQueuedFrames));
+  auto global_lock = global_critical_region_.Acquire();
+  uint32_t old = queued_frames_;
+  if (want == old) {
+    return;
+  }
+  for (size_t i = 0; i < kMaximumClientCount; i++) {
+    if (!clients_[i].in_use) {
+      continue;
+    }
+    if (want > old) {
+      uint32_t give = want - old;
+      uint32_t absorb = std::min(give, xdr_queue_debt_[i]);
+      xdr_queue_debt_[i] -= absorb;
+      if (give > absorb) {
+        client_semaphores_[i]->Release(give - absorb, nullptr);
+      }
+    } else {
+      xdr_queue_debt_[i] += old - want;
+    }
+  }
+  queued_frames_ = want;
+  xdr_audio::S().qcap = want;
+  XELOGI("XDR: audio ctl q {} -> {} ({:.1f} ms)", old, want, want * 256 * 1000.0 / 48000.0);
 }
 
 int AudioSystem::FindFreeClient() {
@@ -181,8 +255,10 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg,
   assert_true(index >= 0);
 
   auto client_semaphore = client_semaphores_[index].get();
-  auto ret = client_semaphore->Release(kMaximumQueuedFrames, nullptr);
+  // XeniaDestiny (AU): queued_frames_ (apu_max_queued_frames) instead of the fixed 64.
+  auto ret = client_semaphore->Release(queued_frames_, nullptr);
   assert_true(ret);
+  xdr_queue_debt_[index] = 0;
 
   AudioDriver* driver;
   auto result = CreateDriver(index, client_semaphore, &driver);
@@ -228,6 +304,7 @@ void AudioSystem::UnregisterClient(size_t index) {
   DestroyDriver(clients_[index].driver);
   memory()->SystemHeapFree(clients_[index].wrapped_callback_arg);
   clients_[index] = {0};
+  xdr_queue_debt_[index] = 0;  // XeniaDestiny (AU)
 
   // Drain the semaphore of its count.
   auto client_semaphore = client_semaphores_[index].get();
@@ -292,8 +369,10 @@ bool AudioSystem::Restore(ByteStream* stream) {
     client.in_use = true;
 
     auto client_semaphore = client_semaphores_[id].get();
-    auto ret = client_semaphore->Release(kMaximumQueuedFrames, nullptr);
+    // XeniaDestiny (AU): queued_frames_ (apu_max_queued_frames) instead of the fixed 64.
+    auto ret = client_semaphore->Release(queued_frames_, nullptr);
     assert_true(ret);
+    xdr_queue_debt_[id] = 0;
 
     AudioDriver* driver = nullptr;
     auto status = CreateDriver(id, client_semaphore, &driver);

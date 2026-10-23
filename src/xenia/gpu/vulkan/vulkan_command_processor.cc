@@ -10,6 +10,7 @@
 #include "xenia/gpu/vulkan/vulkan_command_processor.h"
 #include "xenia/gpu/vulkan/xdr_frame_stats.h"  // XeniaDestiny (SC-B)
 #include "xenia/gpu/xdr_shader_hook.h"  // XeniaDestiny (SC-B)
+#include "xenia/apu/xdr_audio_diag.h"  // XeniaDestiny (AU2): end-to-end audio probe (XDR_AUDIO_DIAG only)
 
 #include <algorithm>
 #include <chrono>  // XeniaDestiny
@@ -1802,6 +1803,7 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
       }
     }
     xdr_last_swap_ticks_ = xdr_swap_ticks;
+    xe::apu::xdr_audio::OnSwap(XdrFrame().draws);  // XeniaDestiny (AU2): no-op without XDR_AUDIO_DIAG
     XdrFrame() = XdrFrameStats();
     XdrFrame().swap = xdr_swap_count_;
   }
@@ -2840,6 +2842,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
+
+  ++XdrFrame().draws;  // XeniaDestiny (AU2): per-frame draw count (read only by the XDR_AUDIO_DIAG probe)
 
   const RegisterFile& regs = *register_file_;
 

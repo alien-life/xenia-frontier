@@ -46,6 +46,7 @@ class SDLAudioDriver : public AudioDriver {
   static const uint32_t frame_samples_ = frame_channels_ * channel_samples_;
   static const uint32_t frame_size_ = sizeof(float) * frame_samples_;
   std::queue<float*> frames_queued_ = {};
+  std::queue<int64_t> xdr_frame_times_ = {};  // XeniaDestiny (AU): submit time of each queued frame (diagnostic only)
   std::stack<float*> frames_unused_ = {};
   std::mutex frames_mutex_ = {};
 };
