@@ -66,6 +66,14 @@ class AudioSystem {
   // TODO(gibbed): respect XAUDIO2_MAX_QUEUED_BUFFERS somehow (ie min(64,
   // XAUDIO2_MAX_QUEUED_BUFFERS))
   static const size_t kMaximumQueuedFrames = 64;
+  // XeniaDestiny (AU): the frames a client may queue (cvar apu_max_queued_frames, clamped 4-64). Each client's semaphore
+  // starts with this many counts; a frame played gives one back, so it bounds the host queue and the latency.
+  static const size_t kXdrMinimumQueuedFrames = 4;
+  uint32_t queued_frames_ = uint32_t(kMaximumQueuedFrames);
+  // XeniaDestiny (AU): diagnostic live change (XDR_AUDIO_DIAG + <XDR_DUMP_DIR>/xdr_audio.ctl "q=<n>"). Lowering takes counts
+  // back: a client's next <debt> semaphore wakes run no callback. Guarded by global_critical_region_.
+  uint32_t xdr_queue_debt_[8] = {};
+  void XdrPollQueueCtl();
 
   Memory* memory_ = nullptr;
   cpu::Processor* processor_ = nullptr;

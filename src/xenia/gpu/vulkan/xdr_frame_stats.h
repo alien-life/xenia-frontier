@@ -20,6 +20,7 @@ struct XdrFrameStats {
   uint64_t readbacks = 0, readback_ticks = 0;
   uint64_t submissions = 0;
   uint64_t swap = 0;  // the current swap number, for the counter lines
+  uint64_t draws = 0;  // XeniaDestiny (AU2): draws in this frame (end-to-end audio probe)
 };
 inline XdrFrameStats& XdrFrame() {
   static XdrFrameStats stats;

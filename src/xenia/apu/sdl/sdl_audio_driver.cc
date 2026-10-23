@@ -109,6 +109,9 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
   {
     std::unique_lock<std::mutex> guard(frames_mutex_);
     frames_queued_.push(output_frame);
+    if (xdr_audio::On()) {  // XeniaDestiny (AU): the frame's submit time, for its age at playback
+      xdr_frame_times_.push(xdr_audio::NowUs());
+    }
   }
 }
 
@@ -145,15 +148,24 @@ void SDLAudioDriver::SDLCallback(void* userdata, Uint8* stream, int len) {
   std::unique_lock<std::mutex> guard(driver->frames_mutex_);
   if (xdr_audio::On()) {  // XeniaDestiny: audio diagnostic
     xdr_audio::S().sdl_cb++;
+    xdr_audio::OnQueueDepth(uint32_t(driver->frames_queued_.size()));  // XeniaDestiny (AU)
   }
   if (driver->frames_queued_.empty()) {
     if (xdr_audio::On()) {  // XeniaDestiny: audio diagnostic
       xdr_audio::S().sdl_empty++;
+      xdr_audio::OnDeviceEmpty();  // XeniaDestiny (AU)
     }
     std::memset(stream, 0, len);
   } else {
     auto buffer = driver->frames_queued_.front();
     driver->frames_queued_.pop();
+    if (xdr_audio::On() && !driver->xdr_frame_times_.empty()) {  // XeniaDestiny (AU): age of the frame now played
+      xdr_audio::OnFrameAge(xdr_audio::NowUs() - driver->xdr_frame_times_.front());
+      driver->xdr_frame_times_.pop();
+    }
+    if (xdr_audio::On()) {  // XeniaDestiny (AU2): end-to-end probe, the device takes the next frame
+      xdr_audio::E2ePull();
+    }
     if (cvars::mute) {
       std::memset(stream, 0, len);
     } else {

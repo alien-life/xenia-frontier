@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cstdlib>
 
+#include "xenia/apu/xdr_audio_diag.h"  // XeniaDestiny (AU2): end-to-end audio probe (XDR_AUDIO_DIAG only)
 #include "xenia/base/profiling.h"
 #include "xenia/hid/hid_flags.h"
 #include "xenia/hid/input_driver.h"
@@ -77,6 +78,10 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
         // XeniaDestiny (PT5-E1b): the notice's hold prompt reads the X button of user 0 here (xdr_notice_overlay.cc).
         g_xdr_buttons.store(static_cast<uint16_t>(out_state->gamepad.buttons), std::memory_order_relaxed);
         g_xdr_seq.fetch_add(1, std::memory_order_relaxed);
+      }
+      if (out_state && (user_index & 0xFF) == 0 && xe::apu::xdr_audio::On()) {
+        // XeniaDestiny (AU2): the right trigger edge the guest sees (end-to-end audio probe).
+        xe::apu::xdr_audio::OnInputRt(out_state->gamepad.right_trigger);
       }
       return result;
     }
