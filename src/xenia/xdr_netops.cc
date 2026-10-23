@@ -526,6 +526,8 @@ namespace {
 struct UnitState {
   uint32_t node = 0, actor = 0, object = 0, vo = 0;
   bool seen = false, dead = false, gone = false;
+  double missing_since = -1;   // left the squad's list at this time (its death is decided within kGoneWindowS)
+  int alive_before = -1;       // the squad's alive count before it left
   double health = NAN, shield = NAN;
   std::set<int> fired_h, fired_s;   // threshold indices already reported (re-armed when the fraction rises 0.02 above)
 };
@@ -545,6 +547,7 @@ std::mutex g_w_mu;
 std::map<std::string, Watch> g_watches;
 std::atomic<bool> g_watching{false};
 constexpr int kMaxEventsPerWatch = 2000;
+constexpr double kGoneWindowS = 2.5;   // live nw1: the squad's alive count drops a few polls AFTER the unit leaves the actor list
 
 struct Reading {
   uint32_t node = 0, actor = 0, object = 0, vo = 0, flags = 0;
@@ -891,6 +894,7 @@ void NetopsTick(const std::function<bool(const std::string&)>& send) {
             ev.push_back(UnitEvent(w, r, "seen", r.vit ? r.v.health : NAN, NAN, ""));
           }
           u.gone = false;
+          if (r.listed) u.missing_since = -1;
           if (!r.vit) {
             missing_vit = true;
             if (u.vo && !u.dead) {   // the component is gone: the unit died and was cleaned up, or it moved away
@@ -912,20 +916,34 @@ void NetopsTick(const std::function<bool(const std::string&)>& send) {
         if (w.spec.by_squad && po.squad_found) {
           for (auto& u : w.units) {
             if (!listed.count(u.first) && !u.second.gone) {
-              u.second.gone = true;
               Reading r;
               r.node = u.first;
               r.actor = u.second.actor;
               r.object = u.second.object;
-              // its component is gone too: a death when the squad's alive count went down since the last poll (the game removed
-              // the unit right after it died), else it left alive (despawned / a transfer)
-              const bool inferred = !u.second.dead && w.last_alive >= 0 && po.alive >= 0 && po.alive < w.last_alive;
-              if (inferred) {
+              if (u.second.dead) {
+                u.second.gone = true;
+                ev.push_back(UnitEvent(w, r, "gone", NAN, NAN, ""));
+                continue;
+              }
+              // its component is gone too (the game removed the unit right after it died): a drop of the squad's alive count
+              // within kGoneWindowS of its leaving the list is its death; no drop by then = it left alive (despawned / a transfer)
+              if (u.second.missing_since < 0) {
+                u.second.missing_since = now;
+                u.second.alive_before = w.last_alive;
+                continue;
+              }
+              if (u.second.alive_before >= 0 && po.alive >= 0 && po.alive < u.second.alive_before) {
                 ev.push_back(UnitEvent(w, r, "death", 0.0, NAN, "inferred"));
                 u.second.dead = true;
-                w.last_alive -= 1;
+                u.second.gone = true;
+                for (auto& o : w.units) {   // one drop accounts for one unit
+                  if (o.first != u.first && o.second.missing_since >= 0 && !o.second.gone) o.second.alive_before -= 1;
+                }
+                ev.push_back(UnitEvent(w, r, "gone", NAN, NAN, ""));
+              } else if (now - u.second.missing_since >= kGoneWindowS) {
+                u.second.gone = true;
+                ev.push_back(UnitEvent(w, r, "gone_alive", NAN, NAN, ""));
               }
-              ev.push_back(UnitEvent(w, r, u.second.dead ? "gone" : "gone_alive", NAN, NAN, ""));
             }
           }
         }
