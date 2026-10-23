@@ -23,6 +23,7 @@
 #include "xenia/base/logging.h"
 #include "xenia/base/platform.h"
 #include "xenia/xdr_fireteam.h"  // XeniaDestiny (SA2): the "fireteam" op (promote, state, watch)
+#include "xenia/xdr_netops.h"  // XeniaDestiny (NETOPS-1): "kill_player", "unit_watch", "unit_unwatch"
 #include "xenia/xdr_notice_player.h"  // XeniaDestiny (PT2-A follow-up): "where" and "teleport" requests; PT5-E1b: "ghost_light"
 
 #if XE_PLATFORM_WIN32
@@ -509,6 +510,82 @@ void HandleGhostRequest(sock_t fd, const JVal& root) {
   SendAll(fd, line);
 }
 
+// XeniaDestiny (NETOPS-1): the typed combat ops (xdr_netops.cc). One reply line each; the watch's events follow from NetopsTick.
+void HandleNetops(sock_t fd, const std::string& type, const std::string& line) {
+  JVal root;
+  if (!JParse(line, &root)) {
+    Log(fmt::format("bad {} line ignored ({} bytes)", type, line.size()));
+    return;
+  }
+  const long long req = static_cast<long long>(JNum(root.Get("req"), -1));
+  std::string reply;
+  // XeniaDestiny (NETOPS-2): the target of a unit op (a squad by its wire key, or node handles)
+  auto target = [&root](bool* by_squad, uint32_t* bundle, int* typ, int* index, std::vector<uint32_t>* nodes) {
+    const JVal* sq = root.Get("squad");
+    if (sq && sq->kind == JVal::kArr && sq->vals.size() == 3 && sq->vals[0].kind == JVal::kStr) {
+      *by_squad = true;
+      *bundle = static_cast<uint32_t>(std::strtoul(sq->vals[0].s.c_str(), nullptr, 16));
+      *typ = static_cast<int>(JNum(&sq->vals[1], -1));
+      *index = static_cast<int>(JNum(&sq->vals[2], -1));
+    }
+    const JVal* nl = root.Get("nodes");
+    if (nl && nl->kind == JVal::kArr) {
+      for (const JVal& n : nl->vals) {
+        if (n.kind == JVal::kStr) nodes->push_back(static_cast<uint32_t>(std::strtoul(n.s.c_str(), nullptr, 16)));
+        if (nodes->size() > 64) break;
+      }
+    }
+  };
+  if (type == "kill_player") {
+    reply = NetopsKillPlayer(req, JStr(root.Get("source")));
+  } else if (type == "unit_set") {
+    UnitSetSpec u;
+    target(&u.by_squad, &u.bundle, &u.type, &u.index, &u.nodes);
+    const JVal* im = root.Get("immune");
+    if (im) u.immune = JBool(im, false) ? 1 : 0;
+    const JVal* ex = root.Get("except");
+    if (ex && ex->kind == JVal::kArr) {
+      for (const JVal& t : ex->vals) {
+        u.except_types.push_back(static_cast<int>(JNum(&t, -1)));
+        if (u.except_types.size() > 16) break;
+      }
+    }
+    const JVal* kd = root.Get("kinds");
+    if (kd && kd->kind == JVal::kArr) {
+      for (const JVal& t : kd->vals) {
+        u.kinds.push_back(static_cast<int>(JNum(&t, -1)));
+        if (u.kinds.size() > 16) break;
+      }
+    }
+    u.health_scale = root.Get("health_scale") ? JNum(root.Get("health_scale"), NAN) : NAN;
+    u.health = root.Get("health") ? JNum(root.Get("health"), NAN) : NAN;
+    u.shield = root.Get("shield") ? JNum(root.Get("shield"), NAN) : NAN;
+    u.stagger = JBool(root.Get("stagger"), false);
+    const std::string sr = JStr(root.Get("stagger_row"));
+    if (!sr.empty()) u.stagger_row = static_cast<uint32_t>(std::strtoul(sr.c_str(), nullptr, 16));
+    u.restore = JBool(root.Get("restore"), false);
+    reply = NetopsUnitSet(req, u);
+  } else if (type == "unit_unwatch") {
+    reply = NetopsUnwatch(req, JStr(root.Get("id")));
+  } else {
+    WatchSpec w;
+    w.id = JStr(root.Get("id"));
+    target(&w.by_squad, &w.bundle, &w.type, &w.index, &w.nodes);
+    const JVal* th = root.Get("thresholds");
+    if (th && th->kind == JVal::kArr) {
+      for (const JVal& t : th->vals) w.thresholds.push_back(JNum(&t, NAN));
+    }
+    w.shield = JBool(root.Get("shield"), false);
+    w.ttl_s = JNum(root.Get("ttl_s"), 600.0);
+    w.poll_ms = static_cast<int>(JNum(root.Get("poll_ms"), 200.0));
+    w.hits = JBool(root.Get("hits"), false);            // XeniaDestiny (NETOPS-2)
+    w.hits_only = JBool(root.Get("hits_only"), false);
+    if (w.hits_only) w.hits = true;
+    reply = NetopsWatch(req, w);
+  }
+  SendAll(fd, reply);
+}
+
 void ApplyLine(sock_t fd, const std::string& line) {
   std::map<std::string, Value> m;
   if (!ParseFlat(line, &m)) {
@@ -518,6 +595,10 @@ void ApplyLine(sock_t fd, const std::string& line) {
   std::string type = Str(m, "type");
   if (type == "where" || type == "teleport") {
     HandlePlayerRequest(fd, type, m);
+    return;
+  }
+  if (type == "kill_player" || type == "unit_watch" || type == "unit_unwatch" || type == "unit_set") {  // XeniaDestiny (NETOPS-2): + unit_set
+    HandleNetops(fd, type, line);
     return;
   }
   if (type == "fireteam") {
@@ -637,12 +718,12 @@ void ReadLoop(sock_t fd) {
     WSAPOLLFD p{};
     p.fd = fd;
     p.events = POLLRDNORM;
-    int r = WSAPoll(&p, 1, 200);
+    int r = WSAPoll(&p, 1, NetopsWatching() ? 100 : 200);
 #else
     pollfd p{};
     p.fd = fd;
     p.events = POLLIN;
-    int r = poll(&p, 1, 200);
+    int r = poll(&p, 1, NetopsWatching() ? 100 : 200);  // XeniaDestiny (NETOPS-1): a finer tick while a unit watch is armed
 #endif
     if (r < 0) {
 #if !XE_PLATFORM_WIN32
@@ -652,6 +733,8 @@ void ReadLoop(sock_t fd) {
     }
     // XeniaDestiny (SA2): only after the server asked for fireteam events (one relaxed load otherwise)
     if (FireteamWatching()) FireteamTick([fd](const std::string& l) { return SendAll(fd, l); });
+    // XeniaDestiny (NETOPS-1): the unit watches' polls (one relaxed load when none is armed)
+    if (NetopsWatching()) NetopsTick([fd](const std::string& l) { return SendAll(fd, l); });
     if (r == 0) continue;
     auto n = recv(fd, chunk, sizeof(chunk), 0);
     if (n <= 0) return;
@@ -695,8 +778,8 @@ void ClientLoop() {
       for (const auto& c : S()->extra_caps) extra_caps += ",\"" + c + "\"";
     }
     std::string hello = fmt::format(
-        "{{\"hello\":{{\"player\":\"{:016X}\",\"app\":\"xenia\",\"v\":2,\"caps\":[\"markers\",\"prompt\",\"ghost_light\",\"fireteam\"{}]}}}}\n", player,
-        extra_caps);
+        "{{\"hello\":{{\"player\":\"{:016X}\",\"app\":\"xenia\",\"v\":2,\"caps\":[\"markers\",\"prompt\",\"ghost_light\",\"fireteam\",{}{}]}}}}\n", player,
+        kNetopsCaps, extra_caps);  // XeniaDestiny (NETOPS-1): + kill_player, unit_watch (NETOPS-2: + unit_set, unit_hits)
     if (SendAll(fd, hello)) {
       Log(fmt::format("connected to {}:{}, hello player={:016X}", S()->host, S()->port, player));
       {
@@ -728,6 +811,7 @@ void ClientLoop() {
       S()->markers_until = 0;
     }
     FireteamReset();  // XeniaDestiny (SA2): fireteam events stop with the link
+    NetopsReset();    // XeniaDestiny (NETOPS-1): unit watches end with the link (the server re-arms them on the next hello)
     if (!S()->stop.load()) Log("link closed");
     if (was_visible || had_prompt) NotifyChange();
   }

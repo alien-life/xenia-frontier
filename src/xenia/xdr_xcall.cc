@@ -482,8 +482,14 @@ void SubmitWork(std::function<void()> work, uint32_t timeout_ms, CallResult* out
 
 // XeniaDestiny (SA2): see xdr_xcall.h.
 bool CallHere(uint32_t target, const uint64_t* args, int nargs, uint64_t* r3) {
+  return CallHereF(target, args, nargs, nullptr, 0, r3, nullptr);
+}
+
+// XeniaDestiny (NETOPS-2): the same with float arguments (the vitality routines take f1 / f2).
+bool CallHereF(uint32_t target, const uint64_t* args, int nargs, const double* fprs, int nf, uint64_t* r3, double* f1_out) {
   Mgr* m = g_mgr;
-  if (!m || !tl_in_work || tl_in_xcall || nargs < 0 || nargs > 8 || (target & 3) || target < kCodeLo || target >= kCodeHi) {
+  if (!m || !tl_in_work || tl_in_xcall || nargs < 0 || nargs > 8 || nf < 0 || nf > 4 || (nf && !fprs) || (target & 3) ||
+      target < kCodeLo || target >= kCodeHi) {
     return false;
   }
   cpu::ThreadState* ts = cpu::ThreadState::Get();
@@ -493,6 +499,9 @@ bool CallHere(uint32_t target, const uint64_t* args, int nargs, uint64_t* r3) {
   std::memcpy(saved.get(), ctx, sizeof(cpu::ppc::PPCContext));
   for (int i = 0; i < nargs; ++i) {
     ctx->r[3 + i] = args[i];
+  }
+  for (int i = 0; i < nf; ++i) {
+    ctx->f[1 + i] = fprs[i];
   }
   ctx->r[1] = (saved->r[1] - kRedZone) & ~uint64_t(0xF);
   bool ran = false;
@@ -504,6 +513,7 @@ bool CallHere(uint32_t target, const uint64_t* args, int nargs, uint64_t* r3) {
   }
   tl_in_xcall = false;
   if (r3) *r3 = ctx->r[3];
+  if (f1_out) *f1_out = ctx->f[1];
   std::memcpy(ctx, saved.get(), sizeof(cpu::ppc::PPCContext));
   return ran;
 }
