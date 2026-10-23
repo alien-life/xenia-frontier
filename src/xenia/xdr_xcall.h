@@ -70,6 +70,8 @@ void SubmitWork(std::function<void()> work, uint32_t timeout_ms, CallResult* out
 // = args (n <= 8), the same context save / Execute / restore as a queued call. -> false when not called from a work item or the
 // target did not run; *r3 = the guest's r3. For host code that needs a title function between its own reads (xdr_fireteam.cc).
 bool CallHere(uint32_t target, const uint64_t* args, int nargs, uint64_t* r3);
+// XeniaDestiny (NETOPS-2): CallHere with f1..f(nf) = fprs (nf <= 4); *f1_out = the guest's f1 after the call (may be null).
+bool CallHereF(uint32_t target, const uint64_t* args, int nargs, const double* fprs, int nf, uint64_t* r3, double* f1_out);
 // 0x41: rc, base, size.
 void GetScratch(uint32_t* rc, uint32_t* base, uint32_t* size);
 // 0x42: rc, safe_point_hits, safe_point_thread, calls_done, last_rc, queue_len.

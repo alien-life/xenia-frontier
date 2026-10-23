@@ -519,27 +519,58 @@ void HandleNetops(sock_t fd, const std::string& type, const std::string& line) {
   }
   const long long req = static_cast<long long>(JNum(root.Get("req"), -1));
   std::string reply;
+  // XeniaDestiny (NETOPS-2): the target of a unit op (a squad by its wire key, or node handles)
+  auto target = [&root](bool* by_squad, uint32_t* bundle, int* typ, int* index, std::vector<uint32_t>* nodes) {
+    const JVal* sq = root.Get("squad");
+    if (sq && sq->kind == JVal::kArr && sq->vals.size() == 3 && sq->vals[0].kind == JVal::kStr) {
+      *by_squad = true;
+      *bundle = static_cast<uint32_t>(std::strtoul(sq->vals[0].s.c_str(), nullptr, 16));
+      *typ = static_cast<int>(JNum(&sq->vals[1], -1));
+      *index = static_cast<int>(JNum(&sq->vals[2], -1));
+    }
+    const JVal* nl = root.Get("nodes");
+    if (nl && nl->kind == JVal::kArr) {
+      for (const JVal& n : nl->vals) {
+        if (n.kind == JVal::kStr) nodes->push_back(static_cast<uint32_t>(std::strtoul(n.s.c_str(), nullptr, 16)));
+        if (nodes->size() > 64) break;
+      }
+    }
+  };
   if (type == "kill_player") {
     reply = NetopsKillPlayer(req, JStr(root.Get("source")));
+  } else if (type == "unit_set") {
+    UnitSetSpec u;
+    target(&u.by_squad, &u.bundle, &u.type, &u.index, &u.nodes);
+    const JVal* im = root.Get("immune");
+    if (im) u.immune = JBool(im, false) ? 1 : 0;
+    const JVal* ex = root.Get("except");
+    if (ex && ex->kind == JVal::kArr) {
+      for (const JVal& t : ex->vals) {
+        u.except_types.push_back(static_cast<int>(JNum(&t, -1)));
+        if (u.except_types.size() > 16) break;
+      }
+    }
+    const JVal* kd = root.Get("kinds");
+    if (kd && kd->kind == JVal::kArr) {
+      for (const JVal& t : kd->vals) {
+        u.kinds.push_back(static_cast<int>(JNum(&t, -1)));
+        if (u.kinds.size() > 16) break;
+      }
+    }
+    u.health_scale = root.Get("health_scale") ? JNum(root.Get("health_scale"), NAN) : NAN;
+    u.health = root.Get("health") ? JNum(root.Get("health"), NAN) : NAN;
+    u.shield = root.Get("shield") ? JNum(root.Get("shield"), NAN) : NAN;
+    u.stagger = JBool(root.Get("stagger"), false);
+    const std::string sr = JStr(root.Get("stagger_row"));
+    if (!sr.empty()) u.stagger_row = static_cast<uint32_t>(std::strtoul(sr.c_str(), nullptr, 16));
+    u.restore = JBool(root.Get("restore"), false);
+    reply = NetopsUnitSet(req, u);
   } else if (type == "unit_unwatch") {
     reply = NetopsUnwatch(req, JStr(root.Get("id")));
   } else {
     WatchSpec w;
     w.id = JStr(root.Get("id"));
-    const JVal* sq = root.Get("squad");
-    if (sq && sq->kind == JVal::kArr && sq->vals.size() == 3 && sq->vals[0].kind == JVal::kStr) {
-      w.by_squad = true;
-      w.bundle = static_cast<uint32_t>(std::strtoul(sq->vals[0].s.c_str(), nullptr, 16));
-      w.type = static_cast<int>(JNum(&sq->vals[1], -1));
-      w.index = static_cast<int>(JNum(&sq->vals[2], -1));
-    }
-    const JVal* nodes = root.Get("nodes");
-    if (nodes && nodes->kind == JVal::kArr) {
-      for (const JVal& n : nodes->vals) {
-        if (n.kind == JVal::kStr) w.nodes.push_back(static_cast<uint32_t>(std::strtoul(n.s.c_str(), nullptr, 16)));
-        if (w.nodes.size() > 64) break;
-      }
-    }
+    target(&w.by_squad, &w.bundle, &w.type, &w.index, &w.nodes);
     const JVal* th = root.Get("thresholds");
     if (th && th->kind == JVal::kArr) {
       for (const JVal& t : th->vals) w.thresholds.push_back(JNum(&t, NAN));
@@ -547,6 +578,9 @@ void HandleNetops(sock_t fd, const std::string& type, const std::string& line) {
     w.shield = JBool(root.Get("shield"), false);
     w.ttl_s = JNum(root.Get("ttl_s"), 600.0);
     w.poll_ms = static_cast<int>(JNum(root.Get("poll_ms"), 200.0));
+    w.hits = JBool(root.Get("hits"), false);            // XeniaDestiny (NETOPS-2)
+    w.hits_only = JBool(root.Get("hits_only"), false);
+    if (w.hits_only) w.hits = true;
     reply = NetopsWatch(req, w);
   }
   SendAll(fd, reply);
@@ -563,7 +597,7 @@ void ApplyLine(sock_t fd, const std::string& line) {
     HandlePlayerRequest(fd, type, m);
     return;
   }
-  if (type == "kill_player" || type == "unit_watch" || type == "unit_unwatch") {
+  if (type == "kill_player" || type == "unit_watch" || type == "unit_unwatch" || type == "unit_set") {  // XeniaDestiny (NETOPS-2): + unit_set
     HandleNetops(fd, type, line);
     return;
   }
@@ -745,7 +779,7 @@ void ClientLoop() {
     }
     std::string hello = fmt::format(
         "{{\"hello\":{{\"player\":\"{:016X}\",\"app\":\"xenia\",\"v\":2,\"caps\":[\"markers\",\"prompt\",\"ghost_light\",\"fireteam\",{}{}]}}}}\n", player,
-        kNetopsCaps, extra_caps);  // XeniaDestiny (NETOPS-1): + kill_player, unit_watch
+        kNetopsCaps, extra_caps);  // XeniaDestiny (NETOPS-1): + kill_player, unit_watch (NETOPS-2: + unit_set, unit_hits)
     if (SendAll(fd, hello)) {
       Log(fmt::format("connected to {}:{}, hello player={:016X}", S()->host, S()->port, player));
       {
