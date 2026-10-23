@@ -650,15 +650,17 @@ void NullSource(G& g, uint8_t* dst) {
   }
 }
 
-// a vitality row to an absolute value through the game's own vitality-change path: the steps of FN_OBJECT_KILL 0x8273BF20 (VERIFIED
-// live, NETOPS1-1) with the row and the value chosen instead of the death row and its threshold: damage info init, the result block
+// a vitality row to a FRACTION through the game's own vitality-change path: the steps of FN_OBJECT_KILL 0x8273BF20 (VERIFIED live,
+// NETOPS1-1) with the row and the value chosen instead of the death row and its threshold: damage info init, the result block
 // from the (null) source, one row result {row, value}, the row's change responses (0x824AA728), the commit (0x827EB6D8, which
 // replicates), the result block's release. Game thread, at the safe point. -> "" or why not
 std::string VitalitySet(G& g, Memory* mem, uint32_t vo, const RowInfo& r, double value, uint32_t area) {
+  // the values are fractions of the row (PS3 sub_3E6F88: the result entry and sub_3E66D8's old / new are the current fraction and the
+  // fraction after the hit; live nx2-a: an absolute value 75 of a 150-hp row left the health at 1.0, a 0 worked)
   if (!std::isfinite(r.frac) || r.max <= 0) return "row has no value";
-  const double old_abs = r.frac * r.max;
-  const double new_abs = std::max(0.0, std::min(1.0, value)) * r.max;
-  if (std::fabs(new_abs - old_abs) < 1e-4) return "";
+  const double old_abs = r.frac;
+  const double new_abs = std::max(0.0, std::min(1.0, value));
+  if (std::fabs(new_abs - old_abs) < 1e-5) return "";
   const uint32_t ctx = area, src = area + 0x20, S = area + 0x80;
   uint8_t zero[0x260] = {};
   if (!WriteBytes(mem, S, zero, sizeof(zero))) return "scratch";
