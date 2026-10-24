@@ -14,7 +14,8 @@ DEFINE_bool(mute, false, "Mutes all audio output.", "APU")
 // ahead until this many frames wait for the host, so it is the audio latency Xenia adds (64 = 341 ms, upstream's fixed value).
 // XeniaDestiny (AU2): the staging client ships 8 (Canary's default since 2024-08; measured: no underrun at 8 in patrol combat and
 // THE SKIRMISH, 11 at 4; input -> device 142 ms at 8 against 444 ms at 64; XeniaDestiny research/playtest/pt_20261023/NOTES_AU2.md).
-DEFINE_uint32(apu_max_queued_frames, 8,
+// XeniaDestiny (AU3): 24 (128 ms) from 2026-10-24, the user's choice after crackle and dropouts in big fights at 8.
+DEFINE_uint32(apu_max_queued_frames, 24,
               "Maximum audio frames (5.33 ms each) the guest may queue ahead of the host. Lower = less audio delay, too low = "
               "crackle when the guest's audio thread stalls. Range 4-64; 64 = upstream.",
               "APU")
