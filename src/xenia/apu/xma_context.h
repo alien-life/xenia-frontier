@@ -231,6 +231,10 @@ class XmaContext {
   // uint8_t* current_frame_ = nullptr;
   // conversion buffer for 2 channel frame
   std::array<uint8_t, kBytesPerFrameChannel * 2> raw_frame_;
+  // XeniaDestiny (XMA-H1): frames whose channel count did not match the
+  // context's is_stereo, and stale split frames dropped (Decode).
+  uint32_t xdr_chan_mismatch_ = 0;
+  uint32_t xdr_split_drops_ = 0;
   // std::vector<uint8_t> current_frame_ = std::vector<uint8_t>(0);
 };
 

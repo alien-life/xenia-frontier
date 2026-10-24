@@ -10,12 +10,16 @@
 #include "xenia/apu/xma_context.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 
 #include "xenia/apu/xma_decoder.h"
 #include "xenia/apu/xdr_audio_diag.h"  // XeniaDestiny: audio diagnostic
 #include "xenia/apu/xma_helpers.h"
 #include "xenia/base/bit_stream.h"
+#include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/platform.h"
 #include "xenia/base/profiling.h"
@@ -35,8 +39,67 @@ extern "C" {
 // Credits for most of this code goes to:
 // https://github.com/koolkdev/libertyv/blob/master/libav_wrapper/xma2dec.c
 
+// XeniaDestiny (XMA-H1): test only. "mono:<n>" = every n-th decoded frame of a
+// stereo context is handed to the channel guard as a one-channel frame (the
+// guard duplicates it into both channels and logs); "fault:<n>" = the n-th
+// stereo frame goes to ConvertFrame without its channel 1 and without the
+// guard (a host SIGSEGV on the XMA Decoder thread with the context's lock held,
+// as in the 2026-10-24 07:30Z freeze). Empty (default) = nothing changes.
+DEFINE_string(xdr_xma_test, "",
+              "XeniaDestiny test only: mono:<n> | fault:<n> (XMA-H1)", "APU");
+
 namespace xe {
 namespace apu {
+
+// XeniaDestiny (XMA-H1): the channel guard's state and the test cvar.
+namespace {
+enum class XdrXmaTestMode { kNone, kMono, kFault };
+struct XdrXmaTestCfg {
+  XdrXmaTestMode mode = XdrXmaTestMode::kNone;
+  uint32_t every = 0;
+};
+const XdrXmaTestCfg& XdrXmaTest() {
+  static const XdrXmaTestCfg cfg = []() {
+    XdrXmaTestCfg c;
+    const std::string& v = cvars::xdr_xma_test;
+    size_t colon = v.find(':');
+    std::string name = v.substr(0, colon);
+    uint32_t n = 0;
+    if (colon != std::string::npos) {
+      n = uint32_t(std::strtoul(v.c_str() + colon + 1, nullptr, 10));
+    }
+    if (n && name == "mono") {
+      c.mode = XdrXmaTestMode::kMono;
+    } else if (n && name == "fault") {
+      c.mode = XdrXmaTestMode::kFault;
+    } else if (!v.empty()) {
+      XELOGW("XDR: xma test: unknown --xdr_xma_test={} (mono:<n> | fault:<n>)", v);
+    }
+    c.every = n;
+    if (c.mode != XdrXmaTestMode::kNone) {
+      XELOGW("XDR: xma test: --xdr_xma_test={} (TEST ONLY)", v);
+    }
+    return c;
+  }();
+  return cfg;
+}
+std::atomic<uint32_t> xdr_xma_test_frames{0};
+std::atomic<uint32_t> xdr_xma_guard_lines{0};
+// Read through a volatile so the compiler cannot fold the test fault away.
+volatile uintptr_t xdr_xma_null_plane = 0;
+// A rate-limited line: the 1st, 10th, 100th ... event of a context, at most
+// 64 lines in all.
+bool XdrXmaLogNth(uint32_t n) {
+  bool power_of_ten = false;
+  for (uint32_t p = 1; p && p <= n; p = p <= UINT32_MAX / 10 ? p * 10 : 0) {
+    if (p == n) {
+      power_of_ten = true;
+      break;
+    }
+  }
+  return power_of_ten && xdr_xma_guard_lines.fetch_add(1) < 64;
+}
+}  // namespace
 
 XmaContext::XmaContext() = default;
 
@@ -457,6 +520,28 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
       // continue;
     }
 
+    // XeniaDestiny (XMA-H1): the first part of a frame split over two packets
+    // was read under the decoder's channel configuration of that time. If the
+    // context's is_stereo has changed since (another voice on a reused
+    // context), the stale part is dropped: decoding it would give a frame with
+    // the old channel count (one channel for a stereo context = the null
+    // channel 1 ConvertFrame faulted on). The code below then starts at the
+    // first frame of this packet and PrepareDecoder reconfigures FFmpeg.
+    if (split_frame_len_ && av_context_ &&
+        av_context_->channels != (data->is_stereo ? 2 : 1)) {
+      ++xdr_split_drops_;
+      if (XdrXmaLogNth(xdr_split_drops_)) {
+        XELOGW(
+            "XDR: xma ctx {}: dropped a split frame begun with {} channel(s), "
+            "the context is now is_stereo {} (drop #{})",
+            id(), av_context_->channels, uint32_t(data->is_stereo),
+            xdr_split_drops_);
+      }
+      split_frame_len_ = 0;
+      split_frame_len_partial_ = 0;
+      split_frame_padding_start_ = 0;
+    }
+
     if (split_frame_len_) {
       // handle a frame that was split over two packages
       packet_idx =
@@ -644,19 +729,73 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
       // assert_true(frame_is_split == (frame_idx == -1));
 
       //			dump_raw(av_frame_, id());
-      if (xdr_audio::On()) {  // XeniaDestiny: audio diagnostic (FFmpeg output, planar host floats)
+      auto byte_count = kBytesPerFrameChannel << data->is_stereo;
+
+      // XeniaDestiny (XMA-H1): never read a channel the decoded frame lacks.
+      // is_stereo comes from the guest's context, the frame's channel count
+      // from the FFmpeg configuration; a stereo context with a one-channel
+      // frame left data[1] null and ConvertFrame faulted (the XMA Decoder
+      // thread, with this context's lock held: Wwise then blocked in Disable).
+      // A one-channel frame of a stereo context is duplicated into both
+      // channels, a frame without channel 0 becomes silence; the byte count
+      // stays that of the context, so the guest's buffers stay in step.
+      const bool xdr_stereo = bool(data->is_stereo);
+      const uint8_t* xdr_planes[2] = {av_frame_->data[0], av_frame_->data[1]};
+      int xdr_frame_channels = av_frame_->channels;
+      bool xdr_unguarded = false;
+      if (xdr_stereo && XdrXmaTest().mode != XdrXmaTestMode::kNone) {
+        uint32_t n = xdr_xma_test_frames.fetch_add(1) + 1;
+        if (XdrXmaTest().mode == XdrXmaTestMode::kMono &&
+            n % XdrXmaTest().every == 0) {
+          xdr_planes[1] = nullptr;
+          xdr_frame_channels = 1;
+        } else if (XdrXmaTest().mode == XdrXmaTestMode::kFault &&
+                   n == XdrXmaTest().every) {
+          XELOGW(
+              "XDR: xma test: ctx {}: ConvertFrame without channel 1 and "
+              "without the guard (a host fault follows)",
+              id());
+          xdr_planes[1] =
+              reinterpret_cast<const uint8_t*>(uintptr_t(xdr_xma_null_plane));
+          xdr_unguarded = true;
+        }
+      }
+      if (!xdr_unguarded &&
+          (!xdr_planes[0] ||
+           (xdr_stereo && (xdr_frame_channels < 2 || !xdr_planes[1])))) {
+        ++xdr_chan_mismatch_;
+        if (XdrXmaLogNth(xdr_chan_mismatch_)) {
+          XELOGW(
+              "XDR: xma ctx {}: decoded frame has {} channel(s) (channel 0 "
+              "{}), the context is_stereo {}: {} (mismatch #{})",
+              id(), xdr_frame_channels, xdr_planes[0] ? "present" : "missing",
+              uint32_t(data->is_stereo),
+              xdr_planes[0] ? "channel 0 into both" : "silence",
+              xdr_chan_mismatch_);
+        }
+        if (xdr_planes[0]) {
+          xdr_planes[1] = xdr_planes[0];
+        }
+      }
+
+      if (xdr_audio::On() && xdr_planes[0]) {  // XeniaDestiny: audio diagnostic (FFmpeg output, planar host floats)
         xdr_audio::S().xma_frames++;
-        for (int ch = 0; ch <= int(bool(data->is_stereo)); ch++) {
+        for (int ch = 0; ch <= int(xdr_stereo); ch++) {
+          if (!xdr_planes[ch]) {
+            continue;
+          }
           xdr_audio::MaxBits(xdr_audio::S().xma_peak_bits,
-                             xdr_audio::PeakBits(reinterpret_cast<const float*>(av_frame_->data[ch]),
+                             xdr_audio::PeakBits(reinterpret_cast<const float*>(xdr_planes[ch]),
                                                  kSamplesPerFrame, false, nullptr));
         }
       }
-      ConvertFrame((const uint8_t**)av_frame_->data, bool(data->is_stereo),
-                   raw_frame_.data());
+      if (xdr_planes[0]) {
+        ConvertFrame(xdr_planes, xdr_stereo, raw_frame_.data());
+      } else {
+        std::memset(raw_frame_.data(), 0, byte_count);
+      }
       // decoded_consumed_samples_ += kSamplesPerFrame;
 
-      auto byte_count = kBytesPerFrameChannel << data->is_stereo;
       assert_true(output_remaining_bytes >= byte_count);
       output_rb.Write(raw_frame_.data(), byte_count);
       output_remaining_bytes -= byte_count;
