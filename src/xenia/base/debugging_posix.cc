@@ -9,35 +9,62 @@
 
 #include "xenia/base/debugging.h"
 
+#include <fcntl.h>
+#include <unistd.h>
+#include <cerrno>
 #include <csignal>
 #include <cstdarg>
-#include <fstream>
+#include <cstring>
 #include <iostream>
 #include <mutex>
-#include <sstream>
 
 #include "xenia/base/string_buffer.h"
 
 namespace xe {
 namespace debugging {
 
+// XeniaDestiny (XMA-H1): Emulator::ExceptionCallback calls this from the SIGSEGV
+// / SIGILL handler, so only async-signal-safe calls: open / read / close into a
+// stack buffer (it was std::ifstream + std::getline + std::istringstream,
+// which allocate). Same answer: the TracerPid of /proc/self/status is not 0.
 bool IsDebuggerAttached() {
-  std::ifstream proc_status_stream("/proc/self/status");
-  if (!proc_status_stream.is_open()) {
-    return false;
-  }
-  std::string line;
-  while (std::getline(proc_status_stream, line)) {
-    std::istringstream line_stream(line);
-    std::string key;
-    line_stream >> key;
-    if (key == "TracerPid:") {
-      uint32_t tracer_pid;
-      line_stream >> tracer_pid;
-      return tracer_pid != 0;
+  const int saved_errno = errno;
+  bool attached = false;
+  int fd = open("/proc/self/status", O_RDONLY | O_CLOEXEC);
+  if (fd >= 0) {
+    char buf[4096];
+    size_t len = 0;
+    while (len < sizeof(buf) - 1) {
+      ssize_t r = read(fd, buf + len, sizeof(buf) - 1 - len);
+      if (r < 0 && errno == EINTR) {
+        continue;
+      }
+      if (r <= 0) {
+        break;
+      }
+      len += size_t(r);
+    }
+    close(fd);
+    buf[len] = '\0';
+    static const char kKey[] = "TracerPid:";
+    const char* line = buf;
+    while (line && *line) {
+      if (std::strncmp(line, kKey, sizeof(kKey) - 1) == 0) {
+        const char* v = line + sizeof(kKey) - 1;
+        while (*v == ' ' || *v == '\t') {
+          ++v;
+        }
+        attached = *v >= '1' && *v <= '9';
+        break;
+      }
+      line = std::strchr(line, '\n');
+      if (line) {
+        ++line;
+      }
     }
   }
-  return false;
+  errno = saved_errno;
+  return attached;
 }
 
 void Break() {

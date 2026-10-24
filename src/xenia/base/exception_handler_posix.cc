@@ -10,7 +10,11 @@
 #include "xenia/base/exception_handler.h"
 
 #include <signal.h>
+#include <sys/prctl.h>
+#include <time.h>
 #include <ucontext.h>
+#include <unistd.h>
+#include <cerrno>
 #include <cstdint>
 
 #include "xenia/base/assert.h"
@@ -33,6 +37,115 @@ constexpr size_t kMaxHandlerCount = 8;
 // All custom handlers, left-aligned and null terminated.
 // Executed in order.
 std::pair<ExceptionHandler::Handler, void*> handlers_[kMaxHandlerCount];
+
+// XeniaDestiny (XMA-H1): a fault no handler takes. Returning from the signal
+// handler re-executes the faulting instruction, so an unhandled fault in host
+// code (Emulator::ExceptionCallback lets a non-guest pc "pass") used to fault
+// again forever: the thread spun in this handler with its locks held and the
+// game froze (2026-10-24 07:30Z: the XMA Decoder thread, the context lock,
+// Wwise blocked in XmaContext::Disable). Now, when the same pc and address
+// fault unhandled kXdrUnhandledLimit times within a second on a thread, one
+// "XDR: fault host" line goes to stderr and the handler that was installed
+// before ours (normally SIG_DFL) is restored for that signal: the re-executed
+// instruction then ends the process with the signal (the launcher's "signal"
+// crash report, a core dump where enabled). A fault that a retry resolves (a
+// race with another thread) still just retries. Only async-signal-safe calls.
+namespace {
+constexpr uint32_t kXdrUnhandledLimit = 8;
+struct XdrUnhandledFault {
+  uint64_t pc;
+  uint64_t address;
+  int64_t first_ns;
+  uint32_t count;
+};
+thread_local XdrUnhandledFault xdr_unhandled_fault_ = {};
+
+int64_t XdrMonotonicNs() {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return int64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec;
+}
+
+void XdrAppend(char*& p, char* end, const char* s) {
+  while (*s && p < end) {
+    *p++ = *s++;
+  }
+}
+
+void XdrAppendHex(char*& p, char* end, uint64_t v) {
+  static const char kDigits[] = "0123456789ABCDEF";
+  XdrAppend(p, end, "0x");
+  for (int shift = 60; shift >= 0; shift -= 4) {
+    if (p < end) {
+      *p++ = kDigits[(v >> shift) & 0xF];
+    }
+  }
+}
+
+void XdrAppendDec(char*& p, char* end, uint64_t v) {
+  char tmp[24];
+  int n = 0;
+  do {
+    tmp[n++] = char('0' + v % 10);
+    v /= 10;
+  } while (v && n < int(sizeof(tmp)));
+  while (n && p < end) {
+    *p++ = tmp[--n];
+  }
+}
+
+// Returns true when the fault is to end the process (the original handler of
+// signal_number has then been restored).
+bool XdrUnhandledFaultGiveUp(int signal_number, uint64_t pc, uint64_t address,
+                             int access, const struct sigaction& original) {
+  const int saved_errno = errno;
+  XdrUnhandledFault& u = xdr_unhandled_fault_;
+  int64_t now = XdrMonotonicNs();
+  if (u.count && u.pc == pc && u.address == address &&
+      now - u.first_ns < 1000000000) {
+    ++u.count;
+  } else {
+    u.pc = pc;
+    u.address = address;
+    u.first_ns = now;
+    u.count = 1;
+  }
+  if (u.count < kXdrUnhandledLimit) {
+    errno = saved_errno;
+    return false;
+  }
+  char name[17] = {};
+  prctl(PR_GET_NAME, name, 0, 0, 0);
+  char line[320];
+  char* p = line;
+  char* end = line + sizeof(line) - 1;
+  XdrAppend(p, end, "XDR: fault host ");
+  XdrAppendHex(p, end, address);
+  XdrAppend(p, end,
+            access == 1 ? " op write" : (access == 0 ? " op read" : " op -"));
+  XdrAppend(p, end, " host pc ");
+  XdrAppendHex(p, end, pc);
+  XdrAppend(p, end, " signal ");
+  XdrAppendDec(p, end, uint64_t(signal_number));
+  XdrAppend(p, end, " thread '");
+  XdrAppend(p, end, name);
+  XdrAppend(p, end, "' tid ");
+  XdrAppendDec(p, end, uint64_t(gettid()));
+  XdrAppend(p, end, ": unhandled (not guest code), ");
+  XdrAppendDec(p, end, u.count);
+  XdrAppend(p, end, " times; ending the process with the signal\n");
+  ssize_t unused = write(STDERR_FILENO, line, size_t(p - line));
+  (void)unused;
+  struct sigaction restore = original;
+  if (restore.sa_handler == SIG_IGN) {
+    restore.sa_handler = SIG_DFL;
+    restore.sa_flags = 0;
+  }
+  sigaction(signal_number, &restore, nullptr);
+  errno = saved_errno;
+  return true;
+}
+}  // namespace
 
 static void ExceptionHandlerCallback(int signal_number, siginfo_t* signal_info,
                                      void* signal_context) {
@@ -221,6 +334,34 @@ static void ExceptionHandlerCallback(int signal_number, siginfo_t* signal_info,
 #endif  // XE_ARCH
       return;
     }
+  }
+
+  // XeniaDestiny (XMA-H1): no handler took it (see XdrUnhandledFaultGiveUp).
+  {
+    uint64_t pc = 0;
+#if XE_ARCH_AMD64
+    pc = thread_context.rip;
+#elif XE_ARCH_ARM64
+    pc = thread_context.pc;
+#endif  // XE_ARCH
+    int access = -1;
+    if (signal_number == SIGSEGV) {
+      switch (ex.access_violation_operation()) {
+        case Exception::AccessViolationOperation::kRead:
+          access = 0;
+          break;
+        case Exception::AccessViolationOperation::kWrite:
+          access = 1;
+          break;
+        default:
+          break;
+      }
+    }
+    XdrUnhandledFaultGiveUp(
+        signal_number, pc, reinterpret_cast<uint64_t>(signal_info->si_addr),
+        access,
+        signal_number == SIGILL ? original_sigill_handler_
+                                : original_sigsegv_handler_);
   }
 }
 
