@@ -50,10 +50,11 @@ DEFINE_bool(xdr_register_bulk, true,
 // XeniaDestiny (DP-2, research/perf/NOTES_DP2.md): the same profile spent
 // ~17 % of that thread replaying the frame's deferred Vulkan commands into the
 // driver at the swap.
-DEFINE_bool(xdr_replay_thread, false,
+DEFINE_bool(xdr_replay_thread, true,
             "XeniaDestiny: Vulkan - record the deferred command buffer into "
             "the real one on a helper thread while the frame is built "
-            "(submission stays on the GPU command thread); false = recorded at "
+            "(submission stays on the GPU command thread; default on since the "
+            "2026-10-24 laptop A/B, NOTES_DP.md); false = recorded at "
             "the end of each submission (upstream). Live: replay=0/1 in "
             "state/xdr_gpu.ctl.",
             "GPU");
