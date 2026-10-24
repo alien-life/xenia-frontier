@@ -1748,6 +1748,84 @@ void VulkanCommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
   }
 }
 
+// XeniaDestiny (DP-1, research/perf/NOTES_DP.md): a plain range is stored at
+// once, then WriteRegister's constant tracking is applied to the whole range:
+// the float constant buffers go stale if any written constant is used by the
+// current shaders, the bool / loop and fetch buffers on any write, and each
+// fetch constant written marks its texture binding out of sync.
+void VulkanCommandProcessor::WriteRegisterRange(uint32_t first,
+                                                const uint32_t* values,
+                                                uint32_t count) {
+  uint32_t end = first + count;
+  if (!cvars::xdr_register_bulk || !count || end < first ||
+      !XdrRegisterRangeIsPlain(first, end)) {
+    CommandProcessor::WriteRegisterRange(first, values, count);
+    return;
+  }
+  XdrStoreRegisterRange(first, values, count);
+  uint32_t last = end - 1;
+  auto overlap = [first, last](uint32_t lo, uint32_t hi, uint32_t& from,
+                               uint32_t& to) {
+    if (first > hi || last < lo) {
+      return false;
+    }
+    from = std::max(first, lo) - lo;
+    to = std::min(last, hi) - lo;
+    return true;
+  };
+  // Whether a constant in [from, to] (inclusive, 0-255) is in the map.
+  auto any_used = [](const uint64_t* map, uint32_t from, uint32_t to) {
+    for (uint32_t word = from >> 6; word <= (to >> 6); ++word) {
+      uint64_t mask = ~uint64_t(0);
+      if (word == (from >> 6)) {
+        mask &= ~uint64_t(0) << (from & 63);
+      }
+      if (word == (to >> 6)) {
+        mask &= ~uint64_t(0) >> (63 - (to & 63));
+      }
+      if (map[word] & mask) {
+        return true;
+      }
+    }
+    return false;
+  };
+  uint32_t from, to;
+  if (overlap(XE_GPU_REG_SHADER_CONSTANT_000_X,
+              XE_GPU_REG_SHADER_CONSTANT_511_W, from, to)) {
+    if (frame_open_) {
+      uint32_t constant_from = from >> 2, constant_to = to >> 2;
+      if (constant_from < 256 &&
+          any_used(current_float_constant_map_vertex_, constant_from,
+                   std::min(constant_to, uint32_t(255)))) {
+        current_constant_buffers_up_to_date_ &= ~(
+            UINT32_C(1) << SpirvShaderTranslator::kConstantBufferFloatVertex);
+      }
+      if (constant_to >= 256 &&
+          any_used(current_float_constant_map_pixel_,
+                   std::max(constant_from, uint32_t(256)) - 256,
+                   constant_to - 256)) {
+        current_constant_buffers_up_to_date_ &= ~(
+            UINT32_C(1) << SpirvShaderTranslator::kConstantBufferFloatPixel);
+      }
+    }
+  }
+  if (overlap(XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031,
+              XE_GPU_REG_SHADER_CONSTANT_LOOP_31, from, to)) {
+    current_constant_buffers_up_to_date_ &=
+        ~(UINT32_C(1) << SpirvShaderTranslator::kConstantBufferBoolLoop);
+  }
+  if (overlap(XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0,
+              XE_GPU_REG_SHADER_CONSTANT_FETCH_31_5, from, to)) {
+    current_constant_buffers_up_to_date_ &=
+        ~(UINT32_C(1) << SpirvShaderTranslator::kConstantBufferFetch);
+    if (texture_cache_) {
+      for (uint32_t fetch = from / 6; fetch <= to / 6; ++fetch) {
+        texture_cache_->TextureFetchConstantWritten(fetch);
+      }
+    }
+  }
+}
+
 void VulkanCommandProcessor::SparseBindBuffer(
     VkBuffer buffer, uint32_t bind_count, const VkSparseMemoryBind* binds,
     VkPipelineStageFlags wait_stage_mask) {
@@ -4089,6 +4167,78 @@ void VulkanCommandProcessor::XdrRbkWriteGuest(uint32_t guest_address,
   size_t group_bytes_scaled = size_t(group_bytes) * scale_x * scale_y;
   uint32_t group_count = length >> group_log2;
   uint32_t group_texels = group_bytes >> texel_log2;
+  // XeniaDestiny (DP-1, research/perf/NOTES_DP.md): every group has the same
+  // layout, so the source offset of each of its texels is computed once per
+  // call (a profile at a busy view: 4 % of the command processor thread went
+  // to the per-texel computation below).
+  if (!average_f32 && cvars::xdr_register_bulk) {
+    uint32_t texel_source_offsets[128];
+    for (uint32_t b = 0; b < group_texels; ++b) {
+      uint32_t px, py;
+      switch (texel_log2) {
+        case 0:
+          px = (b & 7) | (((b >> 6) & 1) << 3);
+          py = ((b >> 4) & 1) | (((b >> 3) & 1) << 1) | (((b >> 5) & 1) << 2);
+          break;
+        case 1:
+          px = (b & 7) | (((b >> 5) & 1) << 3);
+          py = (b >> 3) & 3;
+          break;
+        case 2:
+          px = (b & 3) | (((b >> 3) & 3) << 2);
+          py = (b >> 2) & 1;
+          break;
+        case 3:
+          px = (b & 1) | (((b >> 2) & 1) << 1);
+          py = (b >> 1) & 1;
+          break;
+        default:
+          px = (b >> 1) & 1;
+          py = b & 1;
+          break;
+      }
+      uint32_t host_x = px * scale_x + sample_x;
+      uint32_t host_y = py * scale_y + sample_y;
+      uint32_t host_group_index = (host_x >> group_blocks_x_log2) * scale_y +
+                                  (host_y >> group_blocks_y_log2);
+      uint32_t pos_x = host_x & ((uint32_t(1) << group_blocks_x_log2) - 1);
+      uint32_t pos_y = host_y & ((uint32_t(1) << group_blocks_y_log2) - 1);
+      texel_source_offsets[b] =
+          (host_group_index << (group_width_bytes_log2 + group_blocks_y_log2)) |
+          (pos_y << group_width_bytes_log2) | (pos_x << texel_log2);
+    }
+    auto copy_groups = [&](auto texel_type) {
+      using Texel = decltype(texel_type);
+      for (uint32_t group = 0; group < group_count; ++group) {
+        const uint8_t* group_source = source_bytes + group * group_bytes_scaled;
+        uint8_t* group_dest = dest + (size_t(group) << group_log2);
+        for (uint32_t b = 0; b < group_texels; ++b) {
+          std::memcpy(group_dest + b * sizeof(Texel),
+                      group_source + texel_source_offsets[b], sizeof(Texel));
+        }
+      }
+    };
+    struct Texel128 {
+      uint64_t lo, hi;
+    };
+    switch (texel_log2) {
+      case 0:
+        copy_groups(uint8_t());
+        break;
+      case 1:
+        copy_groups(uint16_t());
+        break;
+      case 2:
+        copy_groups(uint32_t());
+        break;
+      case 3:
+        copy_groups(uint64_t());
+        break;
+      default:
+        copy_groups(Texel128());
+        break;
+    }
+  } else
   for (uint32_t group = 0; group < group_count; ++group) {
     const uint8_t* group_source = source_bytes + group * group_bytes_scaled;
     uint8_t* group_dest = dest + (size_t(group) << group_log2);

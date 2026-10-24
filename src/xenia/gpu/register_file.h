@@ -36,6 +36,10 @@ class RegisterFile {
   RegisterFile();
 
   static const RegisterInfo* GetRegisterInfo(uint32_t index);
+  // XeniaDestiny (DP-1): whether GetRegisterInfo knows the register, from a
+  // bit table (GetRegisterInfo's switch is a jump table of ~0x5000 entries,
+  // 5 % of the command processor thread when called on every write).
+  static bool IsKnownRegister(uint32_t index);
 
   static constexpr size_t kRegisterCount = 0x5003;
   uint32_t values[kRegisterCount];

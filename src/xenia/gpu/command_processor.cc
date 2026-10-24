@@ -35,6 +35,18 @@
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/user_module.h"
 
+// XeniaDestiny (DP-1, research/perf/NOTES_DP.md): the 2026-10-24 Windows
+// laptop profile at a busy view (the shipyard): the command processor thread
+// was busy the whole frame, ~15 % of it in register writes - a virtual
+// WriteRegister per dword of every type-0 / SET_CONSTANT packet, each with a
+// GetRegisterInfo lookup.
+DEFINE_bool(xdr_register_bulk, true,
+            "XeniaDestiny: store consecutive register writes (type-0 packets, "
+            "SET_CONSTANT, LOAD_ALU_CONSTANT) in bulk when no register in the "
+            "range has a side effect; false = one WriteRegister call per "
+            "register (upstream).",
+            "GPU");
+
 namespace xe {
 namespace gpu {
 
@@ -614,7 +626,7 @@ void CommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
 
   // Volatile for the WAIT_REG_MEM loop.
   const_cast<volatile uint32_t&>(regs.values[index]) = value;
-  if (!regs.GetRegisterInfo(index)) {
+  if (!RegisterFile::IsKnownRegister(index)) {  // XeniaDestiny (DP-1)
     XELOGW("GPU: Write to unknown register ({:04X} = {:08X})", index, value);
   }
 
@@ -756,6 +768,90 @@ void CommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
           OnGammaRamp256EntryTableValueWritten();
         }
       } break;
+    }
+  }
+}
+
+// XeniaDestiny (DP-1): see the declaration.
+void CommandProcessor::WriteRegisterRange(uint32_t first,
+                                          const uint32_t* values,
+                                          uint32_t count) {
+  for (uint32_t i = 0; i < count; ++i) {
+    WriteRegister(first + i, values[i]);
+  }
+}
+
+void CommandProcessor::WriteRegisterRangeFromRing(RingBuffer* reader,
+                                                  uint32_t first,
+                                                  uint32_t count) {
+  if (!cvars::xdr_register_bulk) {
+    for (uint32_t i = 0; i < count; ++i) {
+      WriteRegister(first + i, reader->ReadAndSwap<uint32_t>());
+    }
+    return;
+  }
+  uint32_t chunk[256];
+  while (count) {
+    uint32_t n = std::min(count, uint32_t(xe::countof(chunk)));
+    reader->Read(chunk, n * sizeof(uint32_t));
+    for (uint32_t i = 0; i < n; ++i) {
+      chunk[i] = xe::byte_swap(chunk[i]);
+    }
+    WriteRegisterRange(first, chunk, n);
+    first += n;
+    count -= n;
+  }
+}
+
+void CommandProcessor::WriteRegisterRangeFromGuest(uint32_t guest_address,
+                                                   uint32_t first,
+                                                   uint32_t count) {
+  if (!cvars::xdr_register_bulk) {
+    for (uint32_t i = 0; i < count; ++i) {
+      WriteRegister(first + i,
+                    xe::load_and_swap<uint32_t>(
+                        memory_->TranslatePhysical(guest_address + i * 4)));
+    }
+    return;
+  }
+  uint32_t chunk[256];
+  while (count) {
+    uint32_t n = std::min(count, uint32_t(xe::countof(chunk)));
+    for (uint32_t i = 0; i < n; ++i) {
+      chunk[i] = xe::load_and_swap<uint32_t>(
+          memory_->TranslatePhysical(guest_address + i * 4));
+    }
+    WriteRegisterRange(first, chunk, n);
+    guest_address += n * 4;
+    first += n;
+    count -= n;
+  }
+}
+
+// Whether [first, end) holds no register that CommandProcessor::WriteRegister
+// does more for than store it: the scratch registers, COHER_STATUS_HOST and
+// the gamma ramp (DC_LUT_*) ports.
+bool CommandProcessor::XdrRegisterRangeIsPlain(uint32_t first, uint32_t end) {
+  auto overlaps = [first, end](uint32_t lo, uint32_t hi) {
+    return first <= hi && end > lo;
+  };
+  return end <= RegisterFile::kRegisterCount && first < end &&
+         !overlaps(XE_GPU_REG_SCRATCH_REG0, XE_GPU_REG_SCRATCH_REG7) &&
+         !overlaps(XE_GPU_REG_COHER_STATUS_HOST, XE_GPU_REG_COHER_STATUS_HOST) &&
+         !overlaps(XE_GPU_REG_DC_LUT_RW_INDEX, XE_GPU_REG_DC_LUT_30_COLOR);
+}
+
+// The store and the unknown-register warning of WriteRegister for a plain
+// range.
+void CommandProcessor::XdrStoreRegisterRange(uint32_t first,
+                                             const uint32_t* values,
+                                             uint32_t count) {
+  std::memcpy(&register_file_->values[first], values,
+              count * sizeof(uint32_t));
+  for (uint32_t i = 0; i < count; ++i) {
+    if (!RegisterFile::IsKnownRegister(first + i)) {
+      XELOGW("GPU: Write to unknown register ({:04X} = {:08X})", first + i,
+             values[i]);
     }
   }
 }
@@ -927,10 +1023,14 @@ bool CommandProcessor::ExecutePacketType0(RingBuffer* reader, uint32_t packet) {
 
   uint32_t base_index = (packet & 0x7FFF);
   uint32_t write_one_reg = (packet >> 15) & 0x1;
-  for (uint32_t m = 0; m < count; m++) {
-    uint32_t reg_data = reader->ReadAndSwap<uint32_t>();
-    uint32_t target_index = write_one_reg ? base_index : base_index + m;
-    WriteRegister(target_index, reg_data);
+  if (!write_one_reg) {
+    // XeniaDestiny (DP-1)
+    WriteRegisterRangeFromRing(reader, base_index, count);
+  } else {
+    for (uint32_t m = 0; m < count; m++) {
+      uint32_t reg_data = reader->ReadAndSwap<uint32_t>();
+      WriteRegister(base_index, reg_data);
+    }
   }
 
   trace_writer_.WritePacketEnd();
@@ -1858,10 +1958,7 @@ bool CommandProcessor::ExecutePacketType3_SET_CONSTANT(RingBuffer* reader,
       reader->AdvanceRead((count - 1) * sizeof(uint32_t));
       return true;
   }
-  for (uint32_t n = 0; n < count - 1; n++, index++) {
-    uint32_t data = reader->ReadAndSwap<uint32_t>();
-    WriteRegister(index, data);
-  }
+  WriteRegisterRangeFromRing(reader, index, count - 1);  // XeniaDestiny (DP-1)
   return true;
 }
 
@@ -1870,10 +1967,7 @@ bool CommandProcessor::ExecutePacketType3_SET_CONSTANT2(RingBuffer* reader,
                                                         uint32_t count) {
   uint32_t offset_type = reader->ReadAndSwap<uint32_t>();
   uint32_t index = offset_type & 0xFFFF;
-  for (uint32_t n = 0; n < count - 1; n++, index++) {
-    uint32_t data = reader->ReadAndSwap<uint32_t>();
-    WriteRegister(index, data);
-  }
+  WriteRegisterRangeFromRing(reader, index, count - 1);  // XeniaDestiny (DP-1)
   return true;
 }
 
@@ -1909,11 +2003,7 @@ bool CommandProcessor::ExecutePacketType3_LOAD_ALU_CONSTANT(RingBuffer* reader,
       return true;
   }
   trace_writer_.WriteMemoryRead(CpuToGpu(address), size_dwords * 4);
-  for (uint32_t n = 0; n < size_dwords; n++, index++) {
-    uint32_t data = xe::load_and_swap<uint32_t>(
-        memory_->TranslatePhysical(address + n * 4));
-    WriteRegister(index, data);
-  }
+  WriteRegisterRangeFromGuest(address, index, size_dwords);  // XeniaDestiny (DP-1)
   return true;
 }
 
@@ -1921,10 +2011,7 @@ bool CommandProcessor::ExecutePacketType3_SET_SHADER_CONSTANTS(
     RingBuffer* reader, uint32_t packet, uint32_t count) {
   uint32_t offset_type = reader->ReadAndSwap<uint32_t>();
   uint32_t index = offset_type & 0xFFFF;
-  for (uint32_t n = 0; n < count - 1; n++, index++) {
-    uint32_t data = reader->ReadAndSwap<uint32_t>();
-    WriteRegister(index, data);
-  }
+  WriteRegisterRangeFromRing(reader, index, count - 1);  // XeniaDestiny (DP-1)
   return true;
 }
 

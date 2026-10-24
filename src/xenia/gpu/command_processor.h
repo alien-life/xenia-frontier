@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "xenia/base/cvar.h"  // XeniaDestiny (DP-1)
 #include "xenia/base/ring_buffer.h"
 #include "xenia/base/threading.h"
 #include "xenia/gpu/register_file.h"
@@ -28,6 +29,9 @@
 #include "xenia/kernel/xthread.h"
 #include "xenia/memory.h"
 #include "xenia/ui/presenter.h"
+
+// XeniaDestiny (DP-1): bulk register writes (CommandProcessor::WriteRegisterRange).
+DECLARE_bool(xdr_register_bulk);
 
 namespace xe {
 
@@ -282,6 +286,20 @@ class CommandProcessor {
   virtual void ShutdownContext() = 0;
 
   virtual void WriteRegister(uint32_t index, uint32_t value);
+  // XeniaDestiny (DP-1, research/perf/NOTES_DP.md): consecutive register
+  // writes (type-0 packets, SET_CONSTANT, LOAD_ALU_CONSTANT), values in host
+  // byte order. The base writes them one by one through WriteRegister, as
+  // upstream did; a backend may store a range in bulk when no register in it
+  // has a side effect in the base (XdrRegisterRangeIsPlain).
+  virtual void WriteRegisterRange(uint32_t first, const uint32_t* values,
+                                  uint32_t count);
+  void WriteRegisterRangeFromRing(RingBuffer* reader, uint32_t first,
+                                  uint32_t count);
+  void WriteRegisterRangeFromGuest(uint32_t guest_address, uint32_t first,
+                                   uint32_t count);
+  static bool XdrRegisterRangeIsPlain(uint32_t first, uint32_t end);
+  void XdrStoreRegisterRange(uint32_t first, const uint32_t* values,
+                             uint32_t count);
 
   const reg::DC_LUT_30_COLOR* gamma_ramp_256_entry_table() const {
     return gamma_ramp_256_entry_table_;

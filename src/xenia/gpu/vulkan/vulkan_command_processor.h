@@ -261,6 +261,8 @@ class VulkanCommandProcessor : public CommandProcessor {
   void ShutdownContext() override;
 
   void WriteRegister(uint32_t index, uint32_t value) override;
+  void WriteRegisterRange(uint32_t first, const uint32_t* values,
+                          uint32_t count) override;  // XeniaDestiny (DP-1)
 
   void OnGammaRamp256EntryTableValueWritten() override;
   void OnGammaRampPWLValueWritten() override;
