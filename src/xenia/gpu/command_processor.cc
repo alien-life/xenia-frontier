@@ -47,6 +47,17 @@ DEFINE_bool(xdr_register_bulk, true,
             "register (upstream).",
             "GPU");
 
+// XeniaDestiny (DP-2, research/perf/NOTES_DP2.md): the same profile spent
+// ~17 % of that thread replaying the frame's deferred Vulkan commands into the
+// driver at the swap.
+DEFINE_bool(xdr_replay_thread, false,
+            "XeniaDestiny: Vulkan - record the deferred command buffer into "
+            "the real one on a helper thread while the frame is built "
+            "(submission stays on the GPU command thread); false = recorded at "
+            "the end of each submission (upstream). Live: replay=0/1 in "
+            "state/xdr_gpu.ctl.",
+            "GPU");
+
 namespace xe {
 namespace gpu {
 
@@ -274,6 +285,10 @@ void XdrGpuOnSwap() {
           } else if (k == "drawmap") {
             g.draw_map_frames = uint32_t(value);
             g.draw_map_lines = 0;
+          } else if (k == "replay") {
+            // XeniaDestiny (DP-2): applies from the next submission.
+            cvars::xdr_replay_thread = value != 0;
+            XELOGI("XDR: gpu ctl replay {}", int(cvars::xdr_replay_thread));
           } else if (k == "smfast") {
             // XeniaDestiny (perf, CF2): live A/B of the lock-free shared
             // memory / texture cache checks (read on this thread only).

@@ -296,6 +296,9 @@ class VulkanCommandProcessor : public CommandProcessor {
   struct CommandBuffer {
     VkCommandPool pool;
     VkCommandBuffer buffer;
+    // XeniaDestiny (DP-2): from the same pool, submitted before buffer when
+    // the streamed buffer needs commands known only at its end.
+    VkCommandBuffer xdr_prologue = VK_NULL_HANDLE;
   };
 
   struct SparseBufferBind {
@@ -595,6 +598,17 @@ class VulkanCommandProcessor : public CommandProcessor {
   std::vector<CommandBuffer> command_buffers_writable_;
   std::deque<std::pair<uint64_t, CommandBuffer>> command_buffers_submitted_;
   DeferredCommandBuffer deferred_command_buffer_;
+  // XeniaDestiny (DP-2): the command buffer the replay thread records into
+  // (taken out of command_buffers_writable_ while streaming).
+  bool XdrStreamBeginSubmission();
+  CommandBuffer xdr_stream_command_buffer_ = {};
+  // --xdr_replay_stats=<frames>: "XDR: replay" line every that many frames.
+  uint32_t xdr_replay_stats_every_ = 0;
+  struct XdrReplayStats {
+    uint64_t frames, submissions, streamed, parked, cp_ticks, worker_ticks,
+        grace_ticks, elements;
+  };
+  XdrReplayStats xdr_replay_stats_ = {};
 
   std::vector<VkSparseMemoryBind> sparse_memory_binds_;
   std::vector<SparseBufferBind> sparse_buffer_binds_;

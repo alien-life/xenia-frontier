@@ -10,14 +10,19 @@
 #ifndef XENIA_GPU_VULKAN_DEFERRED_COMMAND_BUFFER_H_
 #define XENIA_GPU_VULKAN_DEFERRED_COMMAND_BUFFER_H_
 
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #include "xenia/base/assert.h"
 #include "xenia/base/math.h"
 #include "xenia/ui/vulkan/vulkan_api.h"
+#include "xenia/ui/vulkan/vulkan_device.h"  // XeniaDestiny (DP-2)
 
 namespace xe {
 namespace gpu {
@@ -29,9 +34,40 @@ class DeferredCommandBuffer {
  public:
   DeferredCommandBuffer(const VulkanCommandProcessor& command_processor,
                         size_t initial_size_bytes = 1024 * 1024);
+  ~DeferredCommandBuffer();  // XeniaDestiny (DP-2)
 
   void Reset();
   void Execute(VkCommandBuffer command_buffer);
+
+  // XeniaDestiny (DP-2): streamed replay. Reset(true) stores the commands in
+  // blocks that never move; XdrStreamBegin hands a begun command buffer to the
+  // replay thread, which records the commands published by XdrStreamPublish
+  // while the command processor keeps appending. XdrStreamFinish publishes the
+  // rest and waits until all is recorded (the caller then ends and submits the
+  // command buffer). The replay thread stops at a pipeline handle that is not
+  // created yet and decides on it only after XdrStreamFinish (as Execute does).
+  void Reset(bool xdr_chunked);
+  bool xdr_chunked() const { return xdr_chunked_; }
+  bool xdr_streaming() const { return xdr_streaming_; }
+  void XdrStreamBegin(VkCommandBuffer command_buffer);
+  void XdrStreamPublish() {
+    if (!xdr_streaming_) {
+      return;
+    }
+    xdr_committed_.store(xdr_written_, std::memory_order_release);
+    if (xdr_written_ - xdr_last_wake_ >= kXdrWakeElements) {
+      XdrWake();
+    }
+  }
+  struct XdrStreamResult {
+    uint64_t worker_ticks;  // replay thread busy
+    uint64_t grace_ticks;   // of which waiting for late pipelines
+    uint64_t elements;
+    uint32_t draws_skipped;
+    bool parked;  // stopped at a pipeline not created yet
+  };
+  XdrStreamResult XdrStreamFinish(bool abort = false);
+  void XdrStopThread();
 
   // render_pass_begin->pNext of all barriers must be null.
   void CmdVkBeginRenderPass(const VkRenderPassBeginInfo* render_pass_begin,
@@ -445,6 +481,7 @@ class DeferredCommandBuffer {
     kVkSetStencilWriteMask,
     kVkSetViewport,
     kXdrBindPipelineHandle,  // XeniaDestiny
+    kXdrBlockEnd,            // XeniaDestiny (DP-2): continue in the next block
   };
 
   struct CommandHeader {
@@ -625,10 +662,73 @@ class DeferredCommandBuffer {
 
   void* WriteCommand(Command command, size_t arguments_size_bytes);
 
+  // XeniaDestiny (DP-2)
+  void ExecuteCommand(const ui::vulkan::VulkanDevice::Functions& dfn,
+                      const CommandHeader& header, const uintmax_t* stream,
+                      VkCommandBuffer command_buffer, bool& skip_graphics_draws,
+                      uint32_t& draws_skipped);
+  void* XdrWriteCommandChunked(Command command,
+                               size_t arguments_size_elements);
+  struct XdrBlock {
+    uintmax_t* data;
+    size_t capacity;  // elements
+    XdrBlock* next;
+  };
+  XdrBlock* XdrNewBlock(size_t capacity);
+  struct XdrReader {
+    const XdrBlock* block;
+    size_t position;    // elements in the block
+    uint64_t consumed;  // logical elements (xdr_written_ units)
+  };
+  // After the end of the submission, a pipeline still being created is waited
+  // for until Execute would have read its handle: the end of the submission
+  // plus the replay time up to it (base + busy time since start).
+  struct XdrGrace {
+    uint64_t base;
+    uint64_t start;
+    uint64_t waited;
+  };
+  // Records the commands up to the logical position end. Returns false if it
+  // stopped before a pipeline handle that is still null (stop_at_unready).
+  bool XdrReplay(VkCommandBuffer command_buffer, XdrReader& reader,
+                 uint64_t end, bool stop_at_unready, bool& skip_graphics_draws,
+                 uint32_t& draws_skipped, XdrGrace* grace = nullptr);
+  void XdrWake();
+  void XdrThreadMain();
+
+  static constexpr size_t kXdrBlockElements = 64 * 1024;  // 512 KB
+  static constexpr uint64_t kXdrWakeElements = 4 * 1024;  // 32 KB
+
   const VulkanCommandProcessor& command_processor_;
 
   // uintmax_t to ensure uint64_t and pointer alignment of all structures.
   std::vector<uintmax_t> command_stream_;
+
+  // XeniaDestiny (DP-2): block storage (command processor side).
+  bool xdr_chunked_ = false;
+  bool xdr_streaming_ = false;
+  XdrBlock* xdr_first_block_ = nullptr;
+  XdrBlock* xdr_write_block_ = nullptr;
+  size_t xdr_write_position_ = 0;
+  uint64_t xdr_written_ = 0;
+  uint64_t xdr_last_wake_ = 0;
+  // Shared with the replay thread.
+  std::atomic<uint64_t> xdr_committed_{0};
+  std::atomic<bool> xdr_final_{false};
+  uint64_t xdr_final_ticks_ = 0;  // written before xdr_final_
+  std::atomic<bool> xdr_abort_{false};
+  std::atomic<bool> xdr_sleeping_{false};
+  std::mutex xdr_mutex_;
+  std::condition_variable xdr_worker_cv_;
+  std::condition_variable xdr_done_cv_;
+  bool xdr_job_ = false;   // xdr_mutex_
+  bool xdr_done_ = false;  // xdr_mutex_
+  bool xdr_stop_ = false;  // xdr_mutex_
+  std::thread xdr_thread_;
+  // Replay thread's job, written before xdr_job_ is set.
+  VkCommandBuffer xdr_job_command_buffer_ = VK_NULL_HANDLE;
+  XdrReader xdr_job_reader_ = {};
+  XdrStreamResult xdr_job_result_ = {};
 };
 
 }  // namespace vulkan

@@ -62,6 +62,12 @@ DEFINE_uint32(xdr_draw_scale_vram_per_area_mb, 930,
               "XeniaDestiny: estimated extra video memory per extra unit of "
               "draw resolution scale area (2x2 = 3 units, 3x3 = 8 units).",
               "GPU");
+// XeniaDestiny (DP-2)
+DEFINE_uint32(xdr_replay_stats, 0,
+              "XeniaDestiny: every that many frames, log the deferred command "
+              "replay's cost on the GPU command thread and the replay thread "
+              "(\"XDR: replay\"); 0 = off.",
+              "GPU");
 
 namespace xe {
 namespace gpu {
@@ -563,6 +569,12 @@ bool VulkanCommandProcessor::SetupContext() {
 
   // XeniaDestiny (SC-B): the shader-creation hook (--xdr_shader_hook), before the title runs.
   xdr_shader_hook::Install();
+
+  // XeniaDestiny (DP-2): --xdr_replay_stats=<frames> logs the replay cost.
+  xdr_replay_stats_every_ = cvars::xdr_replay_stats;
+  xdr_replay_stats_ = {};
+  XELOGI("XDR: replay thread {} (xdr_replay_thread)",
+         cvars::xdr_replay_thread ? "on" : "off");
 
   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
@@ -1548,6 +1560,13 @@ bool VulkanCommandProcessor::SetupContext() {
 
 void VulkanCommandProcessor::ShutdownContext() {
   AwaitAllQueueOperationsCompletion();
+
+  // XeniaDestiny (DP-2): a stream left open (device lost) is dropped.
+  if (deferred_command_buffer_.xdr_streaming()) {
+    deferred_command_buffer_.XdrStreamFinish(true);
+    command_buffers_writable_.push_back(xdr_stream_command_buffer_);
+  }
+  deferred_command_buffer_.XdrStopThread();
 
   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
@@ -2922,6 +2941,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
 
   ++XdrFrame().draws;  // XeniaDestiny (AU2): per-frame draw count (read only by the XDR_AUDIO_DIAG probe)
+  // XeniaDestiny (DP-2): everything recorded so far is complete.
+  deferred_command_buffer_.XdrStreamPublish();
 
   const RegisterFile& regs = *register_file_;
 
@@ -3730,6 +3751,8 @@ bool VulkanCommandProcessor::IssueCopy() {
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
+  // XeniaDestiny (DP-2): everything recorded so far is complete.
+  deferred_command_buffer_.XdrStreamPublish();
   ++XdrFrame().resolves;  // XeniaDestiny (SC-B)
 
   if (!BeginSubmission(true)) {
@@ -4781,7 +4804,12 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
     // Start a new deferred command buffer - will submit it to the real one in
     // the end of the submission (when async pipeline object creation requests
     // are fulfilled).
-    deferred_command_buffer_.Reset();
+    // XeniaDestiny (DP-2): or record it on the replay thread meanwhile.
+    bool xdr_stream = cvars::xdr_replay_thread;
+    deferred_command_buffer_.Reset(xdr_stream);
+    if (xdr_stream) {
+      XdrStreamBeginSubmission();
+    }
 
     // Reset cached state of the command buffer.
     dynamic_viewport_update_needed_ = true;
@@ -4880,6 +4908,54 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
   return true;
 }
 
+// XeniaDestiny (DP-2): a writable command buffer, reset and begun on this
+// thread, handed to the replay thread for this submission. On failure the
+// stored commands are executed at the end of the submission as usual.
+bool VulkanCommandProcessor::XdrStreamBeginSubmission() {
+  ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  CommandBuffer command_buffer;
+  if (!command_buffers_writable_.empty()) {
+    command_buffer = command_buffers_writable_.back();
+  } else {
+    VkCommandPoolCreateInfo command_pool_create_info = {
+        VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    command_pool_create_info.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+    command_pool_create_info.queueFamilyIndex =
+        vulkan_device->queue_family_graphics_compute();
+    if (dfn.vkCreateCommandPool(device, &command_pool_create_info, nullptr,
+                                &command_buffer.pool) != VK_SUCCESS) {
+      return false;
+    }
+    VkCommandBufferAllocateInfo command_buffer_allocate_info = {
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    command_buffer_allocate_info.commandPool = command_buffer.pool;
+    command_buffer_allocate_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    command_buffer_allocate_info.commandBufferCount = 1;
+    if (dfn.vkAllocateCommandBuffers(device, &command_buffer_allocate_info,
+                                     &command_buffer.buffer) != VK_SUCCESS) {
+      dfn.vkDestroyCommandPool(device, command_buffer.pool, nullptr);
+      return false;
+    }
+    command_buffers_writable_.push_back(command_buffer);
+  }
+  if (dfn.vkResetCommandPool(device, command_buffer.pool, 0) != VK_SUCCESS) {
+    return false;
+  }
+  VkCommandBufferBeginInfo command_buffer_begin_info = {
+      VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  command_buffer_begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  if (dfn.vkBeginCommandBuffer(command_buffer.buffer,
+                               &command_buffer_begin_info) != VK_SUCCESS) {
+    return false;
+  }
+  command_buffers_writable_.pop_back();
+  xdr_stream_command_buffer_ = command_buffer;
+  deferred_command_buffer_.XdrStreamBegin(command_buffer.buffer);
+  return true;
+}
+
 bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
   ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
@@ -4900,7 +4976,8 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
       }
       semaphores_free_.push_back(semaphore);
     }
-    if (command_buffers_writable_.empty()) {
+    if (!deferred_command_buffer_.xdr_streaming() &&  // XeniaDestiny (DP-2)
+        command_buffers_writable_.empty()) {
       CommandBuffer command_buffer;
       VkCommandPoolCreateInfo command_pool_create_info;
       command_pool_create_info.sType =
@@ -5008,43 +5085,125 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
 
     SubmitBarriers(true);
 
-    assert_false(command_buffers_writable_.empty());
-    CommandBuffer command_buffer = command_buffers_writable_.back();
-    if (dfn.vkResetCommandPool(device, command_buffer.pool, 0) != VK_SUCCESS) {
-      XELOGE("Failed to reset a Vulkan command pool");
-      return false;
-    }
-    VkCommandBufferBeginInfo command_buffer_begin_info;
-    command_buffer_begin_info.sType =
-        VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    command_buffer_begin_info.pNext = nullptr;
-    command_buffer_begin_info.flags =
-        VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    command_buffer_begin_info.pInheritanceInfo = nullptr;
-    if (dfn.vkBeginCommandBuffer(command_buffer.buffer,
-                                 &command_buffer_begin_info) != VK_SUCCESS) {
-      XELOGE("Failed to begin a Vulkan command buffer");
-      return false;
-    }
-    // XeniaDestiny: reset the viz query slots this submission uses, before
-    // its commands (outside any render pass).
-    if (xdr_viz_query_pool_ != VK_NULL_HANDLE &&
-        xdr_viz_slot_reset_ < xdr_viz_slot_alloc_) {
-      uint32_t first = uint32_t(xdr_viz_slot_reset_ % kXdrVizQuerySlots);
-      uint32_t count = uint32_t(xdr_viz_slot_alloc_ - xdr_viz_slot_reset_);
-      uint32_t first_part = std::min(count, kXdrVizQuerySlots - first);
-      dfn.vkCmdResetQueryPool(command_buffer.buffer, xdr_viz_query_pool_,
-                              first, first_part);
-      if (count > first_part) {
-        dfn.vkCmdResetQueryPool(command_buffer.buffer, xdr_viz_query_pool_, 0,
-                                count - first_part);
+    // XeniaDestiny (DP-2): the replay thread has recorded the commands so far;
+    // wait for the rest. The viz query reset goes into a prologue command
+    // buffer submitted first.
+    uint64_t xdr_replay_start =
+        xdr_replay_stats_every_ ? Clock::QueryHostTickCount() : 0;
+    const bool xdr_streamed = deferred_command_buffer_.xdr_streaming();
+    CommandBuffer command_buffer;
+    VkCommandBuffer xdr_submit_buffers[2];
+    uint32_t xdr_submit_buffer_count = 1;
+    if (xdr_streamed) {
+      DeferredCommandBuffer::XdrStreamResult xdr_result =
+          deferred_command_buffer_.XdrStreamFinish();
+      command_buffer = xdr_stream_command_buffer_;
+      bool xdr_ok = true;
+      if (xdr_viz_query_pool_ != VK_NULL_HANDLE &&
+          xdr_viz_slot_reset_ < xdr_viz_slot_alloc_) {
+        if (command_buffer.xdr_prologue == VK_NULL_HANDLE) {
+          VkCommandBufferAllocateInfo prologue_allocate_info = {
+              VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+          prologue_allocate_info.commandPool = command_buffer.pool;
+          prologue_allocate_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+          prologue_allocate_info.commandBufferCount = 1;
+          if (dfn.vkAllocateCommandBuffers(device, &prologue_allocate_info,
+                                           &command_buffer.xdr_prologue) !=
+              VK_SUCCESS) {
+            command_buffer.xdr_prologue = VK_NULL_HANDLE;
+          }
+        }
+        VkCommandBufferBeginInfo prologue_begin_info = {
+            VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        prologue_begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        xdr_ok = command_buffer.xdr_prologue != VK_NULL_HANDLE &&
+                 dfn.vkBeginCommandBuffer(command_buffer.xdr_prologue,
+                                          &prologue_begin_info) == VK_SUCCESS;
+        if (xdr_ok) {
+          uint32_t first = uint32_t(xdr_viz_slot_reset_ % kXdrVizQuerySlots);
+          uint32_t count = uint32_t(xdr_viz_slot_alloc_ - xdr_viz_slot_reset_);
+          uint32_t first_part = std::min(count, kXdrVizQuerySlots - first);
+          dfn.vkCmdResetQueryPool(command_buffer.xdr_prologue,
+                                  xdr_viz_query_pool_, first, first_part);
+          if (count > first_part) {
+            dfn.vkCmdResetQueryPool(command_buffer.xdr_prologue,
+                                    xdr_viz_query_pool_, 0, count - first_part);
+          }
+          xdr_ok = dfn.vkEndCommandBuffer(command_buffer.xdr_prologue) ==
+                   VK_SUCCESS;
+        }
+        if (xdr_ok) {
+          xdr_submit_buffers[0] = command_buffer.xdr_prologue;
+          xdr_submit_buffer_count = 2;
+        }
       }
-      xdr_viz_slot_reset_ = xdr_viz_slot_alloc_;
-    }
-    deferred_command_buffer_.Execute(command_buffer.buffer);
-    if (dfn.vkEndCommandBuffer(command_buffer.buffer) != VK_SUCCESS) {
-      XELOGE("Failed to end a Vulkan command buffer");
-      return false;
+      xdr_submit_buffers[xdr_submit_buffer_count - 1] = command_buffer.buffer;
+      if (xdr_ok &&
+          dfn.vkEndCommandBuffer(command_buffer.buffer) != VK_SUCCESS) {
+        xdr_ok = false;
+      }
+      if (!xdr_ok) {
+        // Retried by the next EndSubmission on this thread (Execute of the
+        // stored commands into this pool, reset).
+        XELOGE("XDR: replay: failed to finish the streamed command buffer");
+        command_buffers_writable_.push_back(command_buffer);
+        return false;
+      }
+      if (xdr_submit_buffer_count == 2) {
+        xdr_viz_slot_reset_ = xdr_viz_slot_alloc_;
+      }
+      if (xdr_replay_stats_every_) {
+        ++xdr_replay_stats_.streamed;
+        xdr_replay_stats_.parked += uint64_t(xdr_result.parked);
+        xdr_replay_stats_.worker_ticks += xdr_result.worker_ticks;
+        xdr_replay_stats_.grace_ticks += xdr_result.grace_ticks;
+        xdr_replay_stats_.elements += xdr_result.elements;
+      }
+    } else {
+      assert_false(command_buffers_writable_.empty());
+      command_buffer = command_buffers_writable_.back();
+      if (dfn.vkResetCommandPool(device, command_buffer.pool, 0) != VK_SUCCESS) {
+        XELOGE("Failed to reset a Vulkan command pool");
+        return false;
+      }
+      VkCommandBufferBeginInfo command_buffer_begin_info;
+      command_buffer_begin_info.sType =
+          VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+      command_buffer_begin_info.pNext = nullptr;
+      command_buffer_begin_info.flags =
+          VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+      command_buffer_begin_info.pInheritanceInfo = nullptr;
+      if (dfn.vkBeginCommandBuffer(command_buffer.buffer,
+                                   &command_buffer_begin_info) != VK_SUCCESS) {
+        XELOGE("Failed to begin a Vulkan command buffer");
+        return false;
+      }
+      // XeniaDestiny: reset the viz query slots this submission uses, before
+      // its commands (outside any render pass).
+      if (xdr_viz_query_pool_ != VK_NULL_HANDLE &&
+          xdr_viz_slot_reset_ < xdr_viz_slot_alloc_) {
+        uint32_t first = uint32_t(xdr_viz_slot_reset_ % kXdrVizQuerySlots);
+        uint32_t count = uint32_t(xdr_viz_slot_alloc_ - xdr_viz_slot_reset_);
+        uint32_t first_part = std::min(count, kXdrVizQuerySlots - first);
+        dfn.vkCmdResetQueryPool(command_buffer.buffer, xdr_viz_query_pool_,
+                                first, first_part);
+        if (count > first_part) {
+          dfn.vkCmdResetQueryPool(command_buffer.buffer, xdr_viz_query_pool_, 0,
+                                  count - first_part);
+        }
+        xdr_viz_slot_reset_ = xdr_viz_slot_alloc_;
+      }
+      deferred_command_buffer_.Execute(command_buffer.buffer);
+      if (dfn.vkEndCommandBuffer(command_buffer.buffer) != VK_SUCCESS) {
+        XELOGE("Failed to end a Vulkan command buffer");
+        return false;
+      }
+      xdr_submit_buffers[0] = command_buffer.buffer;
+    }  // XeniaDestiny (DP-2): !xdr_streamed
+    if (xdr_replay_stats_every_) {
+      ++xdr_replay_stats_.submissions;
+      xdr_replay_stats_.cp_ticks +=
+          Clock::QueryHostTickCount() - xdr_replay_start;
     }
 
     const uint64_t submission_index = GetCurrentSubmission();
@@ -5057,8 +5216,8 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
       submit_info.pWaitDstStageMask =
           current_submission_wait_stage_masks_.data();
     }
-    submit_info.commandBufferCount = 1;
-    submit_info.pCommandBuffers = &command_buffer.buffer;
+    submit_info.commandBufferCount = xdr_submit_buffer_count;
+    submit_info.pCommandBuffers = xdr_submit_buffers;
     const VkResult submit_result = completion_timeline_.AcquireFenceAndSubmit(
         vulkan_device->queue_family_graphics_compute(), 0, 1, &submit_info);
     if (submit_result != VK_SUCCESS) {
@@ -5067,6 +5226,9 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
       if (vulkan_device->IsLost() && !device_lost_) {
         device_lost_ = true;
         graphics_system_->OnHostGpuLossFromAnyThread(true);
+      }
+      if (xdr_streamed) {
+        command_buffers_writable_.push_back(command_buffer);  // DP-2
       }
       return false;
     }
@@ -5077,7 +5239,9 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
     }
     current_submission_wait_semaphores_.clear();
     command_buffers_submitted_.emplace_back(submission_index, command_buffer);
-    command_buffers_writable_.pop_back();
+    if (!xdr_streamed) {  // XeniaDestiny (DP-2): taken out at the beginning
+      command_buffers_writable_.pop_back();
+    }
 
     submission_open_ = false;
   }
@@ -5087,6 +5251,25 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
     // Submission already closed now, so minus 1.
     closed_frame_submissions_[(frame_current_++) % kMaxFramesInFlight] =
         GetCurrentSubmission() - 1;
+
+    // XeniaDestiny (DP-2): replay cost on this thread vs the replay thread.
+    if (xdr_replay_stats_every_ &&
+        ++xdr_replay_stats_.frames >= xdr_replay_stats_every_) {
+      const XdrReplayStats& rs = xdr_replay_stats_;
+      double ms_per_frame =
+          1000.0 / double(Clock::QueryHostTickFrequency()) / double(rs.frames);
+      XELOGI(
+          "XDR: replay {} frames: streamed {}/{} submissions (parked {}), "
+          "this thread {:.2f} ms/frame, replay thread {:.2f} ms/frame (late "
+          "pipeline waits {:.2f}), {} KB/frame, replay_thread {}",
+          rs.frames, rs.streamed, rs.submissions, rs.parked,
+          double(rs.cp_ticks) * ms_per_frame,
+          double(rs.worker_ticks) * ms_per_frame,
+          double(rs.grace_ticks) * ms_per_frame,
+          rs.elements * sizeof(uintmax_t) / 1024 / rs.frames,
+          int(cvars::xdr_replay_thread));
+      xdr_replay_stats_ = {};
+    }
 
     if (cache_clear_requested_ && AwaitAllQueueOperationsCompletion()) {
       cache_clear_requested_ = false;

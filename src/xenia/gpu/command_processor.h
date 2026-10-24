@@ -32,6 +32,8 @@
 
 // XeniaDestiny (DP-1): bulk register writes (CommandProcessor::WriteRegisterRange).
 DECLARE_bool(xdr_register_bulk);
+// XeniaDestiny (DP-2): Vulkan deferred command replay on its own thread.
+DECLARE_bool(xdr_replay_thread);
 
 namespace xe {
 

@@ -9,14 +9,20 @@
 
 #include "xenia/gpu/vulkan/deferred_command_buffer.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#if XE_ARCH_AMD64
+#include <immintrin.h>  // XeniaDestiny (DP-2): _mm_pause
+#endif
 
 #include "xenia/base/assert.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
+#include "xenia/base/clock.h"  // XeniaDestiny (DP-2)
 #include "xenia/base/profiling.h"
+#include "xenia/base/threading.h"  // XeniaDestiny (DP-2)
 #include "xenia/gpu/gpu_flags.h"
 #include "xenia/gpu/vulkan/vulkan_command_processor.h"
 
@@ -30,28 +36,81 @@ DeferredCommandBuffer::DeferredCommandBuffer(
   command_stream_.reserve(initial_size / sizeof(uintmax_t));
 }
 
-void DeferredCommandBuffer::Reset() { command_stream_.clear(); }
+DeferredCommandBuffer::~DeferredCommandBuffer() {
+  // XeniaDestiny (DP-2)
+  XdrStopThread();
+  XdrBlock* block = xdr_first_block_;
+  while (block) {
+    XdrBlock* next = block->next;
+    delete[] block->data;
+    delete block;
+    block = next;
+  }
+}
+
+void DeferredCommandBuffer::Reset() { Reset(false); }
+
+void DeferredCommandBuffer::Reset(bool xdr_chunked) {
+  assert_false(xdr_streaming_);
+  command_stream_.clear();
+  // XeniaDestiny (DP-2)
+  xdr_chunked_ = xdr_chunked;
+  if (xdr_chunked) {
+    if (!xdr_first_block_) {
+      xdr_first_block_ = XdrNewBlock(kXdrBlockElements);
+    }
+    xdr_write_block_ = xdr_first_block_;
+    xdr_write_position_ = 0;
+    xdr_written_ = 0;
+    xdr_last_wake_ = 0;
+  }
+}
 
 void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
 
-  const ui::vulkan::VulkanDevice::Functions& dfn =
-      command_processor_.GetVulkanDevice()->functions();
-  const uintmax_t* stream = command_stream_.data();
-  size_t stream_remaining = command_stream_.size();
   // XeniaDestiny: set while the bound graphics pipeline's creation failed
   // (kXdrBindPipelineHandle) - its draws are skipped, as a draw is when
   // VulkanPipelineCache::ConfigurePipeline fails.
+  const ui::vulkan::VulkanDevice::Functions& dfn =
+      command_processor_.GetVulkanDevice()->functions();
   bool xdr_skip_graphics_draws = false;
   uint32_t xdr_draws_skipped = 0;
-  while (stream_remaining) {
-    const CommandHeader& header =
-        *reinterpret_cast<const CommandHeader*>(stream);
-    stream += kCommandHeaderSizeElements;
-    stream_remaining -= kCommandHeaderSizeElements;
+  if (xdr_chunked_) {
+    // XeniaDestiny (DP-2): block storage replayed on this thread (the stream
+    // could not be handed to the replay thread, or its submission failed).
+    assert_false(xdr_streaming_);
+    XdrReader reader = {xdr_first_block_, 0, 0};
+    XdrReplay(command_buffer, reader, xdr_written_, false,
+              xdr_skip_graphics_draws, xdr_draws_skipped);
+  } else {
+    const uintmax_t* stream = command_stream_.data();
+    size_t stream_remaining = command_stream_.size();
+    while (stream_remaining) {
+      const CommandHeader& header =
+          *reinterpret_cast<const CommandHeader*>(stream);
+      stream += kCommandHeaderSizeElements;
+      stream_remaining -= kCommandHeaderSizeElements;
+      ExecuteCommand(dfn, header, stream, command_buffer,
+                     xdr_skip_graphics_draws, xdr_draws_skipped);
+      stream += header.arguments_size_elements;
+      stream_remaining -= header.arguments_size_elements;
+    }
+  }
+  if (xdr_draws_skipped) {
+    XELOGW("XDR: pipelines: {} draws skipped - their pipeline is not created (failed, or not ready yet)",
+           xdr_draws_skipped);
+  }
+}
 
+// XeniaDestiny (DP-2): one command of Execute's loop (unchanged).
+void DeferredCommandBuffer::ExecuteCommand(
+    const ui::vulkan::VulkanDevice::Functions& dfn, const CommandHeader& header,
+    const uintmax_t* stream, VkCommandBuffer command_buffer,
+    bool& xdr_skip_graphics_draws, uint32_t& xdr_draws_skipped) {
+  {
     switch (header.command) {
       case Command::kVkBeginRenderPass: {
         auto& args = *reinterpret_cast<const ArgsVkBeginRenderPass*>(stream);
@@ -349,13 +408,6 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
         assert_unhandled_case(header.command);
         break;
     }
-
-    stream += header.arguments_size_elements;
-    stream_remaining -= header.arguments_size_elements;
-  }
-  if (xdr_draws_skipped) {
-    XELOGW("XDR: pipelines: {} draws skipped - their pipeline is not created (failed, or not ready yet)",
-           xdr_draws_skipped);
   }
 }
 
@@ -415,6 +467,9 @@ void* DeferredCommandBuffer::WriteCommand(Command command,
                                           size_t arguments_size_bytes) {
   size_t arguments_size_elements =
       (arguments_size_bytes + sizeof(uintmax_t) - 1) / sizeof(uintmax_t);
+  if (xdr_chunked_) {
+    return XdrWriteCommandChunked(command, arguments_size_elements);
+  }
   size_t offset = command_stream_.size();
   command_stream_.resize(offset + kCommandHeaderSizeElements +
                          arguments_size_elements);
@@ -423,6 +478,273 @@ void* DeferredCommandBuffer::WriteCommand(Command command,
   header.command = command;
   header.arguments_size_elements = uint32_t(arguments_size_elements);
   return command_stream_.data() + (offset + kCommandHeaderSizeElements);
+}
+
+// XeniaDestiny (DP-2): block storage and the replay thread.
+
+DeferredCommandBuffer::XdrBlock* DeferredCommandBuffer::XdrNewBlock(
+    size_t capacity) {
+  XdrBlock* block = new XdrBlock;
+  block->data = new uintmax_t[capacity];
+  block->capacity = capacity;
+  block->next = nullptr;
+  return block;
+}
+
+void* DeferredCommandBuffer::XdrWriteCommandChunked(
+    Command command, size_t arguments_size_elements) {
+  // A block always keeps room for the kXdrBlockEnd header.
+  size_t size = kCommandHeaderSizeElements + arguments_size_elements;
+  XdrBlock* block = xdr_write_block_;
+  if (xdr_write_position_ + size + kCommandHeaderSizeElements >
+      block->capacity) {
+    CommandHeader& end_header = *reinterpret_cast<CommandHeader*>(
+        block->data + xdr_write_position_);
+    end_header.command = Command::kXdrBlockEnd;
+    end_header.arguments_size_elements = 0;
+    xdr_written_ += kCommandHeaderSizeElements;
+    XdrBlock* next = block->next;
+    if (!next || next->capacity < size + kCommandHeaderSizeElements) {
+      // Linked in before the reader can reach block's end (not published).
+      XdrBlock* inserted = XdrNewBlock(std::max(
+          kXdrBlockElements, size + kCommandHeaderSizeElements));
+      inserted->next = next;
+      block->next = inserted;
+      next = inserted;
+    }
+    block = next;
+    xdr_write_block_ = block;
+    xdr_write_position_ = 0;
+  }
+  CommandHeader& header =
+      *reinterpret_cast<CommandHeader*>(block->data + xdr_write_position_);
+  header.command = command;
+  header.arguments_size_elements = uint32_t(arguments_size_elements);
+  void* arguments =
+      block->data + (xdr_write_position_ + kCommandHeaderSizeElements);
+  xdr_write_position_ += size;
+  xdr_written_ += size;
+  return arguments;
+}
+
+bool DeferredCommandBuffer::XdrReplay(VkCommandBuffer command_buffer,
+                                      XdrReader& reader, uint64_t end,
+                                      bool stop_at_unready,
+                                      bool& skip_graphics_draws,
+                                      uint32_t& draws_skipped,
+                                      XdrGrace* grace) {
+  const ui::vulkan::VulkanDevice::Functions& dfn =
+      command_processor_.GetVulkanDevice()->functions();
+  while (reader.consumed < end) {
+    const uintmax_t* position = reader.block->data + reader.position;
+    const CommandHeader& header =
+        *reinterpret_cast<const CommandHeader*>(position);
+    if (header.command == Command::kXdrBlockEnd) {
+      reader.block = reader.block->next;
+      reader.position = 0;
+      reader.consumed += kCommandHeaderSizeElements;
+      continue;
+    }
+    const uintmax_t* arguments = position + kCommandHeaderSizeElements;
+    if (header.command == Command::kXdrBindPipelineHandle) {
+      const VkPipeline* handle =
+          reinterpret_cast<const ArgsXdrBindPipelineHandle*>(arguments)
+              ->pipeline_handle;
+      if (XdrLoadPipeline(handle) == VK_NULL_HANDLE) {
+        if (stop_at_unready) {
+          return false;
+        }
+        if (grace) {
+          uint64_t wait_start = xe::Clock::QueryHostTickCount();
+          uint64_t deadline =
+              grace->base + (wait_start - grace->start - grace->waited);
+          uint64_t now = wait_start;
+          while (now < deadline && XdrLoadPipeline(handle) == VK_NULL_HANDLE) {
+            std::this_thread::yield();
+            now = xe::Clock::QueryHostTickCount();
+          }
+          grace->waited += now - wait_start;
+        }
+      }
+    }
+    ExecuteCommand(dfn, header, arguments, command_buffer, skip_graphics_draws,
+                   draws_skipped);
+    size_t size = kCommandHeaderSizeElements + header.arguments_size_elements;
+    reader.position += size;
+    reader.consumed += size;
+  }
+  return true;
+}
+
+void DeferredCommandBuffer::XdrStreamBegin(VkCommandBuffer command_buffer) {
+  assert_true(xdr_chunked_);
+  assert_false(xdr_streaming_);
+  if (!xdr_thread_.joinable()) {
+    xdr_stop_ = false;
+    xdr_thread_ = std::thread([this]() { XdrThreadMain(); });
+  }
+  xdr_committed_.store(xdr_written_, std::memory_order_relaxed);
+  xdr_final_.store(false, std::memory_order_relaxed);
+  xdr_abort_.store(false, std::memory_order_relaxed);
+  xdr_job_command_buffer_ = command_buffer;
+  xdr_job_reader_ = {xdr_first_block_, 0, 0};
+  xdr_job_result_ = {};
+  xdr_last_wake_ = xdr_written_;
+  {
+    std::lock_guard<std::mutex> lock(xdr_mutex_);
+    xdr_job_ = true;
+    xdr_done_ = false;
+  }
+  xdr_worker_cv_.notify_one();
+  xdr_streaming_ = true;
+}
+
+void DeferredCommandBuffer::XdrWake() {
+  xdr_last_wake_ = xdr_written_;
+  // Pairs with the fence after the replay thread sets xdr_sleeping_: either
+  // it sees the new xdr_committed_, or this sees it sleeping.
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  if (xdr_sleeping_.load(std::memory_order_relaxed)) {
+    { std::lock_guard<std::mutex> lock(xdr_mutex_); }
+    xdr_worker_cv_.notify_one();
+  }
+}
+
+DeferredCommandBuffer::XdrStreamResult DeferredCommandBuffer::XdrStreamFinish(
+    bool abort) {
+  if (!xdr_streaming_) {
+    return {};
+  }
+  xdr_committed_.store(xdr_written_, std::memory_order_release);
+  if (abort) {
+    xdr_abort_.store(true, std::memory_order_release);
+  }
+  xdr_final_ticks_ = xe::Clock::QueryHostTickCount();
+  xdr_final_.store(true, std::memory_order_release);
+  { std::lock_guard<std::mutex> lock(xdr_mutex_); }
+  xdr_worker_cv_.notify_one();
+  {
+    std::unique_lock<std::mutex> lock(xdr_mutex_);
+    xdr_done_cv_.wait(lock, [this]() { return xdr_done_; });
+    xdr_done_ = false;
+  }
+  xdr_streaming_ = false;
+  xdr_job_command_buffer_ = VK_NULL_HANDLE;
+  if (!abort && xdr_job_result_.elements != xdr_written_) {
+    static uint32_t mismatch_lines = 0;
+    if (mismatch_lines < 20) {
+      ++mismatch_lines;
+      XELOGE("XDR: replay: {} of {} stream elements recorded",
+             xdr_job_result_.elements, xdr_written_);
+    }
+  }
+  if (xdr_job_result_.draws_skipped) {
+    XELOGW("XDR: pipelines: {} draws skipped - their pipeline is not created (failed, or not ready yet)",
+           xdr_job_result_.draws_skipped);
+  }
+  return xdr_job_result_;
+}
+
+void DeferredCommandBuffer::XdrThreadMain() {
+  xe::threading::set_name("GPU Replay");
+  for (;;) {
+    {
+      std::unique_lock<std::mutex> lock(xdr_mutex_);
+      xdr_worker_cv_.wait(lock, [this]() { return xdr_job_ || xdr_stop_; });
+      if (!xdr_job_) {
+        return;
+      }
+    }
+    VkCommandBuffer command_buffer = xdr_job_command_buffer_;
+    XdrReader& reader = xdr_job_reader_;
+    XdrStreamResult& result = xdr_job_result_;
+    bool skip_graphics_draws = false;
+    uint32_t draws_skipped = 0;
+    for (;;) {
+      if (xdr_abort_.load(std::memory_order_acquire)) {
+        break;
+      }
+      // final before committed: committed is complete once final is seen.
+      bool is_final = xdr_final_.load(std::memory_order_acquire);
+      uint64_t end = xdr_committed_.load(std::memory_order_acquire);
+      bool parked = false;
+      if (reader.consumed < end) {
+        uint64_t replay_start = xe::Clock::QueryHostTickCount();
+        // xdr_final_ticks_ is read only once xdr_final_ is seen.
+        XdrGrace grace = {
+            is_final ? xdr_final_ticks_ + result.worker_ticks : 0,
+            replay_start, 0};
+        bool all = XdrReplay(command_buffer, reader, end, !is_final,
+                             skip_graphics_draws, draws_skipped,
+                             is_final ? &grace : nullptr);
+        result.worker_ticks += xe::Clock::QueryHostTickCount() - replay_start;
+        result.grace_ticks += grace.waited;
+        if (all) {
+          continue;
+        }
+        // A pipeline still being created: recheck on the next wake, decide at
+        // the end of the submission.
+        parked = true;
+        result.parked = true;
+      } else if (is_final) {
+        break;
+      }
+      if (!parked) {
+        // Caught up: spin briefly before sleeping (the next draw is usually
+        // published within microseconds).
+        bool more = false;
+        for (uint32_t i = 0; i < 256; ++i) {
+#if XE_ARCH_AMD64
+          _mm_pause();
+#endif
+          if (xdr_committed_.load(std::memory_order_acquire) !=
+                  reader.consumed ||
+              xdr_final_.load(std::memory_order_acquire)) {
+            more = true;
+            break;
+          }
+        }
+        if (more) {
+          continue;
+        }
+      }
+      uint64_t seen = xdr_committed_.load(std::memory_order_relaxed);
+      xdr_sleeping_.store(true, std::memory_order_relaxed);
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      {
+        std::unique_lock<std::mutex> lock(xdr_mutex_);
+        xdr_worker_cv_.wait(lock, [this, seen, parked, &reader]() {
+          uint64_t committed = xdr_committed_.load(std::memory_order_acquire);
+          return xdr_final_.load(std::memory_order_acquire) ||
+                 (parked ? committed != seen : committed != reader.consumed);
+        });
+      }
+      xdr_sleeping_.store(false, std::memory_order_relaxed);
+    }
+    result.elements = reader.consumed;
+    result.draws_skipped = draws_skipped;
+    {
+      std::lock_guard<std::mutex> lock(xdr_mutex_);
+      xdr_job_ = false;
+      xdr_done_ = true;
+    }
+    xdr_done_cv_.notify_one();
+  }
+}
+
+void DeferredCommandBuffer::XdrStopThread() {
+  if (xdr_streaming_) {
+    XdrStreamFinish(true);
+  }
+  if (!xdr_thread_.joinable()) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(xdr_mutex_);
+    xdr_stop_ = true;
+  }
+  xdr_worker_cv_.notify_one();
+  xdr_thread_.join();
 }
 
 }  // namespace vulkan
