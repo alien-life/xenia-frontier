@@ -8,6 +8,7 @@
  */
 
 #include "xenia/gpu/vulkan/vulkan_render_target_cache.h"
+#include "xenia/gpu/vulkan/xdr_vram_stats.h"  // XeniaDestiny (XTC-FPS)
 
 #include <algorithm>
 #include <array>
@@ -1905,6 +1906,10 @@ VulkanRenderTargetCache::VulkanRenderTarget::~VulkanRenderTarget() {
   dfn.vkDestroyImageView(device, view_depth_color_, nullptr);
   dfn.vkDestroyImage(device, image_, nullptr);
   dfn.vkFreeMemory(device, memory_, nullptr);
+  // XeniaDestiny (XTC-FPS)
+  XdrVramStats& xdr_vram = XdrVram();
+  --xdr_vram.render_target_count;
+  xdr_vram.render_target_bytes -= xdr_memory_size;
 }
 
 bool VulkanRenderTargetCache::IsGammaFormatHostStorageSeparate() const {
@@ -1980,9 +1985,11 @@ RenderTargetCache::RenderTarget* VulkanRenderTargetCache::CreateRenderTarget(
   }
   VkImage image;
   VkDeviceMemory memory;
+  VkDeviceSize xdr_memory_size = 0;  // XeniaDestiny (XTC-FPS)
   if (!ui::vulkan::util::CreateDedicatedAllocationImage(
           vulkan_device, image_create_info,
-          ui::vulkan::util::MemoryPurpose::kDeviceLocal, image, memory)) {
+          ui::vulkan::util::MemoryPurpose::kDeviceLocal, image, memory,
+          nullptr, &xdr_memory_size)) {
     XELOGE(
         "VulkanRenderTarget: Failed to create a {}x{} {}xMSAA {} render target "
         "image",
@@ -2130,10 +2137,18 @@ RenderTargetCache::RenderTarget* VulkanRenderTargetCache::CreateRenderTarget(
   dfn.vkUpdateDescriptorSets(device, key.is_depth ? 2 : 1, descriptor_set_write,
                              0, nullptr);
 
-  return new VulkanRenderTarget(key, *this, image, memory, view_depth_color,
-                                view_depth_stencil, view_stencil,
-                                view_color_transfer_separate,
-                                descriptor_set_index_transfer_source);
+  // XeniaDestiny (XTC-FPS): host render targets are never destroyed before
+  // the cache is cleared; count them for the "XDR: vram" line.
+  VulkanRenderTarget* xdr_render_target = new VulkanRenderTarget(
+      key, *this, image, memory, view_depth_color, view_depth_stencil,
+      view_stencil, view_color_transfer_separate,
+      descriptor_set_index_transfer_source);
+  xdr_render_target->xdr_memory_size = xdr_memory_size;
+  XdrVramStats& xdr_vram = XdrVram();
+  ++xdr_vram.render_target_count;
+  ++xdr_vram.render_targets_created;
+  xdr_vram.render_target_bytes += xdr_memory_size;
+  return xdr_render_target;
 }
 
 bool VulkanRenderTargetCache::IsHostDepthEncodingDifferent(

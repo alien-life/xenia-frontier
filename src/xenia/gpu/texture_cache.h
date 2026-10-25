@@ -66,6 +66,13 @@ class TextureCache {
   TextureCache& operator=(const TextureCache& texture_cache) = delete;
   virtual ~TextureCache();
 
+  // XeniaDestiny (XTC-FPS): host memory of the cached textures (the eviction
+  // limits' measure) and their count, for the "XDR: vram" line.
+  uint64_t XdrTexturesHostMemoryUsage() const {
+    return textures_total_host_memory_usage_;
+  }
+  size_t XdrTextureCount() const { return textures_.size(); }
+
   // Returns whether the actual scale is not smaller than the requested one.
   static bool GetConfigDrawResolutionScale(uint32_t& x_out, uint32_t& y_out);
 

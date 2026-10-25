@@ -181,6 +181,22 @@ class VulkanTextureCache final : public TextureCache {
     return scaled_resolve_current_buffer_index_;
   }
 
+  // XeniaDestiny (XTC-FPS): video memory committed to the scaled resolve
+  // buffers (sparse: 16 MB heaps, never released; simple: 256 MB+ buffers).
+  uint64_t XdrScaledResolveCommittedBytes() const {
+    if (sparse_scaled_resolve_supported_) {
+      return uint64_t(scaled_resolve_heap_count_) * kScaledResolveHeapSize;
+    }
+    uint64_t bytes = 0;
+    for (const ScaledResolveBuffer& buffer : scaled_resolve_buffers_) {
+      bytes += buffer.size;
+    }
+    return bytes;
+  }
+  bool XdrScaledResolveSparse() const {
+    return sparse_scaled_resolve_supported_;
+  }
+
   const ScaledResolveBuffer* GetScaledResolveBufferInfo(size_t index) const {
     if (index < scaled_resolve_buffers_.size()) {
       return &scaled_resolve_buffers_[index];

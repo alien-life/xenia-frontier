@@ -9,6 +9,7 @@
 
 #include "xenia/gpu/vulkan/vulkan_command_processor.h"
 #include "xenia/gpu/vulkan/xdr_frame_stats.h"  // XeniaDestiny (SC-B)
+#include "xenia/gpu/vulkan/xdr_vram_stats.h"  // XeniaDestiny (XTC-FPS)
 #include "xenia/gpu/xdr_shader_hook.h"  // XeniaDestiny (SC-B)
 #include "xenia/apu/xdr_audio_diag.h"  // XeniaDestiny (AU2): end-to-end audio probe (XDR_AUDIO_DIAG only)
 
@@ -61,6 +62,13 @@ DEFINE_uint32(xdr_draw_scale_vram_base_mb, 2650,
 DEFINE_uint32(xdr_draw_scale_vram_per_area_mb, 930,
               "XeniaDestiny: estimated extra video memory per extra unit of "
               "draw resolution scale area (2x2 = 3 units, 3x3 = 8 units).",
+              "GPU");
+// XeniaDestiny (XTC-FPS, research/playtest/pt_20261025/NOTES_XTC_FPS.md)
+DEFINE_uint32(xdr_vram_log, 0,
+              "XeniaDestiny: every that many frames, log the video memory in "
+              "use (\"XDR: vram\": the driver's per-heap usage / budget with "
+              "VK_EXT_memory_budget, host render targets, the texture cache, "
+              "the scaled resolve memory); 0 = off.",
               "GPU");
 // XeniaDestiny (DP-2)
 DEFINE_uint32(xdr_replay_stats, 0,
@@ -1900,6 +1908,9 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
       }
     }
     xdr_last_swap_ticks_ = xdr_swap_ticks;
+    if (cvars::xdr_vram_log && !(xdr_swap_count_ % cvars::xdr_vram_log)) {
+      XdrLogVram();  // XeniaDestiny (XTC-FPS)
+    }
     xe::apu::xdr_audio::OnSwap(XdrFrame().draws);  // XeniaDestiny (AU2): no-op without XDR_AUDIO_DIAG
     XdrFrame() = XdrFrameStats();
     XdrFrame().swap = xdr_swap_count_;
@@ -4358,6 +4369,48 @@ void VulkanCommandProcessor::XdrRbkWriteGuest(uint32_t guest_address,
     // 20261014T162010Z-e3-s2d).
     shared_memory_->MemoryInvalidationCallback(guest_address, length, true);
   }
+}
+
+// XeniaDestiny (XTC-FPS): one "XDR: vram" line (--xdr_vram_log): the
+// driver's view of this process's video memory (VK_EXT_memory_budget: usage and
+// budget of each device-local heap; over the budget the driver moves
+// allocations to system memory) and what Xenia itself holds there.
+void VulkanCommandProcessor::XdrLogVram() {
+  const ui::vulkan::VulkanDevice* const device = GetVulkanDevice();
+  const ui::vulkan::VulkanInstance* const instance = device->vulkan_instance();
+  std::string heaps;
+  if (device->extensions().ext_EXT_memory_budget &&
+      instance->extensions().ext_1_1_KHR_get_physical_device_properties2) {
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 properties = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+    properties.pNext = &budget;
+    instance->functions().vkGetPhysicalDeviceMemoryProperties2(
+        device->physical_device(), &properties);
+    for (uint32_t i = 0; i < properties.memoryProperties.memoryHeapCount; ++i) {
+      const VkMemoryHeap& heap = properties.memoryProperties.memoryHeaps[i];
+      heaps += fmt::format(
+          "{}heap {}{} {} / {} MB (size {})", heaps.empty() ? "" : ", ", i,
+          (heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) ? " local" : "",
+          budget.heapUsage[i] >> 20, budget.heapBudget[i] >> 20,
+          heap.size >> 20);
+    }
+  } else {
+    heaps = "no VK_EXT_memory_budget";
+  }
+  const XdrVramStats& vram = XdrVram();
+  XELOGI(
+      "XDR: vram swap {}: {}; render targets {} ({} MB, {} created), textures "
+      "{} ({} MB), scaled resolve {} MB ({})",
+      xdr_swap_count_, heaps, vram.render_target_count,
+      vram.render_target_bytes >> 20, vram.render_targets_created,
+      texture_cache_ ? texture_cache_->XdrTextureCount() : 0,
+      texture_cache_ ? texture_cache_->XdrTexturesHostMemoryUsage() >> 20 : 0,
+      texture_cache_ ? texture_cache_->XdrScaledResolveCommittedBytes() >> 20
+                     : 0,
+      texture_cache_ && texture_cache_->XdrScaledResolveSparse() ? "sparse"
+                                                                 : "buffers");
 }
 
 // XeniaDestiny: async resolve readback - copy finished ring entries into

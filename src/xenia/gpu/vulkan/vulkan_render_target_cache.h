@@ -368,6 +368,9 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
               descriptor_set_index_transfer_source) {}
     ~VulkanRenderTarget();
 
+    // XeniaDestiny (XTC-FPS): the image's memory, for the "XDR: vram" line.
+    uint64_t xdr_memory_size = 0;
+
     VkImage image() const { return image_; }
 
     VkImageView view_depth_color() const { return view_depth_color_; }
