@@ -85,6 +85,27 @@ bool SendLine(const std::string& line);
 // `caps` are added to the hello. Set before Start(). fn returns true when it consumed the line.
 void SetExtraHandler(std::function<bool(const std::string& type, const std::string& line)> fn, std::vector<std::string> caps);
 
+// XeniaDestiny (CHAT-C): the client's JSON reader for the app-wired handlers (the chat's nested "chat_state" / "chat_history").
+// Strings are UTF-8: \uXXXX escapes (surrogate pairs included) are decoded; a lone surrogate or \u0000 becomes U+FFFD.
+struct JsonValue {
+  enum Kind { kNull, kBool, kNum, kStr, kArr, kObj } kind = kNull;
+  bool b = false;
+  double n = 0;
+  std::string s;
+  std::vector<std::string> keys;  // kObj: keys[i] -> vals[i]
+  std::vector<JsonValue> vals;    // kObj values, or kArr items
+  const JsonValue* Get(const char* k) const {
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (keys[i] == k) return &vals[i];
+    }
+    return nullptr;
+  }
+};
+// One JSON object (the whole line); false when the line is not one. Depth-limited.
+bool ParseJson(const std::string& line, JsonValue* out);
+// XeniaDestiny (CHAT-C): the link to the server is up (a hello was sent and the connection has not closed).
+bool LinkUp();
+
 }  // namespace xdr_notice
 }  // namespace xe
 

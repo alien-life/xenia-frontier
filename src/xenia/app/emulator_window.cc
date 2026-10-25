@@ -30,6 +30,8 @@
 #include "xenia/cpu/processor.h"
 #include "xenia/emulator.h"
 #include "xenia/app/xdr_notice_overlay.h"  // XeniaDestiny: notice overlay
+#include "xenia/app/xdr_chat_overlay.h"    // XeniaDestiny (CHAT-C): the chat box
+#include "xenia/xdr_chat.h"                // XeniaDestiny (CHAT-C)
 #include "xenia/kernel/kernel_state.h"    // XeniaDestiny: the player's XUID for the notice client
 #include "xenia/kernel/xam/user_profile.h"
 #include "xenia/xdr_notice.h"
@@ -153,15 +155,32 @@ EmulatorWindow::EmulatorWindow(Emulator* emulator,
   // XeniaDestiny: the notice overlay and its client, only when XDR_NOTICE is set (nothing is created otherwise).
   if (xdr_notice::Enabled()) {
     imgui_drawer_->AddFontsForXdrNotice();
+    // XeniaDestiny (CHAT-C): the chat rides on the notice link (--xdr_chat, default on): its font (before the atlas is built),
+    // the Linux key translation (ui/window_gtk.cc), the "chat" cap and the chat* lines ahead of the roster's.
+    const bool chat = xdr_chat::Enabled();
+    if (chat) {
+      imgui_drawer_->AddFontsForXdrChat();
+      ui::Window::XdrSetKeyTranslation(true);
+    }
     notice_overlay_ = std::make_unique<NoticeOverlay>(imgui_drawer_.get(), app_context_);
     xdr_notice::SetEmulator(emulator_);  // XeniaDestiny (PT2-A follow-up): "where" / "teleport" requests read the player
     // XeniaDestiny (PLAN_ROSTER): the kernel's roster takes "roster" / "invite" lines and sends "invite_send" on this link
+    std::vector<std::string> extra_caps = xe::kernel::xam::xdr::roster::Caps();
+    if (chat) {
+      for (const std::string& c : xdr_chat::Caps()) extra_caps.push_back(c);
+    }
     xdr_notice::SetExtraHandler(
-        [](const std::string& type, const std::string& line) {
+        [chat](const std::string& type, const std::string& line) {
+          if (chat && xdr_chat::HandleNoticeLine(type, line)) {
+            return true;  // XeniaDestiny (CHAT-C): chat, chat_ack, chat_state, chat_history
+          }
           return xe::kernel::xam::xdr::roster::HandleNoticeLine(type, line);
         },
-        xe::kernel::xam::xdr::roster::Caps());
+        extra_caps);
     xe::kernel::xam::xdr::roster::SetSender([](const std::string& line) { return xdr_notice::SendLine(line); });
+    if (chat) {
+      chat_overlay_ = std::make_unique<ChatOverlay>(imgui_drawer_.get(), app_context_, window_.get());
+    }
     xdr_notice::Start();
   }
 
@@ -264,6 +283,23 @@ void EmulatorWindow::EmulatorWindowListener::OnFileDrop(ui::FileDropEvent& e) {
 
 void EmulatorWindow::EmulatorWindowListener::OnKeyDown(ui::KeyEvent& e) {
   emulator_window_.OnKeyDown(e);
+}
+
+// XeniaDestiny (CHAT-C): the chat box closes when the window loses the focus (the draft stays); it sees key-ups (Enter repeat).
+void EmulatorWindow::EmulatorWindowListener::OnLostFocus(ui::UISetupEvent& e) {
+  if (emulator_window_.chat_overlay_) {
+    emulator_window_.chat_overlay_->OnFocusLost();
+  }
+}
+
+void EmulatorWindow::EmulatorWindowListener::OnKeyUp(ui::KeyEvent& e) {
+  emulator_window_.OnKeyUp(e);
+}
+
+void EmulatorWindow::OnKeyUp(ui::KeyEvent& e) {
+  if (chat_overlay_) {
+    chat_overlay_->OnWindowKeyUp(e);  // never handled here: the key-up goes on to the other listeners
+  }
 }
 
 void EmulatorWindow::DisplayConfigGameConfigLoadCallback::PostGameConfigLoad() {
@@ -750,6 +786,32 @@ void EmulatorWindow::ApplyDisplayConfigForCvars() {
 void EmulatorWindow::OnKeyDown(ui::KeyEvent& e) {
   if (!emulator_initialized_) {
     return;
+  }
+
+  // XeniaDestiny (CHAT-C): Enter opens the chat box; while it is open no hotkey runs (the keys are the box's). In a chat session
+  // the hotkeys that could hurt a player are off: the CPU time scalar (numpad * - +), the GPU trace (F4), the cache clear (F5),
+  // the debugger breaks (Pause, Cancel), Ctrl+O (open another title) and F1 (the FAQ in a browser). F2, F3, F6, F11 and Esc
+  // (leave fullscreen) stay. Sessions without chat: unchanged.
+  if (chat_overlay_) {
+    if (chat_overlay_->OnWindowKeyDown(e)) {
+      return;
+    }
+    switch (e.virtual_key()) {
+      case ui::VirtualKey::kO:
+      case ui::VirtualKey::kMultiply:
+      case ui::VirtualKey::kSubtract:
+      case ui::VirtualKey::kAdd:
+      case ui::VirtualKey::kF1:
+      case ui::VirtualKey::kF4:
+      case ui::VirtualKey::kF5:
+      case ui::VirtualKey::kF7:
+      case ui::VirtualKey::kF8:
+      case ui::VirtualKey::kPause:
+      case ui::VirtualKey::kCancel:
+        return;
+      default:
+        break;
+    }
   }
 
   switch (e.virtual_key()) {

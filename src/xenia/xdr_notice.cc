@@ -111,20 +111,8 @@ bool ParseEnv(std::string* host, uint16_t* port) {
 }
 
 // XeniaDestiny (PT5-E1b): a full JSON value (the "markers" items and the "ghost_light" boxes are arrays of objects). Depth-limited.
-struct JVal {
-  enum Kind { kNull, kBool, kNum, kStr, kArr, kObj } kind = kNull;
-  bool b = false;
-  double n = 0;
-  std::string s;
-  std::vector<std::string> keys;  // kObj: keys[i] -> vals[i]
-  std::vector<JVal> vals;         // kObj values, or kArr items
-  const JVal* Get(const char* k) const {
-    for (size_t i = 0; i < keys.size(); ++i) {
-      if (keys[i] == k) return &vals[i];
-    }
-    return nullptr;
-  }
-};
+// XeniaDestiny (CHAT-C): the struct is xdr_notice::JsonValue (xdr_notice.h), so the chat handler can parse with it too.
+using JVal = ::xe::xdr_notice::JsonValue;
 
 bool ParseString(const std::string& s, size_t* i, std::string* out);
 void SkipWs(const std::string& s, size_t* i);
@@ -226,6 +214,42 @@ void SkipWs(const std::string& s, size_t* i) {
   while (*i < s.size() && (s[*i] == ' ' || s[*i] == '\t' || s[*i] == '\r' || s[*i] == '\n')) ++*i;
 }
 
+// XeniaDestiny (CHAT-C): four hex digits at s[i..i+3]; false when they are not.
+bool Hex4(const std::string& s, size_t i, uint32_t* out) {
+  if (i + 4 > s.size()) return false;
+  uint32_t v = 0;
+  for (size_t k = 0; k < 4; ++k) {
+    const char c = s[i + k];
+    v <<= 4;
+    if (c >= '0' && c <= '9') v |= static_cast<uint32_t>(c - '0');
+    else if (c >= 'a' && c <= 'f') v |= static_cast<uint32_t>(c - 'a' + 10);
+    else if (c >= 'A' && c <= 'F') v |= static_cast<uint32_t>(c - 'A' + 10);
+    else return false;
+  }
+  *out = v;
+  return true;
+}
+
+// XeniaDestiny (CHAT-C): one code point as UTF-8 (U+0000, surrogates and values above U+10FFFF as U+FFFD).
+void AppendUtf8(std::string* out, uint32_t cp) {
+  if (cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;
+  if (cp < 0x80) {
+    out->push_back(static_cast<char>(cp));
+  } else if (cp < 0x800) {
+    out->push_back(static_cast<char>(0xC0 | (cp >> 6)));
+    out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  } else if (cp < 0x10000) {
+    out->push_back(static_cast<char>(0xE0 | (cp >> 12)));
+    out->push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+    out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  } else {
+    out->push_back(static_cast<char>(0xF0 | (cp >> 18)));
+    out->push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+    out->push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+    out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  }
+}
+
 bool ParseString(const std::string& s, size_t* i, std::string* out) {
   if (*i >= s.size() || s[*i] != '"') return false;
   ++*i;
@@ -238,7 +262,30 @@ bool ParseString(const std::string& s, size_t* i, std::string* out) {
       switch (e) {
         case 'n': out->push_back('\n'); break;
         case 't': out->push_back('\t'); break;
-        case 'u': *i += std::min<size_t>(4, s.size() - *i); out->push_back('?'); break;
+        // XeniaDestiny (CHAT-C, PLAN_CHAT C-5): \uXXXX is decoded to UTF-8 (a surrogate pair to one code point; a lone
+        // surrogate to U+FFFD) instead of '?'; \b \f \r are the control characters they name.
+        case 'u': {
+          uint32_t cp = 0;
+          if (!Hex4(s, *i, &cp)) {
+            *i += std::min<size_t>(4, s.size() - *i);
+            out->push_back('?');
+            break;
+          }
+          *i += 4;
+          if (cp >= 0xD800 && cp <= 0xDBFF) {
+            uint32_t lo = 0;
+            if (*i + 1 < s.size() && s[*i] == '\\' && s[*i + 1] == 'u' && Hex4(s, *i + 2, &lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+              cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+              *i += 6;
+            } else {
+              cp = 0xFFFD;
+            }
+          }
+          AppendUtf8(out, cp);
+        } break;
+        case 'b': out->push_back('\b'); break;
+        case 'f': out->push_back('\f'); break;
+        case 'r': out->push_back('\r'); break;
         default: out->push_back(e); break;
       }
     } else {
@@ -910,6 +957,14 @@ bool SendLine(const std::string& line) {
   std::lock_guard<std::mutex> lock(S()->mu);
   if (S()->fd == kBadSock) return false;
   return SendAll(S()->fd, line);
+}
+
+// XeniaDestiny (CHAT-C)
+bool ParseJson(const std::string& line, JsonValue* out) { return JParse(line, out); }
+
+bool LinkUp() {
+  std::lock_guard<std::mutex> lock(S()->mu);
+  return S()->fd != kBadSock;
 }
 
 }  // namespace xdr_notice

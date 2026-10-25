@@ -318,6 +318,14 @@ class Window {
   // the cursor instantly.
   void SetCursorVisibility(CursorVisibility new_cursor_visibility);
 
+  // XeniaDestiny (CHAT-C): with the chat on, the platform key events carry translated virtual keys and the typed character
+  // (GTK: a GDK keyval -> VirtualKey table instead of the raw X11 keycode). Off (default) = upstream behaviour. Set once at start.
+  static void XdrSetKeyTranslation(bool on);
+  static bool XdrKeyTranslation();
+  // XeniaDestiny (CHAT-C, test hook): sends a synthesised key event through the input listeners exactly as a platform key event
+  // (kind 0 = key down, 1 = key up, 2 = character). UI thread only.
+  void XdrInjectKey(KeyEvent& e, int kind);
+
   bool HasFocus() const { return HasActualState() ? has_focus_ : false; }
   // May be applied in a delayed way or dropped at all, HasFocus will not
   // necessarily be true immediately.

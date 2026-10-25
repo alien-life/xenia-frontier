@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "xenia/ui/immediate_drawer.h"
@@ -22,6 +23,7 @@
 #include "xenia/ui/window_listener.h"
 
 struct ImDrawData;
+struct ImFont;
 struct ImGuiContext;
 struct ImGuiIO;
 enum ImGuiKey : int;
@@ -45,6 +47,15 @@ class ImGuiDrawer : public WindowInputListener, public UIDrawer {
   // XeniaDestiny: adds the three atlas fonts of the notice overlay (xdr_notice_overlay.cc; sizes 16, 24, 64 px after
   // the default one) when the atlas is not built yet. false when it is built (then the overlay uses the default font).
   bool AddFontsForXdrNotice();
+  // XeniaDestiny (CHAT-C): adds the chat font (embedded DejaVu Sans: Latin, Latin-1, Latin Extended-A, Greek, Cyrillic; 16, 24, 32
+  // and 48 px) when the atlas is not built yet. false when it is built.
+  bool AddFontsForXdrChat();
+  // XeniaDestiny (CHAT-C): the chat atlas font for drawing at `px` (the smallest size >= 0.9 px, else the largest); nullptr when
+  // AddFontsForXdrChat did not add them.
+  ImFont* XdrChatFont(float px) const;
+  // XeniaDestiny (CHAT-C): a dialog's IsPassiveOverlay() changed: attach / detach the window input listener (deferred to the end
+  // of the frame when called while drawing).
+  void RefreshInputListener();
 
   // SetPresenter may be called from the destructor.
   void SetPresenter(Presenter* new_presenter);
@@ -118,6 +129,9 @@ class ImGuiDrawer : public WindowInputListener, public UIDrawer {
   bool reset_mouse_position_after_next_frame_ = false;
   // XeniaDestiny: whether window_ has this drawer as an input listener.
   bool input_listening_ = false;
+  // XeniaDestiny (CHAT-C): the chat atlas fonts (AddFontsForXdrChat), by size.
+  std::vector<std::pair<float, ImFont*>> xdr_chat_fonts_;
+  bool AnyDialogCapturesKeyboard() const;
 
   double frame_time_tick_frequency_;
   uint64_t last_frame_time_ticks_;

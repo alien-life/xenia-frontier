@@ -424,6 +424,87 @@ bool GTKWindow::HandleMouse(GdkEvent* event,
   return e.is_handled();
 }
 
+// XeniaDestiny (CHAT-C, PLAN_CHAT C-9): GDK keyval -> VirtualKey for the keys the chat box and Dear ImGui need (and the
+// F keys). Used only when Window::XdrKeyTranslation() is on (chat sessions); kNone for a key not in the table.
+static VirtualKey XdrKeyvalToVirtualKey(guint keyval) {
+  switch (keyval) {
+    case GDK_KEY_Return:
+    case GDK_KEY_KP_Enter:
+    case GDK_KEY_ISO_Enter:
+      return VirtualKey::kReturn;
+    case GDK_KEY_Tab:
+    case GDK_KEY_ISO_Left_Tab:
+    case GDK_KEY_KP_Tab:
+      return VirtualKey::kTab;
+    case GDK_KEY_Escape:
+      return VirtualKey::kEscape;
+    case GDK_KEY_BackSpace:
+      return VirtualKey::kBack;
+    case GDK_KEY_Delete:
+    case GDK_KEY_KP_Delete:
+      return VirtualKey::kDelete;
+    case GDK_KEY_Insert:
+    case GDK_KEY_KP_Insert:
+      return VirtualKey::kInsert;
+    case GDK_KEY_Left:
+    case GDK_KEY_KP_Left:
+      return VirtualKey::kLeft;
+    case GDK_KEY_Right:
+    case GDK_KEY_KP_Right:
+      return VirtualKey::kRight;
+    case GDK_KEY_Up:
+    case GDK_KEY_KP_Up:
+      return VirtualKey::kUp;
+    case GDK_KEY_Down:
+    case GDK_KEY_KP_Down:
+      return VirtualKey::kDown;
+    case GDK_KEY_Home:
+    case GDK_KEY_KP_Home:
+      return VirtualKey::kHome;
+    case GDK_KEY_End:
+    case GDK_KEY_KP_End:
+      return VirtualKey::kEnd;
+    case GDK_KEY_Page_Up:
+    case GDK_KEY_KP_Page_Up:
+      return VirtualKey::kPrior;
+    case GDK_KEY_Page_Down:
+    case GDK_KEY_KP_Page_Down:
+      return VirtualKey::kNext;
+    case GDK_KEY_space:
+    case GDK_KEY_KP_Space:
+      return VirtualKey::kSpace;
+    case GDK_KEY_Shift_L:
+    case GDK_KEY_Shift_R:
+      return VirtualKey::kShift;
+    case GDK_KEY_Control_L:
+    case GDK_KEY_Control_R:
+      return VirtualKey::kControl;
+    case GDK_KEY_Alt_L:
+    case GDK_KEY_Alt_R:
+    case GDK_KEY_Meta_L:
+    case GDK_KEY_Meta_R:
+      return VirtualKey::kMenu;
+    case GDK_KEY_Super_L:
+    case GDK_KEY_Super_R:
+      return VirtualKey::kLWin;
+    default:
+      break;
+  }
+  if (keyval >= GDK_KEY_F1 && keyval <= GDK_KEY_F12) {
+    return VirtualKey(uint16_t(VirtualKey::kF1) + (keyval - GDK_KEY_F1));
+  }
+  if (keyval >= GDK_KEY_a && keyval <= GDK_KEY_z) {
+    return VirtualKey(uint16_t(VirtualKey::kA) + (keyval - GDK_KEY_a));
+  }
+  if (keyval >= GDK_KEY_A && keyval <= GDK_KEY_Z) {
+    return VirtualKey(uint16_t(VirtualKey::kA) + (keyval - GDK_KEY_A));
+  }
+  if (keyval >= GDK_KEY_0 && keyval <= GDK_KEY_9) {
+    return VirtualKey(uint16_t(VirtualKey::k0) + (keyval - GDK_KEY_0));
+  }
+  return VirtualKey::kNone;
+}
+
 bool GTKWindow::HandleKeyboard(
     GdkEventKey* event, WindowDestructionReceiver& destruction_receiver) {
   unsigned int modifiers = event->state;
@@ -433,9 +514,23 @@ bool GTKWindow::HandleKeyboard(
   bool super_pressed = modifiers & GDK_SUPER_MASK;
   uint32_t key_char = gdk_keyval_to_unicode(event->keyval);
   // TODO(Triang3l): event->hardware_keycode to VirtualKey translation.
-  KeyEvent e(this, VirtualKey(event->hardware_keycode), 1,
-             event->type == GDK_KEY_RELEASE, shift_pressed, ctrl_pressed,
+  // XeniaDestiny (CHAT-C): in chat sessions the keyval is translated and the event carries the typed character (control
+  // characters are not sent as characters); otherwise the upstream raw keycode, unchanged.
+  const bool xdr_translate = Window::XdrKeyTranslation();
+  if (xdr_translate) {
+    alt_pressed = modifiers & (GDK_MOD1_MASK | GDK_META_MASK);
+    if (key_char < 0x20 || key_char == 0x7F) {
+      key_char = 0;
+    }
+  }
+  KeyEvent e(this,
+             xdr_translate ? XdrKeyvalToVirtualKey(event->keyval)
+                           : VirtualKey(event->hardware_keycode),
+             1, event->type == GDK_KEY_RELEASE, shift_pressed, ctrl_pressed,
              alt_pressed, super_pressed);
+  if (xdr_translate) {
+    e.set_key_char(key_char);
+  }
   switch (event->type) {
     case GDK_KEY_PRESS:
       OnKeyDown(e, destruction_receiver);
@@ -443,7 +538,15 @@ bool GTKWindow::HandleKeyboard(
         return e.is_handled();
       }
       if (key_char > 0) {
-        OnKeyChar(e, destruction_receiver);
+        if (xdr_translate) {
+          // XeniaDestiny (CHAT-C): the character is its own event (upstream reused the key-down event, handled flag included)
+          KeyEvent c(this, e.virtual_key(), 1, false, shift_pressed,
+                     ctrl_pressed, alt_pressed, super_pressed);
+          c.set_key_char(key_char);
+          OnKeyChar(c, destruction_receiver);
+        } else {
+          OnKeyChar(e, destruction_receiver);
+        }
       }
       break;
     case GDK_KEY_RELEASE:

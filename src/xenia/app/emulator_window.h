@@ -29,6 +29,7 @@ namespace xe {
 namespace app {
 
 class NoticeOverlay;  // XeniaDestiny: xdr_notice_overlay.h
+class ChatOverlay;    // XeniaDestiny (CHAT-C): xdr_chat_overlay.h
 
 class EmulatorWindow {
  public:
@@ -73,8 +74,10 @@ class EmulatorWindow {
 
     void OnClosing(ui::UIEvent& e) override;
     void OnFileDrop(ui::FileDropEvent& e) override;
+    void OnLostFocus(ui::UISetupEvent& e) override;  // XeniaDestiny (CHAT-C)
 
     void OnKeyDown(ui::KeyEvent& e) override;
+    void OnKeyUp(ui::KeyEvent& e) override;  // XeniaDestiny (CHAT-C)
 
    private:
     EmulatorWindow& emulator_window_;
@@ -129,6 +132,7 @@ class EmulatorWindow {
   void ApplyDisplayConfigForCvars();
 
   void OnKeyDown(ui::KeyEvent& e);
+  void OnKeyUp(ui::KeyEvent& e);  // XeniaDestiny (CHAT-C)
   void FileDrop(const std::filesystem::path& filename);
   void FileOpen();
   void FileClose();
@@ -152,6 +156,8 @@ class EmulatorWindow {
   std::unique_ptr<ui::ImGuiDrawer> imgui_drawer_;
   // XeniaDestiny: the notice overlay (app/xdr_notice_overlay.h); created only when XDR_NOTICE is set. Declared after the drawer.
   std::unique_ptr<NoticeOverlay> notice_overlay_;
+  // XeniaDestiny (CHAT-C): the chat box (app/xdr_chat_overlay.h); created only when xdr_chat::Enabled() (XDR_NOTICE + --xdr_chat).
+  std::unique_ptr<ChatOverlay> chat_overlay_;
   std::unique_ptr<DisplayConfigGameConfigLoadCallback>
       display_config_game_config_load_callback_;
   // Creation may fail, in this case immediate drawer UI must not be drawn.

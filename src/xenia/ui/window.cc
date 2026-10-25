@@ -695,6 +695,26 @@ void Window::SendEventToListeners(
   }
 }
 
+// XeniaDestiny (CHAT-C)
+namespace {
+bool g_xdr_key_translation = false;
+}  // namespace
+
+void Window::XdrSetKeyTranslation(bool on) { g_xdr_key_translation = on; }
+
+bool Window::XdrKeyTranslation() { return g_xdr_key_translation; }
+
+void Window::XdrInjectKey(KeyEvent& e, int kind) {
+  WindowDestructionReceiver destruction_receiver(this);
+  if (kind == 0) {
+    OnKeyDown(e, destruction_receiver);
+  } else if (kind == 1) {
+    OnKeyUp(e, destruction_receiver);
+  } else {
+    OnKeyChar(e, destruction_receiver);
+  }
+}
+
 void Window::PropagateEventThroughInputListeners(
     std::function<bool(WindowInputListener*)> fn,
     WindowDestructionReceiver& destruction_receiver) {
