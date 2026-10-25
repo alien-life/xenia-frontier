@@ -13,6 +13,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <deque>  // XeniaDestiny (VRAM-1)
 #include <functional>
 #include <memory>
 #include <unordered_map>
@@ -109,6 +110,17 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
 
   void CompletedSubmissionUpdated();
   void EndSubmission();
+
+  // XeniaDestiny (VRAM-1, research/perf/NOTES_VRAM1.md): outside a submission
+  // (at a frame end), takes the render targets idle for idle_frames frames
+  // out of the cache (RenderTargetCache::XdrTakeIdleRenderTargets) and
+  // destroys them, and the framebuffers (which reference their views), once
+  // the submissions so far are completed - no wait. Returns the count; the
+  // image memory taken out in bytes_out.
+  size_t XdrPruneIdleRenderTargets(uint32_t idle_frames, uint64_t& bytes_out);
+  size_t XdrPendingDestroyCount() const {
+    return xdr_destroy_render_targets_.size();
+  }
 
   Path GetPath() const override { return path_; }
 
@@ -903,6 +915,11 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
 
   std::unordered_map<FramebufferKey, Framebuffer, FramebufferKey::Hasher>
       framebuffers_;
+
+  // XeniaDestiny (VRAM-1): destroyed when this submission is completed.
+  std::deque<std::pair<uint64_t, RenderTarget*>> xdr_destroy_render_targets_;
+  std::deque<std::pair<uint64_t, VkFramebuffer>> xdr_destroy_framebuffers_;
+  void XdrDestroyPending(bool all);
 
   // Set 0 - EDRAM storage buffer, set 1 - source depth sampled image (and
   // unused stencil from the transfer descriptor set), HostDepthStoreConstants

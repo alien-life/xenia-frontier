@@ -161,6 +161,10 @@ class VulkanCommandProcessor : public CommandProcessor {
   }
 
   bool submission_open() const { return submission_open_; }
+  // XeniaDestiny (VRAM-1): waits until that (submitted) submission completes.
+  void XdrAwaitSubmission(uint64_t submission) {
+    CheckSubmissionCompletionAndDeviceLoss(submission);
+  }
   uint64_t GetCurrentSubmission() const {
     return completion_timeline_.GetUpcomingSubmission();
   }
@@ -568,10 +572,19 @@ class VulkanCommandProcessor : public CommandProcessor {
   std::deque<XdrRbkPending> xdr_rbk_pending_;
   void XdrRbkHarvest();
   void XdrLogVram();  // XeniaDestiny (XTC-FPS)
-  void XdrCheckVramPrune();  // XeniaDestiny (XTC-FPS)
-  bool xdr_rt_prune_requested_ = false;
-  const char* xdr_rt_prune_why_ = "";
-  uint64_t xdr_rt_prune_last_swap_ = 0;
+  // XeniaDestiny (VRAM-1, research/perf/NOTES_VRAM1.md): --xdr_vram_trim.
+  bool XdrQueryLocalBudget(uint64_t& usage_out, uint64_t& budget_out,
+                           std::string* heaps_out = nullptr);
+  void XdrCheckVramPrune();
+  uint32_t xdr_trim_idle_frames_ = 0;  // nonzero: trim at this frame's end
+  size_t xdr_trim_heaps_ = 0;
+  const char* xdr_trim_why_ = "";
+  uint64_t xdr_trim_rt_total_ = 0;
+  uint64_t xdr_trim_rt_bytes_total_ = 0;
+  uint32_t xdr_trim_lines_ = 0;
+  uint32_t xdr_vram_report_lines_ = 0;
+  uint32_t xdr_vram_budget_lines_ = 0;
+  bool xdr_vram_over_budget_ = false;
   void XdrRbkWriteGuest(uint32_t guest_address, uint32_t length,
                         const void* source, uint32_t scale_x, uint32_t scale_y,
                         uint32_t texel_log2, bool keep_unscaled = false,

@@ -897,6 +897,7 @@ void VulkanRenderTargetCache::Shutdown(bool from_destructor) {
   // so ShutdownCommon is called by the RenderTargetCache destructor, when it's
   // already too late.
   DestroyAllRenderTargets(true);
+  XdrDestroyPending(true);  // XeniaDestiny (VRAM-1)
 
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device,
                                          resolve_fsi_clear_64bpp_pipeline_);
@@ -1020,12 +1021,72 @@ void VulkanRenderTargetCache::ClearCache() {
   render_passes_.clear();
 
   RenderTargetCache::ClearCache();
+
+  // XeniaDestiny (VRAM-1): a cache clear runs with the GPU idle.
+  XdrDestroyPending(true);
 }
 
 void VulkanRenderTargetCache::CompletedSubmissionUpdated() {
   if (transfer_vertex_buffer_pool_) {
     transfer_vertex_buffer_pool_->Reclaim(
         command_processor_.GetCompletedSubmission());
+  }
+  if (!xdr_destroy_render_targets_.empty() ||
+      !xdr_destroy_framebuffers_.empty()) {
+    XdrDestroyPending(false);  // XeniaDestiny (VRAM-1)
+  }
+}
+
+// XeniaDestiny (VRAM-1, research/perf/NOTES_VRAM1.md).
+size_t VulkanRenderTargetCache::XdrPruneIdleRenderTargets(
+    uint32_t idle_frames, uint64_t& bytes_out) {
+  bytes_out = 0;
+  if (GetPath() != Path::kHostRenderTargets || !idle_frames) {
+    return 0;
+  }
+  std::vector<RenderTarget*> removed;
+  XdrTakeIdleRenderTargets(idle_frames, removed);
+  if (removed.empty()) {
+    return 0;
+  }
+  // Submissions up to and including the current (open or upcoming) one may
+  // reference the framebuffers; the idle render targets themselves were last
+  // used idle_frames frames ago.
+  const uint64_t destroy_after = command_processor_.GetCurrentSubmission();
+  for (RenderTarget* render_target : removed) {
+    bytes_out +=
+        static_cast<VulkanRenderTarget*>(render_target)->xdr_memory_size;
+    xdr_destroy_render_targets_.emplace_back(destroy_after, render_target);
+  }
+  // Every framebuffer goes (few, cheap to create again); a framebuffer key
+  // does not name its render targets.
+  last_update_framebuffer_ = nullptr;
+  std::memset(last_update_framebuffer_attachments_, 0,
+              sizeof(last_update_framebuffer_attachments_));
+  for (const auto& framebuffer_pair : framebuffers_) {
+    xdr_destroy_framebuffers_.emplace_back(
+        destroy_after, framebuffer_pair.second.framebuffer);
+  }
+  framebuffers_.clear();
+  return removed.size();
+}
+
+void VulkanRenderTargetCache::XdrDestroyPending(bool all) {
+  const ui::vulkan::VulkanDevice* const vulkan_device =
+      command_processor_.GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  const uint64_t completed = command_processor_.GetCompletedSubmission();
+  while (!xdr_destroy_framebuffers_.empty() &&
+         (all || xdr_destroy_framebuffers_.front().first <= completed)) {
+    dfn.vkDestroyFramebuffer(device, xdr_destroy_framebuffers_.front().second,
+                             nullptr);
+    xdr_destroy_framebuffers_.pop_front();
+  }
+  while (!xdr_destroy_render_targets_.empty() &&
+         (all || xdr_destroy_render_targets_.front().first <= completed)) {
+    delete xdr_destroy_render_targets_.front().second;
+    xdr_destroy_render_targets_.pop_front();
   }
 }
 

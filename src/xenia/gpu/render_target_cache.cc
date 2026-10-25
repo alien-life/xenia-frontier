@@ -526,6 +526,15 @@ void RenderTargetCache::DestroyAllRenderTargets(bool shutting_down) {
     }
   }
   render_targets_.clear();
+  // XeniaDestiny (VRAM-1): as in ClearCache.
+  std::memset(last_update_used_render_targets_, 0,
+              sizeof(last_update_used_render_targets_));
+  std::memset(last_update_accumulated_render_targets_, 0,
+              sizeof(last_update_accumulated_render_targets_));
+  are_accumulated_render_targets_valid_ = false;
+  for (std::vector<Transfer>& transfers : last_update_transfers_) {
+    transfers.clear();
+  }
 }
 
 void RenderTargetCache::ShutdownCommon() { DestroyAllRenderTargets(true); }
@@ -566,9 +575,78 @@ void RenderTargetCache::ClearCache() {
       }
     }
   }
+  // XeniaDestiny (VRAM-1): the last update's render target pointers may name
+  // deleted ones now (Update and XdrTakeIdleRenderTargets dereference them);
+  // the next update binds again.
+  std::memset(last_update_used_render_targets_, 0,
+              sizeof(last_update_used_render_targets_));
+  std::memset(last_update_accumulated_render_targets_, 0,
+              sizeof(last_update_accumulated_render_targets_));
+  are_accumulated_render_targets_valid_ = false;
+  for (std::vector<Transfer>& transfers : last_update_transfers_) {
+    transfers.clear();
+  }
 }
 
 void RenderTargetCache::BeginFrame() { ResetAccumulatedRenderTargets(); }
+
+// XeniaDestiny (VRAM-1, research/perf/NOTES_VRAM1.md): the idle part of
+// ClearCache, without deleting (the caller defers that until the GPU is done).
+size_t RenderTargetCache::XdrTakeIdleRenderTargets(
+    uint32_t idle_frames, std::vector<RenderTarget*>& removed_out) {
+  if (render_targets_.empty()) {
+    return 0;
+  }
+  // Keep the render targets owning any EDRAM data (as ClearCache does).
+  std::unordered_set<RenderTargetKey, RenderTargetKey::Hasher> kept;
+  for (const auto& ownership_range_pair : ownership_ranges_) {
+    const OwnershipRange& ownership_range = ownership_range_pair.second;
+    if (!ownership_range.render_target.IsEmpty()) {
+      kept.emplace(ownership_range.render_target);
+    }
+    if (!ownership_range.host_depth_render_target_unorm24.IsEmpty()) {
+      kept.emplace(ownership_range.host_depth_render_target_unorm24);
+    }
+    if (!ownership_range.host_depth_render_target_float24.IsEmpty()) {
+      kept.emplace(ownership_range.host_depth_render_target_float24);
+    }
+  }
+  // And the ones the last update bound or keeps as bound (the Vulkan backend
+  // never resets the accumulated ones between frames; Update and the pipeline
+  // setup dereference them).
+  for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
+    if (last_update_used_render_targets_[i]) {
+      kept.emplace(last_update_used_render_targets_[i]->key());
+    }
+    if (last_update_accumulated_render_targets_[i]) {
+      kept.emplace(last_update_accumulated_render_targets_[i]->key());
+    }
+    for (const Transfer& transfer : last_update_transfers_[i]) {
+      if (transfer.source) {
+        kept.emplace(transfer.source->key());
+      }
+      if (transfer.host_depth_source) {
+        kept.emplace(transfer.host_depth_source->key());
+      }
+    }
+  }
+  size_t removed = 0;
+  for (auto it = render_targets_.begin(); it != render_targets_.end();) {
+    RenderTarget* render_target = it->second;
+    // nullptr entries (failed creations) stay, not to try again.
+    if (!render_target ||
+        uint32_t(xdr_frame_ - render_target->xdr_last_used_frame) <
+            idle_frames ||
+        kept.find(render_target->key()) != kept.end()) {
+      ++it;
+      continue;
+    }
+    removed_out.push_back(render_target);
+    ++removed;
+    it = render_targets_.erase(it);
+  }
+  return removed;
+}
 
 bool RenderTargetCache::Update(bool is_rasterization_done,
                                reg::RB_DEPTHCONTROL normalized_depth_control,
@@ -1417,6 +1495,9 @@ RenderTargetCache::RenderTarget* RenderTargetCache::GetOrCreateRenderTarget(
   RenderTarget* render_target;
   if (it_rt != render_targets_.end()) {
     render_target = it_rt->second;
+    if (render_target) {
+      render_target->xdr_last_used_frame = xdr_frame_;  // XeniaDestiny (VRAM-1)
+    }
   } else {
     render_target = CreateRenderTarget(key);
     uint32_t width = key.GetWidth();
@@ -1436,6 +1517,9 @@ RenderTargetCache::RenderTarget* RenderTargetCache::GetOrCreateRenderTarget(
           width, height, uint32_t(1) << uint32_t(key.msaa_samples),
           key.is_depth ? "depth" : "color", key.resource_format,
           key.base_tiles);
+    }
+    if (render_target) {
+      render_target->xdr_last_used_frame = xdr_frame_;  // XeniaDestiny (VRAM-1)
     }
     // Insert even if failed to create, not to try to create again.
     render_targets_.emplace(key, render_target);

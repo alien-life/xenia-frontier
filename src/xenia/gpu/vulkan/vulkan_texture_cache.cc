@@ -3173,6 +3173,8 @@ bool VulkanTextureCache::InitializeSparseScaledResolve() {
                kScaledResolveHeapSizeLog2);
   scaled_resolve_heaps_.resize(max_heap_count, VK_NULL_HANDLE);
   scaled_resolve_heap_count_ = 0;
+  xdr_heap_last_frame_.assign(max_heap_count, 0);  // XeniaDestiny (VRAM-1)
+  xdr_heap_last_submission_.assign(max_heap_count, 0);
 
   sparse_scaled_resolve_supported_ = true;
   XELOGI(
@@ -3188,6 +3190,8 @@ void VulkanTextureCache::ShutdownSparseScaledResolve() {
       command_processor_.GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   VkDevice device = vulkan_device->device();
+
+  XdrFreeReleasedHeaps(true);  // XeniaDestiny (VRAM-1)
 
   // Free all heaps
   for (VkDeviceMemory heap : scaled_resolve_heaps_) {
@@ -3299,6 +3303,20 @@ bool VulkanTextureCache::EnsureScaledResolveMemoryCommittedSparse(
     }
 
     if (scaled_resolve_heaps_[heap_index] == VK_NULL_HANDLE) {
+      // XeniaDestiny (VRAM-1): binds in different vkQueueBindSparse batches
+      // are not ordered, so a heap released (unbound) by
+      // XdrReleaseIdleScaledResolveHeaps is bound again only after the
+      // submission that waits for the unbind has completed (rare: it was idle
+      // for --xdr_vram_trim_idle_frames).
+      uint64_t xdr_await = 0;
+      for (const XdrReleasedHeap& released : xdr_heaps_free_) {
+        if (released.heap_index == heap_index) {
+          xdr_await = std::max(xdr_await, released.submission);
+        }
+      }
+      if (xdr_await > command_processor_.GetCompletedSubmission()) {
+        command_processor_.XdrAwaitSubmission(xdr_await);
+      }
       // Allocate a new heap
       VkMemoryAllocateInfo allocate_info = {};
       allocate_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
@@ -3320,9 +3338,80 @@ bool VulkanTextureCache::EnsureScaledResolveMemoryCommittedSparse(
       // Bind this heap to all overlapping buffers
       BindHeapToOverlappingBuffers(heap_index, heap);
     }
+    // XeniaDestiny (VRAM-1): in use from this submission.
+    xdr_heap_last_frame_[heap_index] = xdr_frame_;
+    xdr_heap_last_submission_[heap_index] =
+        command_processor_.GetCurrentSubmission();
   }
 
   return true;
+}
+
+// XeniaDestiny (VRAM-1, research/perf/NOTES_VRAM1.md).
+size_t VulkanTextureCache::XdrReleaseIdleScaledResolveHeaps(
+    uint32_t idle_frames) {
+  if (!sparse_scaled_resolve_supported_ || !idle_frames ||
+      !scaled_resolve_heap_count_) {
+    return 0;
+  }
+  const uint64_t completed = command_processor_.GetCompletedSubmission();
+  const uint64_t area =
+      uint64_t(draw_resolution_scale_x()) * draw_resolution_scale_y();
+  size_t released = 0;
+  for (uint32_t heap_index = 0; heap_index < scaled_resolve_heaps_.size();
+       ++heap_index) {
+    VkDeviceMemory heap = scaled_resolve_heaps_[heap_index];
+    if (heap == VK_NULL_HANDLE ||
+        uint32_t(xdr_frame_ - xdr_heap_last_frame_[heap_index]) <
+            idle_frames ||
+        xdr_heap_last_submission_[heap_index] > completed) {
+      continue;
+    }
+    // The guest pages any part of this heap holds the scaled data of.
+    uint64_t start_unscaled =
+        (uint64_t(heap_index) << kScaledResolveHeapSizeLog2) / area;
+    uint64_t end_unscaled =
+        ((uint64_t(heap_index + 1) << kScaledResolveHeapSizeLog2) + area - 1) /
+        area;
+    end_unscaled = std::min(end_unscaled, uint64_t(SharedMemory::kBufferSize));
+    if (start_unscaled >= end_unscaled ||
+        XdrIsRangeScaledResolved(uint32_t(start_unscaled),
+                                 uint32_t(end_unscaled - start_unscaled))) {
+      continue;
+    }
+    // Unbind from the buffers it is bound to (a null memory bind), with the
+    // sparse binds of the open submission; free once it is completed.
+    BindHeapToOverlappingBuffers(heap_index, VK_NULL_HANDLE);
+    scaled_resolve_heaps_[heap_index] = VK_NULL_HANDLE;
+    --scaled_resolve_heap_count_;
+    xdr_heaps_free_.push_back(XdrReleasedHeap{
+        command_processor_.GetCurrentSubmission(), heap, heap_index});
+    ++xdr_heaps_released_;
+    ++released;
+  }
+  return released;
+}
+
+void VulkanTextureCache::XdrFreeReleasedHeaps(bool all) {
+  if (xdr_heaps_free_.empty()) {
+    return;
+  }
+  const ui::vulkan::VulkanDevice* vulkan_device =
+      command_processor_.GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  VkDevice device = vulkan_device->device();
+  const uint64_t completed = command_processor_.GetCompletedSubmission();
+  while (!xdr_heaps_free_.empty() &&
+         (all || xdr_heaps_free_.front().submission <= completed)) {
+    dfn.vkFreeMemory(device, xdr_heaps_free_.front().memory, nullptr);
+    xdr_heaps_free_.pop_front();
+  }
+}
+
+void VulkanTextureCache::CompletedSubmissionUpdated(
+    uint64_t completed_submission_index) {
+  TextureCache::CompletedSubmissionUpdated(completed_submission_index);
+  XdrFreeReleasedHeaps(false);  // XeniaDestiny (VRAM-1)
 }
 
 bool VulkanTextureCache::MakeScaledResolveRangeCurrentSparse(

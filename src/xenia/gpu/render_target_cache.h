@@ -330,6 +330,10 @@ class RenderTargetCache {
     RenderTarget& operator=(RenderTarget&& render_target) = delete;
     RenderTargetKey key() const { return key_; }
 
+    // XeniaDestiny (VRAM-1, research/perf/NOTES_VRAM1.md): the cache's frame
+    // number at the last GetOrCreateRenderTarget of this render target.
+    uint32_t xdr_last_used_frame = 0;
+
    protected:
     RenderTarget(RenderTargetKey key) : key_(key) {}
 
@@ -595,6 +599,21 @@ class RenderTargetCache {
   // EDRAM memory are committed with a memory barrier.
   void PixelShaderInterlockFullEdramBarrierPlaced();
 
+ public:
+  // XeniaDestiny (VRAM-1): host render targets are otherwise kept until a
+  // cache clear, so every EDRAM layout a session ever used keeps its (scaled)
+  // image. Takes out of the cache the render targets that own no EDRAM data
+  // (as ClearCache keeps those), are not bound or remembered as bound by the
+  // last update, and were not used for idle_frames frames; the caller destroys
+  // them once the GPU is done with them. The frame number is the caller's.
+  void XdrSetFrame(uint32_t frame) { xdr_frame_ = frame; }
+  uint32_t XdrFrame() const { return xdr_frame_; }
+  size_t XdrRenderTargetMapSize() const { return render_targets_.size(); }
+
+ protected:
+  size_t XdrTakeIdleRenderTargets(uint32_t idle_frames,
+                                  std::vector<RenderTarget*>& removed_out);
+
  private:
   const RegisterFile& register_file_;
   uint32_t draw_resolution_scale_x_;
@@ -707,6 +726,7 @@ class RenderTargetCache {
   // render target twice.
   std::unordered_map<RenderTargetKey, RenderTarget*, RenderTargetKey::Hasher>
       render_targets_;
+  uint32_t xdr_frame_ = 0;  // XeniaDestiny (VRAM-1)
 
   // Map of host render targets currently containing the most up-to-date version
   // of the tile. Has no gaps, unused parts are represented by empty render
@@ -719,8 +739,9 @@ class RenderTargetCache {
   // Render targets actually used by the draw call with the last successful
   // update. 0 is depth, color starting from 1, nullptr if not bound.
   // Only valid for non-pixel-shader-interlock paths.
+  // XeniaDestiny (VRAM-1): zero-initialized (read by XdrTakeIdleRenderTargets).
   RenderTarget*
-      last_update_used_render_targets_[1 + xenos::kMaxColorRenderTargets];
+      last_update_used_render_targets_[1 + xenos::kMaxColorRenderTargets] = {};
   // Render targets used by the draw call with the last successful update or
   // previous updates, unless a different or a totally new one was bound (or
   // surface info was changed), to avoid unneeded render target switching (which
@@ -732,7 +753,8 @@ class RenderTargetCache {
   // Only valid for non-pixel-shader-interlock paths.
   RenderTarget*
       last_update_accumulated_render_targets_[1 +
-                                              xenos::kMaxColorRenderTargets];
+                                              xenos::kMaxColorRenderTargets] =
+          {};
   // If false, the next update must copy last_update_used_render_targets_ to
   // last_update_accumulated_render_targets_ - it's not beneficial or even
   // incorrect to keep the previously bound render targets.

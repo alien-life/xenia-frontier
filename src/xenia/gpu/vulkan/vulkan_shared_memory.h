@@ -53,6 +53,9 @@ class VulkanSharedMemory : public SharedMemory {
 
   VkBuffer buffer() const { return buffer_; }
 
+  // XeniaDestiny (VRAM-1): video memory committed to the shared memory buffer.
+  uint64_t XdrCommittedBytes() const { return xdr_committed_bytes_; }
+
   // Returns true if any downloads were submitted to the command processor.
   bool InitializeTraceSubmitDownloads();
   void InitializeTraceCompleteDownloads();
@@ -76,6 +79,7 @@ class VulkanSharedMemory : public SharedMemory {
   uint32_t buffer_memory_type_;
   // Single for non-sparse, every allocation so far for sparse.
   std::vector<VkDeviceMemory> buffer_memory_;
+  uint64_t xdr_committed_bytes_ = 0;  // XeniaDestiny (VRAM-1)
 
   Usage last_usage_;
   std::pair<uint32_t, uint32_t> last_written_range_;

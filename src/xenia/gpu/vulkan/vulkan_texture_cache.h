@@ -11,6 +11,7 @@
 #define XENIA_GPU_VULKAN_VULKAN_TEXTURE_CACHE_H_
 
 #include <array>
+#include <deque>  // XeniaDestiny (VRAM-1)
 #include <memory>
 #include <unordered_map>
 #include <utility>
@@ -196,6 +197,24 @@ class VulkanTextureCache final : public TextureCache {
   bool XdrScaledResolveSparse() const {
     return sparse_scaled_resolve_supported_;
   }
+
+  // XeniaDestiny (VRAM-1, research/perf/NOTES_VRAM1.md): the sparse 16 MB
+  // scaled resolve heaps are otherwise never released (up to 2 GB at 2x2,
+  // 4.5 GB at 3x3). Inside an open submission, before its sparse binds are
+  // submitted: unbinds and (once that submission is completed) frees the heaps
+  // that no resolve or texture load touched for idle_frames frames, whose
+  // last use is completed and whose guest range holds no page still marked as
+  // scaled resolved. Returns the count.
+  void XdrSetFrame(uint32_t frame) { xdr_frame_ = frame; }
+  VmaAllocator XdrVmaAllocator() const { return vma_allocator_; }
+  size_t XdrReleaseIdleScaledResolveHeaps(uint32_t idle_frames);
+  size_t XdrScaledResolveHeapsPendingFree() const {
+    return xdr_heaps_free_.size();
+  }
+  uint64_t XdrScaledResolveHeapsReleased() const {
+    return xdr_heaps_released_;
+  }
+  void CompletedSubmissionUpdated(uint64_t completed_submission_index) override;
 
   const ScaledResolveBuffer* GetScaledResolveBufferInfo(size_t index) const {
     if (index < scaled_resolve_buffers_.size()) {
@@ -481,6 +500,21 @@ class VulkanTextureCache final : public TextureCache {
   uint32_t scaled_resolve_heap_count_ = 0;
   // Memory type for sparse allocations
   uint32_t scaled_resolve_memory_type_ = UINT32_MAX;
+
+  // XeniaDestiny (VRAM-1): per heap, the frame and the submission of the last
+  // EnsureScaledResolveMemoryCommittedSparse covering it; heaps unbound and
+  // waiting for that submission's completion to be freed.
+  uint32_t xdr_frame_ = 0;
+  std::vector<uint32_t> xdr_heap_last_frame_;
+  std::vector<uint64_t> xdr_heap_last_submission_;
+  struct XdrReleasedHeap {
+    uint64_t submission;  // the one whose sparse binds carry the unbind
+    VkDeviceMemory memory;
+    uint32_t heap_index;
+  };
+  std::deque<XdrReleasedHeap> xdr_heaps_free_;
+  uint64_t xdr_heaps_released_ = 0;
+  void XdrFreeReleasedHeaps(bool all);
 };
 
 }  // namespace vulkan

@@ -169,6 +169,7 @@ bool VulkanSharedMemory::Initialize() {
       return false;
     }
     buffer_memory_.push_back(buffer_memory);
+    xdr_committed_bytes_ += buffer_memory_requirements.size;  // XeniaDestiny
     if (dfn.vkBindBufferMemory(device, buffer_, buffer_memory, 0) !=
         VK_SUCCESS) {
       XELOGE("Shared memory: Failed to bind memory to the Vulkan buffer");
@@ -204,6 +205,7 @@ void VulkanSharedMemory::Shutdown(bool from_destructor) {
     dfn.vkFreeMemory(device, memory, nullptr);
   }
   buffer_memory_.clear();
+  xdr_committed_bytes_ = 0;  // XeniaDestiny (VRAM-1)
 
   // If calling from the destructor, the SharedMemory destructor will call
   // ShutdownCommon.
@@ -351,6 +353,7 @@ bool VulkanSharedMemory::AllocateSparseHostGpuMemoryRange(
     return false;
   }
   buffer_memory_.push_back(memory);
+  xdr_committed_bytes_ += memory_allocate_info.allocationSize;  // XeniaDestiny
 
   VkSparseMemoryBind bind;
   bind.resourceOffset = offset_allocations
