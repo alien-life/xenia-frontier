@@ -70,6 +70,17 @@ DEFINE_uint32(xdr_vram_log, 0,
               "VK_EXT_memory_budget, host render targets, the texture cache, "
               "the scaled resolve memory); 0 = off.",
               "GPU");
+DEFINE_uint32(xdr_vram_prune_pct, 0,
+              "XeniaDestiny: when this process uses more than this percentage "
+              "of a device-local heap's budget (VK_EXT_memory_budget; checked "
+              "every 60 frames, at most once per 600 frames), destroy the host "
+              "render targets that own no EDRAM data (the render target part "
+              "of a cache clear; they are never destroyed otherwise). 0 = off.",
+              "GPU");
+DEFINE_uint32(xdr_rt_cache_limit_mb, 0,
+              "XeniaDestiny: the same pruning when the host render targets "
+              "hold more than this many MB. 0 = off.",
+              "GPU");
 // XeniaDestiny (DP-2)
 DEFINE_uint32(xdr_replay_stats, 0,
               "XeniaDestiny: every that many frames, log the deferred command "
@@ -1910,6 +1921,11 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     xdr_last_swap_ticks_ = xdr_swap_ticks;
     if (cvars::xdr_vram_log && !(xdr_swap_count_ % cvars::xdr_vram_log)) {
       XdrLogVram();  // XeniaDestiny (XTC-FPS)
+    }
+    if ((cvars::xdr_vram_prune_pct || cvars::xdr_rt_cache_limit_mb) &&
+        !(xdr_swap_count_ % 60) &&
+        xdr_swap_count_ >= xdr_rt_prune_last_swap_ + 600) {
+      XdrCheckVramPrune();  // XeniaDestiny (XTC-FPS)
     }
     xe::apu::xdr_audio::OnSwap(XdrFrame().draws);  // XeniaDestiny (AU2): no-op without XDR_AUDIO_DIAG
     XdrFrame() = XdrFrameStats();
@@ -4413,6 +4429,45 @@ void VulkanCommandProcessor::XdrLogVram() {
                                                                  : "buffers");
 }
 
+// XeniaDestiny (XTC-FPS): whether to prune the host render targets at the
+// next frame end (--xdr_vram_prune_pct, --xdr_rt_cache_limit_mb).
+void VulkanCommandProcessor::XdrCheckVramPrune() {
+  const XdrVramStats& vram = XdrVram();
+  if (cvars::xdr_rt_cache_limit_mb &&
+      vram.render_target_bytes >
+          (uint64_t(cvars::xdr_rt_cache_limit_mb) << 20)) {
+    xdr_rt_prune_requested_ = true;
+    xdr_rt_prune_why_ = "rt limit";
+  }
+  const ui::vulkan::VulkanDevice* const device = GetVulkanDevice();
+  const ui::vulkan::VulkanInstance* const instance = device->vulkan_instance();
+  if (!xdr_rt_prune_requested_ && cvars::xdr_vram_prune_pct &&
+      device->extensions().ext_EXT_memory_budget &&
+      instance->extensions().ext_1_1_KHR_get_physical_device_properties2) {
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 properties = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+    properties.pNext = &budget;
+    instance->functions().vkGetPhysicalDeviceMemoryProperties2(
+        device->physical_device(), &properties);
+    for (uint32_t i = 0; i < properties.memoryProperties.memoryHeapCount; ++i) {
+      if ((properties.memoryProperties.memoryHeaps[i].flags &
+           VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) &&
+          budget.heapBudget[i] &&
+          budget.heapUsage[i] * 100 >
+              budget.heapBudget[i] * cvars::xdr_vram_prune_pct) {
+        xdr_rt_prune_requested_ = true;
+        xdr_rt_prune_why_ = "over budget";
+        break;
+      }
+    }
+  }
+  if (xdr_rt_prune_requested_) {
+    xdr_rt_prune_last_swap_ = xdr_swap_count_;
+  }
+}
+
 // XeniaDestiny: async resolve readback - copy finished ring entries into
 // guest memory (the guest CPU then sees what the GPU resolved, a frame or two
 // late, as with canary's readback_resolve=fast).
@@ -5324,6 +5379,28 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
       xdr_replay_stats_ = {};
     }
 
+    // XeniaDestiny (XTC-FPS): --xdr_vram_prune_pct / --xdr_rt_cache_limit_mb.
+    if (xdr_rt_prune_requested_ && !cache_clear_requested_ &&
+        AwaitAllQueueOperationsCompletion()) {
+      xdr_rt_prune_requested_ = false;
+      const XdrVramStats& vram = XdrVram();
+      uint64_t count_before = vram.render_target_count;
+      uint64_t bytes_before = vram.render_target_bytes;
+      uint64_t prune_t0 = Clock::QueryHostTickCount();
+      render_target_cache_->ClearCache();
+      static uint32_t xdr_prune_lines = 0;
+      if (xdr_prune_lines < 200) {
+        ++xdr_prune_lines;
+        XELOGI(
+            "XDR: vram prune swap {} ({}): render targets {} -> {}, {} -> {} "
+            "MB, {} us",
+            xdr_swap_count_, xdr_rt_prune_why_, count_before,
+            vram.render_target_count, bytes_before >> 20,
+            vram.render_target_bytes >> 20,
+            (Clock::QueryHostTickCount() - prune_t0) * 1000000 /
+                Clock::QueryHostTickFrequency());
+      }
+    }
     if (cache_clear_requested_ && AwaitAllQueueOperationsCompletion()) {
       cache_clear_requested_ = false;
 

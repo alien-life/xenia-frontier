@@ -568,6 +568,10 @@ class VulkanCommandProcessor : public CommandProcessor {
   std::deque<XdrRbkPending> xdr_rbk_pending_;
   void XdrRbkHarvest();
   void XdrLogVram();  // XeniaDestiny (XTC-FPS)
+  void XdrCheckVramPrune();  // XeniaDestiny (XTC-FPS)
+  bool xdr_rt_prune_requested_ = false;
+  const char* xdr_rt_prune_why_ = "";
+  uint64_t xdr_rt_prune_last_swap_ = 0;
   void XdrRbkWriteGuest(uint32_t guest_address, uint32_t length,
                         const void* source, uint32_t scale_x, uint32_t scale_y,
                         uint32_t texel_log2, bool keep_unscaled = false,
