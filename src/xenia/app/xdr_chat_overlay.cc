@@ -311,7 +311,7 @@ bool ChatDialog::DrawIdle(ImGuiIO& io, double now) {
     const float top = bottom - lh;
     if (top < h * 0.25f) break;  // never climb into the notice band
     // a faint backing so the colours read on bright snow and dark rooms alike
-    dl->AddRectFilled(ImVec2(x0, top - 1.0f * s), ImVec2(right + pad, bottom + 1.0f * s), Rgba(0, 0, 0, 0.32f * a), 3.0f * s);
+    dl->AddRectFilled(ImVec2(x0, top - 1.0f * s), ImVec2(right + pad, bottom + 1.0f * s), Rgba(0, 0, 0, 0.45f * a), 3.0f * s);
     DrawStyled(dl, font, px, x0 + pad, top, box_w - 2 * pad, st, a, s, nullptr);
     bottom = top - 2.0f * s;
   }
