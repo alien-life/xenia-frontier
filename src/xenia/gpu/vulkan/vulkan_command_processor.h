@@ -576,6 +576,12 @@ class VulkanCommandProcessor : public CommandProcessor {
   bool XdrQueryLocalBudget(uint64_t& usage_out, uint64_t& budget_out,
                            std::string* heaps_out = nullptr);
   void XdrCheckVramPrune();
+  // XeniaDestiny (VRAM-2): --xdr_frame_stats_frames, 0.5 ms bins up to 128 ms.
+  void XdrLogFrameStats();
+  static constexpr uint32_t kXdrFrameBins = 256;
+  uint32_t xdr_frame_hist_[kXdrFrameBins] = {};
+  uint64_t xdr_frame_max_us_ = 0;
+  uint32_t xdr_frame_stats_lines_ = 0;
   uint32_t xdr_trim_idle_frames_ = 0;  // nonzero: trim at this frame's end
   size_t xdr_trim_heaps_ = 0;
   const char* xdr_trim_why_ = "";

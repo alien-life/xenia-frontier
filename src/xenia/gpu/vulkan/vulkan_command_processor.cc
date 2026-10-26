@@ -100,6 +100,24 @@ DEFINE_uint32(xdr_rt_cache_limit_mb, 0,
               "XeniaDestiny: with xdr_vram_trim, the same when the host render "
               "targets hold more than this many MB. 0 = off.",
               "GPU");
+// XeniaDestiny (VRAM-2): a trimmed render target that the game binds again is
+// created again, and every framebuffer after a trim; on a card with room that
+// is churn for nothing (staging 2026-10-26: 54 of 54 trimmed RTs re-created on
+// 12 GB, the user felt more micro-stutter).
+DEFINE_uint32(xdr_vram_trim_min_pct, 70,
+              "XeniaDestiny: with xdr_vram_trim, the idle trim runs only while "
+              "this process uses more than this percentage of the device-local "
+              "heaps' budget (VK_EXT_memory_budget), or the render targets "
+              "exceed xdr_rt_cache_limit_mb. 0 = always. Without "
+              "VK_EXT_memory_budget the trim always runs.",
+              "GPU");
+DEFINE_uint32(xdr_frame_stats_frames, 9000,
+              "XeniaDestiny: every that many frames (9000 = 5 min at 30 fps; at "
+              "most 100 lines) one \"XDR: frames\" line with the guest swap "
+              "intervals of the period: p50 / p95 / p99 / max and the counts at "
+              "40 / 50 / 100 ms or more (the micro-stutter below the 50 ms hitch "
+              "log). 0 = off.",
+              "GPU");
 // XeniaDestiny (DP-2)
 DEFINE_uint32(xdr_replay_stats, 0,
               "XeniaDestiny: every that many frames, log the deferred command "
@@ -1924,6 +1942,17 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
       if (xdr_gap_ms >= 50 && xdr_hitch_lines_ < 5000) {
         ++xdr_hitch_lines_;
         XELOGI("XDR: hitch {} ms before swap {}", xdr_gap_ms, xdr_swap_count_);
+      }
+      if (cvars::xdr_frame_stats_frames) {
+        // XeniaDestiny (VRAM-2): the swap intervals in 0.5 ms bins.
+        uint64_t xdr_gap_us = (xdr_swap_ticks - xdr_last_swap_ticks_) *
+                              1000000 / Clock::QueryHostTickFrequency();
+        ++xdr_frame_hist_[std::min<uint64_t>(xdr_gap_us / 500,
+                                             kXdrFrameBins - 1)];
+        xdr_frame_max_us_ = std::max(xdr_frame_max_us_, xdr_gap_us);
+        if (!(xdr_swap_count_ % cvars::xdr_frame_stats_frames)) {
+          XdrLogFrameStats();
+        }
       }
       if (xdr_gap_ms >= 100 && xdr_hitch_lines_ <= 5000) {
         // XeniaDestiny (SC-B): where the frame's time went on this thread.
@@ -4528,19 +4557,67 @@ void VulkanCommandProcessor::XdrCheckVramPrune() {
   }
   xdr_trim_why_ = "idle";
   constexpr uint32_t kPressureIdleFrames = 90;
-  if (cvars::xdr_rt_cache_limit_mb &&
-      XdrVram().render_target_bytes >
-          (uint64_t(cvars::xdr_rt_cache_limit_mb) << 20)) {
+  bool rt_over_limit = cvars::xdr_rt_cache_limit_mb &&
+                       XdrVram().render_target_bytes >
+                           (uint64_t(cvars::xdr_rt_cache_limit_mb) << 20);
+  if (rt_over_limit) {
     idle = std::min(idle, kPressureIdleFrames);
     xdr_trim_why_ = "rt limit";
   }
   uint64_t usage, budget;
-  if (cvars::xdr_vram_prune_pct && XdrQueryLocalBudget(usage, budget) &&
-      budget && usage * 100 > budget * cvars::xdr_vram_prune_pct) {
+  bool known = XdrQueryLocalBudget(usage, budget) && budget;
+  // XeniaDestiny (VRAM-2): no trim while the card has room.
+  if (cvars::xdr_vram_trim_min_pct && known && !rt_over_limit &&
+      usage * 100 <= budget * cvars::xdr_vram_trim_min_pct) {
+    return;
+  }
+  if (known && cvars::xdr_vram_trim_min_pct && !rt_over_limit) {
+    xdr_trim_why_ = "pressure";
+  }
+  if (cvars::xdr_vram_prune_pct && known &&
+      usage * 100 > budget * cvars::xdr_vram_prune_pct) {
     idle = std::min(idle, kPressureIdleFrames);
     xdr_trim_why_ = "over budget";
   }
   xdr_trim_idle_frames_ = idle;
+}
+
+// XeniaDestiny (VRAM-2): one "XDR: frames" line for the period's swap
+// intervals (--xdr_frame_stats_frames), then a new period.
+void VulkanCommandProcessor::XdrLogFrameStats() {
+  uint64_t n = 0;
+  for (uint32_t c : xdr_frame_hist_) {
+    n += c;
+  }
+  if (n && xdr_frame_stats_lines_ < 100) {
+    ++xdr_frame_stats_lines_;
+    // The upper edge of the bin that holds the q-th interval, in ms.
+    auto quantile = [&](uint64_t permille) {
+      uint64_t want = (n * permille + 999) / 1000, seen = 0;
+      for (uint32_t i = 0; i < kXdrFrameBins; ++i) {
+        seen += xdr_frame_hist_[i];
+        if (seen >= want) {
+          return (i + 1) * 0.5;
+        }
+      }
+      return kXdrFrameBins * 0.5;
+    };
+    auto at_least = [&](uint32_t ms) {
+      uint64_t count = 0;
+      for (uint32_t i = ms * 2; i < kXdrFrameBins; ++i) {
+        count += xdr_frame_hist_[i];
+      }
+      return count;
+    };
+    XELOGI(
+        "XDR: frames swaps {}-{}: {} intervals, p50 {} ms, p95 {} ms, p99 {} "
+        "ms, max {:.1f} ms; >= 40 ms {}, >= 50 ms {}, >= 100 ms {}",
+        xdr_swap_count_ - n + 1, xdr_swap_count_, n, quantile(500),
+        quantile(950), quantile(990), xdr_frame_max_us_ / 1000.0,
+        at_least(40), at_least(50), at_least(100));
+  }
+  std::fill(std::begin(xdr_frame_hist_), std::end(xdr_frame_hist_), 0u);
+  xdr_frame_max_us_ = 0;
 }
 
 // XeniaDestiny: async resolve readback - copy finished ring entries into
