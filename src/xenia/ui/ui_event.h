@@ -100,9 +100,15 @@ class KeyEvent : public UIEvent {
   bool is_alt_pressed() const { return modifier_alt_pressed_; }
   bool is_super_pressed() const { return modifier_super_pressed_; }
 
+  // XeniaDestiny (CHAT-C): the typed character (Unicode code point) when the platform knows it apart from the key (GTK with the
+  // chat's key translation, injected test keys); 0 = not set (Windows' WM_CHAR still carries the UTF-16 unit as virtual_key).
+  uint32_t key_char() const { return key_char_; }
+  void set_key_char(uint32_t c) { key_char_ = c; }
+
  private:
   bool handled_ = false;
   VirtualKey virtual_key_ = VirtualKey::kNone;
+  uint32_t key_char_ = 0;  // XeniaDestiny (CHAT-C)
 
   int repeat_count_ = 0;
   bool prev_state_ = false;  // Key previously down(true) or up(false)

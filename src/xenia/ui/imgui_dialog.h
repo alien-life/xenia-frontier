@@ -37,6 +37,9 @@ class ImGuiDialog {
   // XeniaDestiny: a passive overlay draws but takes no input; the drawer listens to the window only while a
   // dialog that takes input is attached (xdr_notice overlay). Upstream dialogs take input.
   virtual bool IsPassiveOverlay() const { return false; }
+  // XeniaDestiny (CHAT-C): while true, the drawer marks every key and character event handled, so no listener below it (the
+  // keyboard-to-pad driver) sees them. Upstream dialogs do not.
+  virtual bool CapturesKeyboard() const { return false; }
 
  protected:
   ImGuiDialog(ImGuiDrawer* imgui_drawer);

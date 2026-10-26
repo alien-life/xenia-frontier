@@ -11,6 +11,7 @@
 
 #include "xenia/base/logging.h"
 #include "xenia/base/platform_win.h"
+#include "xenia/hid/input_system.h"  // XeniaDestiny (CHAT-C): XdrKeyboardCaptured
 #include "xenia/hid/hid_flags.h"
 #include "xenia/hid/input_system.h"
 #include "xenia/ui/virtual_key.h"
@@ -137,7 +138,9 @@ X_RESULT WinKeyInputDriver::GetState(uint32_t user_index,
   int16_t thumb_rx = 0;
   int16_t thumb_ry = 0;
 
-  if (window()->HasFocus() && is_active()) {
+  // XeniaDestiny (CHAT-C, PLAN_CHAT C-7): while the chat box is open the keyboard types; this driver polls GetAsyncKeyState and
+  // ignores window events, so it reports a neutral pad (still X_ERROR_SUCCESS: the game sees a pad at rest, not a disconnect).
+  if (window()->HasFocus() && is_active() && !XdrKeyboardCaptured()) {
     bool capital = IsKeyToggled(VK_CAPITAL) || IsKeyDown(VK_SHIFT);
     for (const KeyBinding& b : key_bindings_) {
       if (((b.lowercase == b.uppercase) || (b.lowercase && !capital) ||
@@ -249,6 +252,14 @@ X_RESULT WinKeyInputDriver::GetKeystroke(uint32_t user_index, uint32_t flags,
   }
 
   if (!is_active()) {
+    return X_ERROR_EMPTY;
+  }
+  // XeniaDestiny (CHAT-C): no keystrokes while the chat box owns the keyboard; the ones queued meanwhile are dropped.
+  if (XdrKeyboardCaptured()) {
+    auto global_lock = global_critical_region_.Acquire();
+    while (!key_events_.empty()) {
+      key_events_.pop();
+    }
     return X_ERROR_EMPTY;
   }
 

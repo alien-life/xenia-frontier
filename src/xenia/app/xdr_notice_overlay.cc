@@ -68,12 +68,22 @@ std::string Upper(const std::string& s) {
   return out;
 }
 
+// XeniaDestiny (CHAT-C): the length of the UTF-8 sequence at text[i] (1 for a stray byte). Since the client decodes \uXXXX (C-5),
+// a notice may carry multi-byte characters; the letter spacing steps by character, not by byte.
+size_t GlyphLen(const std::string& text, size_t i) {
+  const unsigned char c = static_cast<unsigned char>(text[i]);
+  const size_t n = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 1;
+  return std::min(n, text.size() - i);
+}
+
 // Letter-spaced text: each glyph is placed on its own so the spacing is exact.
 float SpacedWidth(ImFont* font, float px, float spacing_em, const std::string& text) {
   float w = 0.0f;
-  for (size_t i = 0; i < text.size(); ++i) {
-    w += font->CalcTextSizeA(px, FLT_MAX, 0.0f, &text[i], &text[i] + 1).x;
-    if (i + 1 < text.size()) w += spacing_em * px;
+  for (size_t i = 0; i < text.size();) {
+    const size_t n = GlyphLen(text, i);
+    w += font->CalcTextSizeA(px, FLT_MAX, 0.0f, &text[i], &text[i] + n).x;
+    i += n;
+    if (i < text.size()) w += spacing_em * px;
   }
   return w;
 }
@@ -81,16 +91,20 @@ float SpacedWidth(ImFont* font, float px, float spacing_em, const std::string& t
 void DrawSpacedCentred(ImDrawList* dl, ImFont* font, float px, float spacing_em, float centre_x, float y, const std::string& text,
                        ImU32 col) {
   float x = centre_x - SpacedWidth(font, px, spacing_em, text) * 0.5f;
-  for (size_t i = 0; i < text.size(); ++i) {
-    dl->AddText(font, px, ImVec2(x, y), col, &text[i], &text[i] + 1);
-    x += font->CalcTextSizeA(px, FLT_MAX, 0.0f, &text[i], &text[i] + 1).x + spacing_em * px;
+  for (size_t i = 0; i < text.size();) {
+    const size_t n = GlyphLen(text, i);
+    dl->AddText(font, px, ImVec2(x, y), col, &text[i], &text[i] + n);
+    x += font->CalcTextSizeA(px, FLT_MAX, 0.0f, &text[i], &text[i] + n).x + spacing_em * px;
+    i += n;
   }
 }
 
 void DrawSpacedAt(ImDrawList* dl, ImFont* font, float px, float spacing_em, float x, float y, const std::string& text, ImU32 col) {
-  for (size_t i = 0; i < text.size(); ++i) {
-    dl->AddText(font, px, ImVec2(x, y), col, &text[i], &text[i] + 1);
-    x += font->CalcTextSizeA(px, FLT_MAX, 0.0f, &text[i], &text[i] + 1).x + spacing_em * px;
+  for (size_t i = 0; i < text.size();) {
+    const size_t n = GlyphLen(text, i);
+    dl->AddText(font, px, ImVec2(x, y), col, &text[i], &text[i] + n);
+    x += font->CalcTextSizeA(px, FLT_MAX, 0.0f, &text[i], &text[i] + n).x + spacing_em * px;
+    i += n;
   }
 }
 

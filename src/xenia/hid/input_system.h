@@ -36,6 +36,11 @@ struct XdrPadSample {
 };
 XdrPadSample XdrLastPadUser0();
 
+// XeniaDestiny (CHAT-C): the chat box is open and owns the keyboard: keyboard-to-pad drivers (winkey) report a neutral pad and no
+// keystrokes while this is true. A controller stays live. Set on the UI thread by the chat overlay; false unless the chat is open.
+void XdrSetKeyboardCaptured(bool captured);
+bool XdrKeyboardCaptured();
+
 class InputSystem {
  public:
   explicit InputSystem(xe::ui::Window* window);

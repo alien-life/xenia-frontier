@@ -30,6 +30,15 @@ const bool g_xdr_record = [] {
 }();
 }  // namespace
 
+// XeniaDestiny (CHAT-C)
+namespace {
+std::atomic<bool> g_xdr_keyboard_captured{false};
+}  // namespace
+
+void XdrSetKeyboardCaptured(bool captured) { g_xdr_keyboard_captured.store(captured, std::memory_order_relaxed); }
+
+bool XdrKeyboardCaptured() { return g_xdr_keyboard_captured.load(std::memory_order_relaxed); }
+
 XdrPadSample XdrLastPadUser0() {
   XdrPadSample out;
   out.buttons = g_xdr_buttons.load(std::memory_order_relaxed);
