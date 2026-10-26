@@ -3972,10 +3972,11 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(
     // XeniaDestiny: xenia-canary 24f90c0ef - for stencil bit output, `packed`
     // is never set (no source depth texture), so the "needed stencil bit not
     // set" kill below was skipped and every bit pass incremented the stencil.
-    // Applied only with draw resolution scaling, so scale 1 keeps the play
-    // build's transfer shaders (the bug is scale-independent).
-    if (packed == spv::NoResult && mode.output == TransferOutput::kStencilBit &&
-        IsDrawResolutionScaled()) {
+    // Stencil bit output is the path of devices without
+    // VK_EXT_shader_stencil_export (NVIDIA). At every draw resolution scale
+    // (OCC, research/gfx/occl/NOTES_OCC.md: at 1x the copied stencil was 0xFF,
+    // and Destiny's stencil-marked lights lit only a sliver of their volume).
+    if (packed == spv::NoResult && mode.output == TransferOutput::kStencilBit) {
       packed = source_stencil[0];
     }
     switch (mode.output) {
