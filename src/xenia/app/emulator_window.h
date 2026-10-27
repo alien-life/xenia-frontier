@@ -78,6 +78,7 @@ class EmulatorWindow {
 
     void OnKeyDown(ui::KeyEvent& e) override;
     void OnKeyUp(ui::KeyEvent& e) override;  // XeniaDestiny (CHAT-C)
+    void OnKeyChar(ui::KeyEvent& e) override;  // XeniaDestiny (CMD-2): '/' opens the chat
 
    private:
     EmulatorWindow& emulator_window_;
@@ -133,6 +134,7 @@ class EmulatorWindow {
 
   void OnKeyDown(ui::KeyEvent& e);
   void OnKeyUp(ui::KeyEvent& e);  // XeniaDestiny (CHAT-C)
+  void OnKeyChar(ui::KeyEvent& e);  // XeniaDestiny (CMD-2)
   void FileDrop(const std::filesystem::path& filename);
   void FileOpen();
   void FileClose();

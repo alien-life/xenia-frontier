@@ -31,6 +31,10 @@
 #include "third_party/imgui/imgui.h"
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
+#include "xenia/base/platform.h"
+#if XE_PLATFORM_WIN32
+#include "xenia/base/platform_win.h"  // XeniaDestiny (CMD-2): MapVirtualKeyW (is VK_OEM_2 '/' on this layout)
+#endif
 #include "xenia/hid/input_system.h"
 #include "xenia/ui/imgui_dialog.h"
 #include "xenia/ui/imgui_drawer.h"
@@ -63,14 +67,23 @@ constexpr size_t kRecallMax = 20;
 ImU32 Rgba(int r, int g, int b, float a) { return IM_COL32(r, g, b, static_cast<int>(std::lround(std::clamp(a, 0.0f, 1.0f) * 255.0f))); }
 
 // The channel colours (the user's spec, PLAN_CHAT 6a): instance cyan, fireteam green, global blue, server gold, local notes grey.
-ImU32 ChannelColour(Channel ch, float a) {
+struct Rgb {
+  int r, g, b;
+};
+Rgb ChannelRgb(Channel ch) {
   switch (ch) {
-    case Channel::kInstance: return Rgba(70, 225, 240, a);
-    case Channel::kFireteam: return Rgba(115, 232, 115, a);
-    case Channel::kGlobal: return Rgba(105, 160, 255, a);
-    case Channel::kServer: return Rgba(255, 200, 70, a);
-    default: return Rgba(165, 165, 165, a);
+    case Channel::kInstance: return {70, 225, 240};
+    case Channel::kFireteam: return {115, 232, 115};
+    case Channel::kGlobal: return {105, 160, 255};
+    case Channel::kServer: return {255, 200, 70};
+    default: return {165, 165, 165};
   }
+}
+constexpr Rgb kNeutralRgb = {238, 238, 238};
+constexpr Rgb kNoteRgb = {165, 165, 165};
+ImU32 ChannelColour(Channel ch, float a) {
+  const Rgb c = ChannelRgb(ch);
+  return Rgba(c.r, c.g, c.b, a);
 }
 ImU32 Neutral(float a) { return Rgba(238, 238, 238, a); }
 ImU32 Shadow(float a) { return Rgba(0, 0, 0, a * 0.85f); }
@@ -82,17 +95,33 @@ float UiScale(const ImGuiIO& io) {
   return s * std::clamp(static_cast<float>(cvars::xdr_chat_scale), 0.5f, 3.0f);
 }
 
+// One run of text in one colour (XeniaDestiny CMD-2: a line is the channel tag, then one or more runs).
+struct Seg {
+  std::string text;
+  Rgb rgb = kNeutralRgb;
+};
+
 struct Styled {
   std::string tag;
-  std::string rest;
+  std::vector<Seg> segs;
   Channel ch = Channel::kSystem;
 };
 
+// "[channel]" in the channel colour, then: server / system lines all in the channel colour; a player line without a title
+// "name: text" neutral (as before CMD-2); with a title "[TITLE] name" in the title's colour, then ": text" neutral.
 Styled StyleLine(const xdr_chat::Line& l) {
   Styled st;
   st.ch = l.ch;
   st.tag = std::string("[") + xdr_chat::ChannelName(l.ch) + "]";
-  st.rest = l.from.empty() ? l.text : l.from + ": " + l.text;
+  const bool all_tag_colour = l.ch == Channel::kServer || l.ch == Channel::kSystem;
+  if (l.from.empty()) {
+    st.segs.push_back({l.text, all_tag_colour ? ChannelRgb(l.ch) : kNeutralRgb});
+  } else if (!l.title.empty()) {
+    st.segs.push_back({"[" + l.title + "] " + l.from, {l.title_rgb[0], l.title_rgb[1], l.title_rgb[2]}});
+    st.segs.push_back({": " + l.text, kNeutralRgb});
+  } else {
+    st.segs.push_back({l.from + ": " + l.text, all_tag_colour ? ChannelRgb(l.ch) : kNeutralRgb});
+  }
   return st;
 }
 
@@ -102,8 +131,12 @@ size_t Utf8SeqLen(const char* p, const char* end) {
   return std::min<size_t>(n, static_cast<size_t>(end - p));
 }
 
-// Draws (dl != nullptr) or measures one line: the tag in the channel colour, the rest neutral (server / system lines: all in the
-// channel colour), word-wrapped to `w` with a small hanging indent. Returns the height; *right = the rightmost x drawn.
+bool WrapBlank(char c) { return c == ' ' || c == '\t'; }
+bool WrapPunct(char c) { return c == '.' || c == ',' || c == ';' || c == '!' || c == '?' || c == '"'; }
+
+// Draws (dl != nullptr) or measures one line: the tag in the channel colour, then the runs in their colours (StyleLine),
+// word-wrapped to `w` with a small hanging indent; a run goes on where the one before it ended. Returns the height; *right = the
+// rightmost x drawn.
 float DrawStyled(ImDrawList* dl, ImFont* font, float px, float x, float y, float w, const Styled& st, float alpha, float s,
                  float* right) {
   const float row_h = px * kLineGap;
@@ -111,8 +144,6 @@ float DrawStyled(ImDrawList* dl, ImFont* font, float px, float x, float y, float
   const float space = font->CalcTextSizeA(px, FLT_MAX, 0.0f, " ").x;
   const float tag_w = font->CalcTextSizeA(px, FLT_MAX, 0.0f, st.tag.data(), st.tag.data() + st.tag.size()).x;
   const ImU32 tag_col = ChannelColour(st.ch, alpha);
-  const bool all_tag_colour = st.ch == Channel::kServer || st.ch == Channel::kSystem;
-  const ImU32 rest_col = all_tag_colour ? tag_col : Neutral(alpha);
   const ImVec2 sh(1.0f * s, 1.0f * s);
   auto text = [&](float tx, float ty, const char* b, const char* e, ImU32 col) {
     if (!dl) return;
@@ -123,28 +154,48 @@ float DrawStyled(ImDrawList* dl, ImFont* font, float px, float x, float y, float
   float max_x = x + tag_w;
   float cx = x + tag_w + space;
   float cy = y;
-  const char* p = st.rest.data();
-  const char* end = p + st.rest.size();
   const float scale = px / font->FontSize;
+  // XeniaDestiny (CMD-2): a line of one run wraps exactly as before CMD-2; with a title (several runs) a cut inside a word behind the
+  // tag or an earlier run (the word does not fit the rest of the row, and ImGui then cuts anywhere) starts a new row instead
+  const bool keep_words = st.segs.size() > 1;
   int guard = 0;
-  while (p < end && ++guard < 400) {
-    const float avail = x + w - cx;
-    const char* eol = avail > 1.0f ? font->CalcWordWrapPositionA(scale, p, end, avail) : p;
-    if (eol == p) {
-      if (cx > x + indent + 0.5f) {  // nothing fits behind the tag: start a new row
+  for (const Seg& sg : st.segs) {
+    const ImU32 col = Rgba(sg.rgb.r, sg.rgb.g, sg.rgb.b, alpha);
+    const char* p = sg.text.data();
+    const char* end = p + sg.text.size();
+    while (p < end && ++guard < 400) {
+      const bool row_start = cx <= x + indent + 0.5f;
+      const float avail = x + w - cx;
+      const char* eol = avail > 1.0f ? font->CalcWordWrapPositionA(scale, p, end, avail) : p;
+      // (also when ImGui forced one glyph that does not fit the rest of the row)
+      const bool mid_word =
+          keep_words && eol > p &&
+          ((eol < end && !WrapBlank(*eol) && !WrapBlank(eol[-1]) && !WrapPunct(eol[-1])) ||
+           font->CalcTextSizeA(px, FLT_MAX, 0.0f, p, eol).x > avail + 0.5f);
+      if (eol == p || (mid_word && !row_start)) {
+        if (!row_start) {  // nothing fits behind the tag: start a new row
+          cy += row_h;
+          cx = x + indent;
+          while (p < end && WrapBlank(*p)) ++p;
+          continue;
+        }
+        if (eol == p) eol = p + Utf8SeqLen(p, end);  // a single glyph wider than the box
+      }
+      text(cx, cy, p, eol, col);
+      const float run_w = font->CalcTextSizeA(px, FLT_MAX, 0.0f, p, eol).x;
+      max_x = std::max(max_x, cx + run_w);
+      p = eol;
+      if (p >= end) {
+        cx += run_w;  // the next run goes on behind this one
+        break;
+      }
+      while (p < end && WrapBlank(*p)) ++p;
+      if (p < end) {
         cy += row_h;
         cx = x + indent;
-        continue;
+      } else {
+        cx += run_w;
       }
-      eol = p + Utf8SeqLen(p, end);  // a single glyph wider than the box
-    }
-    text(cx, cy, p, eol, rest_col);
-    max_x = std::max(max_x, cx + font->CalcTextSizeA(px, FLT_MAX, 0.0f, p, eol).x);
-    p = eol;
-    while (p < end && *p == ' ') ++p;
-    if (p < end) {
-      cy += row_h;
-      cx = x + indent;
     }
   }
   if (right) *right = max_x;
@@ -269,6 +320,7 @@ class ChatDialog final : public ui::ImGuiDialog {
  private:
   bool DrawIdle(ImGuiIO& io, double now);
   void DrawOpen(ImGuiIO& io);
+  void DrawPicker(ImDrawList* dl, ImFont* font, float px, ImVec2 origin, float w, float h, float s);  // XeniaDestiny (CMD-2)
   static int InputCallback(ImGuiInputTextCallbackData* data);
 
   ChatOverlay* overlay_;
@@ -320,6 +372,14 @@ bool ChatDialog::DrawIdle(ImGuiIO& io, double now) {
 
 int ChatDialog::InputCallback(ImGuiInputTextCallbackData* data) {
   ChatOverlay* o = static_cast<ChatOverlay*>(data->UserData);
+  if (data->EventFlag == ImGuiInputTextFlags_CallbackAlways) {
+    // XeniaDestiny (CMD-2): the box opened with "/" typed: the cursor goes after it (the focus selected the whole text)
+    if (o->cursor_to_end_) {
+      data->CursorPos = data->SelectionStart = data->SelectionEnd = data->BufTextLen;
+      o->cursor_to_end_ = false;
+    }
+    return 0;
+  }
   if (data->EventFlag == ImGuiInputTextFlags_CallbackHistory) {
     if (o->sent_.empty()) return 0;
     if (data->EventKey == ImGuiKey_UpArrow) {
@@ -395,7 +455,15 @@ void ChatDialog::DrawOpen(ImGuiIO& io) {
     const std::vector<xdr_chat::Line> lines = xdr_chat::Snapshot(200);
     const uint64_t serial = xdr_chat::Serial();
     ImGui::BeginChild("##xdr_chat_lines", ImVec2(0, lines_h), false, ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoNav);
-    {
+    if (o.picker_open_) {
+      // XeniaDestiny (CMD-2): the title picker takes the scrollback's place (the lines come back when it closes)
+      const ImVec2 origin = ImGui::GetCursorScreenPos();
+      const float text_w = ImGui::GetContentRegionAvail().x - 2.0f * s;
+      DrawPicker(ImGui::GetWindowDrawList(), font, px, origin, text_w, lines_h, s);
+      ImGui::Dummy(ImVec2(text_w, lines_h - 2.0f * s));
+      o.scroll_to_end_ = true;  // back at the newest line after it
+      o.scroll_pages_ = 0;
+    } else {
       ImDrawList* cdl = ImGui::GetWindowDrawList();
       const ImVec2 origin = ImGui::GetCursorScreenPos();
       const float text_w = ImGui::GetContentRegionAvail().x - 2.0f * s;
@@ -449,21 +517,52 @@ void ChatDialog::DrawOpen(ImGuiIO& io) {
     ImGui::PushStyleColor(ImGuiCol_Text, Neutral(1.0f));
     ImGui::PushStyleColor(ImGuiCol_TextDisabled, Rgba(200, 200, 200, 0.55f));
     ImGui::PushStyleColor(ImGuiCol_TextSelectedBg, Rgba(105, 160, 255, 0.35f));
-    if (o.focus_input_ || !input_active_) {
-      ImGui::SetKeyboardFocusHere();
-      o.focus_input_ = false;
+    bool enter = false;
+    if (o.picker_open_) {
+      // XeniaDestiny (CMD-2): no input line while the picker is up (its keys are taken in OnWindowKeyDown; typed characters
+      // reach no widget); the focus comes back to the line when it closes
+      static const char kHint[] = "Up / Down: choose   Enter: wear   Esc: back";
+      wdl->AddText(font, px, ImVec2(row.x + chip_w + 6.0f * s, text_y), Rgba(200, 200, 200, 0.55f), kHint, kHint + sizeof(kHint) - 1);
+      ImGui::Dummy(ImVec2(1.0f, ImGui::GetFrameHeight()));
+      input_active_ = false;
+    } else {
+      if (o.focus_input_ || !input_active_) {
+        ImGui::SetKeyboardFocusHere();
+        o.focus_input_ = false;
+      }
+      enter = ImGui::InputTextWithHint(
+          "##xdr_chat_input", link ? "Tab: channel   Enter: send   Esc: close" : "not connected", o.input_, sizeof(o.input_),
+          ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackHistory | ImGuiInputTextFlags_CallbackEdit |
+              ImGuiInputTextFlags_CallbackAlways,
+          InputCallback, &o);
+      input_active_ = ImGui::IsItemActive();
     }
-    const bool enter = ImGui::InputTextWithHint(
-        "##xdr_chat_input", link ? "Tab: channel   Enter: send   Esc: close" : "not connected", o.input_, sizeof(o.input_),
-        ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackHistory | ImGuiInputTextFlags_CallbackEdit, InputCallback, &o);
-    input_active_ = ImGui::IsItemActive();
     ImGui::PopStyleColor(6);
     ImGui::PopItemWidth();
     ImGui::PopFont();
     if (enter) {
       const std::string text(o.input_);
       bool keep_open = false;
-      if (text.find_first_not_of(' ') != std::string::npos) {
+      // XeniaDestiny (CMD-2): "/title" alone opens the picker when the server sent a titles list (else it goes out as a line and
+      // the server answers)
+      std::string cmd = text;
+      while (!cmd.empty() && cmd.back() == ' ') cmd.pop_back();
+      while (!cmd.empty() && cmd.front() == ' ') cmd.erase(0, 1);
+      for (char& c : cmd) c = static_cast<char>((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
+      const xdr_chat::Titles titles = cmd == "/title" ? xdr_chat::TitlesSnapshot() : xdr_chat::Titles();
+      if (cmd == "/title" && titles.known) {
+        o.picker_open_ = true;
+        o.picker_sel_ = static_cast<int>(titles.have.size());  // None, unless a title is worn
+        for (size_t i = 0; i < titles.have.size(); ++i) {
+          if (titles.have[i].id == titles.equipped) o.picker_sel_ = static_cast<int>(i);
+        }
+        if (o.sent_.empty() || o.sent_.back() != text) o.sent_.push_back(text);
+        if (o.sent_.size() > kRecallMax) o.sent_.erase(o.sent_.begin());
+        o.input_[0] = '\0';
+        o.recall_ = -1;
+        xdr_chat::Log(fmt::format("picker open have={} all={} equipped={}", titles.have.size(), titles.all.size(),
+                                  titles.equipped.empty() ? "none" : titles.equipped));
+      } else if (text.find_first_not_of(' ') != std::string::npos) {
         if (xdr_chat::Send(o.channel_, text)) {
           if (o.sent_.empty() || o.sent_.back() != text) o.sent_.push_back(text);
           if (o.sent_.size() > kRecallMax) o.sent_.erase(o.sent_.begin());
@@ -476,12 +575,64 @@ void ChatDialog::DrawOpen(ImGuiIO& io) {
         o.input_[0] = '\0';
       }
       o.recall_ = -1;
-      if (!keep_open) o.Close();
+      if (!keep_open && !o.picker_open_) o.Close();
     }
   }
   ImGui::End();
   ImGui::PopStyleColor(4);
   ImGui::PopStyleVar(4);
+}
+
+// XeniaDestiny (CMD-2): the title picker, drawn in the scrollback's place: a header, each earned title as "[TITLE] name" in its
+// colour (the worn one marked), "None" with the plain name, then the titles not earned yet, greyed (not selectable). Up / Down move
+// over the earned titles and None (ChatOverlay::PickerKeyDown). Titles and names are drawn only as text.
+void ChatDialog::DrawPicker(ImDrawList* dl, ImFont* font, float px, ImVec2 origin, float w, float h, float s) {
+  ChatOverlay& o = *overlay_;
+  const xdr_chat::Titles t = xdr_chat::TitlesSnapshot();
+  const int pickable = static_cast<int>(t.have.size()) + 1;
+  o.picker_sel_ = std::clamp(o.picker_sel_, 0, pickable - 1);
+  std::vector<const xdr_chat::Title*> locked;
+  for (const xdr_chat::Title& a : t.all) {
+    bool have = false;
+    for (const xdr_chat::Title& b : t.have) have = have || b.id == a.id;
+    if (!have) locked.push_back(&a);
+  }
+  const float row_h = px * kLineGap;
+  const int rows = 1 + pickable + static_cast<int>(locked.size());
+  float y = origin.y + std::max(0.0f, h - rows * row_h - 2.0f * s);
+  const float x = origin.x + 2.0f * s;
+  const std::string self = t.self_name.empty() ? std::string("you") : t.self_name;
+  auto text = [&](float tx, float ty, const std::string& str, ImU32 col) {
+    dl->AddText(font, px, ImVec2(tx + 1.0f * s, ty + 1.0f * s), Shadow(1.0f), str.data(), str.data() + str.size());
+    dl->AddText(font, px, ImVec2(tx, ty), col, str.data(), str.data() + str.size());
+    return tx + font->CalcTextSizeA(px, FLT_MAX, 0.0f, str.data(), str.data() + str.size()).x;
+  };
+  text(x, y, "TITLE", Rgba(kNoteRgb.r, kNoteRgb.g, kNoteRgb.b, 1.0f));
+  y += row_h;
+  const float mark_w = font->CalcTextSizeA(px, FLT_MAX, 0.0f, "> ").x;
+  for (int i = 0; i < pickable; ++i) {
+    const bool sel = i == o.picker_sel_;
+    if (sel) {
+      dl->AddRectFilled(ImVec2(origin.x, y - 1.0f * s), ImVec2(origin.x + w, y + row_h - 1.0f * s), Rgba(255, 255, 255, 0.14f), 3.0f * s);
+      text(x, y, ">", Neutral(1.0f));
+    }
+    float cx = x + mark_w;
+    if (i < static_cast<int>(t.have.size())) {
+      const xdr_chat::Title& ti = t.have[i];
+      cx = text(cx, y, "[" + ti.name + "] " + self, Rgba(ti.rgb[0], ti.rgb[1], ti.rgb[2], 1.0f));
+      if (ti.id == t.equipped) text(cx, y, "  (worn)", Rgba(kNoteRgb.r, kNoteRgb.g, kNoteRgb.b, 1.0f));
+    } else {
+      cx = text(cx, y, "None", Neutral(1.0f));
+      cx = text(cx, y, "   " + self, Rgba(kNeutralRgb.r, kNeutralRgb.g, kNeutralRgb.b, 0.7f));
+      if (t.equipped.empty()) text(cx, y, "  (worn)", Rgba(kNoteRgb.r, kNoteRgb.g, kNoteRgb.b, 1.0f));
+    }
+    y += row_h;
+  }
+  for (const xdr_chat::Title* ti : locked) {
+    const float cx = text(x + mark_w, y, "[" + ti->name + "]", Rgba(ti->rgb[0], ti->rgb[1], ti->rgb[2], 0.35f));
+    text(cx, y, "  not earned", Rgba(kNoteRgb.r, kNoteRgb.g, kNoteRgb.b, 0.55f));
+    y += row_h;
+  }
 }
 
 // ---- the overlay -----------------------------------------------------------------------------------------------------------------
@@ -565,9 +716,72 @@ void ChatOverlay::Open() {
   xdr_chat::Log(fmt::format("open ch={}", xdr_chat::ChannelName(channel_)));
 }
 
+void ChatOverlay::OpenWithSlash() {
+  // XeniaDestiny (CMD-2): '/' starts a command: the box opens with "/" typed (a draft left in the closed box is replaced)
+  const size_t draft = xdr_chat::Utf8Count(input_);
+  std::snprintf(input_, sizeof(input_), "/");
+  cursor_to_end_ = true;
+  picker_open_ = false;
+  if (open_) return;
+  Open();
+  xdr_chat::Log(fmt::format("open by '/'{}", draft ? fmt::format(" (draft of {} replaced)", draft) : std::string()));
+}
+
+bool ChatOverlay::OnWindowKeyChar(ui::KeyEvent& e) {
+  // Win32 WM_CHAR: the character is the event's "virtual key" (wParam); GTK chat sessions and injected keys carry key_char
+  const uint32_t c = e.key_char() ? e.key_char() : static_cast<uint32_t>(e.virtual_key());
+  if (slash_char_pending_) {
+    slash_char_pending_ = false;
+    if (c == '/') {
+      e.set_handled(true);  // the '/' is already in the box
+      return true;
+    }
+  }
+  // (Ctrl+/ or Alt+/ alone is not typing; AltGr, which some layouts need for '/', is Ctrl+Alt)
+  if (!open_ && c == '/' && e.is_ctrl_pressed() == e.is_alt_pressed()) {
+    OpenWithSlash();  // a layout where '/' is a shifted key (the key-down was not recognised as '/')
+    e.set_handled(true);
+    return true;
+  }
+  return false;
+}
+
+bool ChatOverlay::PickerKeyDown(ui::KeyEvent& e) {
+  e.set_handled(true);  // every key belongs to the picker while it is up
+  const xdr_chat::Titles t = xdr_chat::TitlesSnapshot();
+  const int pickable = static_cast<int>(t.have.size()) + 1;
+  switch (e.virtual_key()) {
+    case ui::VirtualKey::kUp:
+      picker_sel_ = (std::clamp(picker_sel_, 0, pickable - 1) + pickable - 1) % pickable;
+      break;
+    case ui::VirtualKey::kDown:
+      picker_sel_ = (std::clamp(picker_sel_, 0, pickable - 1) + 1) % pickable;
+      break;
+    case ui::VirtualKey::kEscape:
+      picker_open_ = false;
+      focus_input_ = true;
+      xdr_chat::Log("picker closed");
+      break;
+    case ui::VirtualKey::kReturn: {
+      const int sel = std::clamp(picker_sel_, 0, pickable - 1);
+      const std::string id = sel < static_cast<int>(t.have.size()) ? t.have[sel].id : std::string();
+      picker_open_ = false;
+      focus_input_ = true;
+      xdr_chat::Log(fmt::format("picker pick {}", id.empty() ? "none" : id));
+      if (xdr_chat::SendTitleSet(id)) Close();  // not connected: the box stays open with a grey note
+      break;
+    }
+    default:
+      break;
+  }
+  return true;
+}
+
 void ChatOverlay::Close() {
   if (!open_) return;
   open_ = false;
+  picker_open_ = false;  // XeniaDestiny (CMD-2)
+  slash_char_pending_ = false;
   SetCapture(false);
   drawer_->RefreshInputListener();  // deferred to the end of the frame when called while drawing
   xdr_chat::Log(fmt::format("close draft_len={}", xdr_chat::Utf8Count(input_)));
@@ -589,8 +803,26 @@ bool ChatOverlay::OnWindowKeyDown(ui::KeyEvent& e) {
       e.set_handled(true);
       return true;
     }
+    // XeniaDestiny (CMD-2): '/' opens the box with "/" typed. GTK chat sessions (and injected keys) carry the typed character on
+    // the key-down; on Windows the key is VK_OEM_2 (when this layout maps it to '/') or the numpad's VK_DIVIDE. The key-down is
+    // handled (the game's listeners never see it) and its character event is swallowed (OnWindowKeyChar). The winkey pad driver
+    // does not bind either key (winkey_binding_table.inc; PLAN_CHAT C-7).
+    bool slash = e.key_char() == '/';
+#if XE_PLATFORM_WIN32
+    if (!e.key_char()) {
+      slash = vk == ui::VirtualKey::kDivide ||
+              (vk == ui::VirtualKey::kOem2 && !e.is_shift_pressed() && (MapVirtualKeyW(VK_OEM_2, MAPVK_VK_TO_CHAR) & 0xFFFF) == '/');
+    }
+#endif
+    if (slash && !e.is_alt_pressed() && !e.is_ctrl_pressed()) {
+      OpenWithSlash();
+      slash_char_pending_ = true;
+      e.set_handled(true);
+      return true;
+    }
     return false;
   }
+  if (picker_open_) return PickerKeyDown(e);  // XeniaDestiny (CMD-2)
   switch (vk) {
     case ui::VirtualKey::kEscape:
       Close();  // the draft stays
@@ -663,6 +895,10 @@ void ChatOverlay::RunScriptStep(const std::string& action, const std::string& ar
       return;
     }
   }
+  if (action == "slash") {  // XeniaDestiny (CMD-2): the '/' key (VK_OEM_2 carrying its character, as a GTK chat session sends it)
+    InjectKey(static_cast<int>(VK::kOem2), '/', false, false);
+    return;
+  }
   if (action == "type") {
     for (uint32_t cp : xdr_chat::Utf8Decode(arg)) {
       const bool upper = (cp >= 'A' && cp <= 'Z');
@@ -707,10 +943,14 @@ void ChatOverlay::RunScriptStep(const std::string& action, const std::string& ar
   }
   if (action == "state") {
     const auto lines = xdr_chat::Snapshot(1);
-    xdr_chat::Log(fmt::format("state open={} ch={} input=\"{}\" input_cp={} dialog={} link={} last=\"{}\"", open_ ? "true" : "false",
-                              xdr_chat::ChannelName(channel_), xdr_chat::LogText() ? std::string(input_) : std::string("-"),
-                              xdr_chat::Utf8Count(input_), dialog_ ? "attached" : "none", xdr_notice::LinkUp() ? "up" : "down",
-                              lines.empty() || !xdr_chat::LogText() ? std::string() : lines.back().text));
+    xdr_chat::Log(fmt::format("state open={} ch={} input=\"{}\" input_cp={} dialog={} link={} picker={} sel={} last=\"{}\"{}",
+                              open_ ? "true" : "false", xdr_chat::ChannelName(channel_),
+                              xdr_chat::LogText() ? std::string(input_) : std::string("-"), xdr_chat::Utf8Count(input_),
+                              dialog_ ? "attached" : "none", xdr_notice::LinkUp() ? "up" : "down", picker_open_ ? "open" : "closed",
+                              picker_sel_, lines.empty() || !xdr_chat::LogText() ? std::string() : lines.back().text,
+                              lines.empty() || lines.back().title.empty() || !xdr_chat::LogText()
+                                  ? std::string()
+                                  : fmt::format(" last_title=\"{}\"", lines.back().title)));
     return;
   }
   xdr_chat::Log(fmt::format("script: unknown step '{}'", action));

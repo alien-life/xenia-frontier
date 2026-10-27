@@ -40,6 +40,9 @@ class ChatOverlay {
   bool OnWindowKeyDown(ui::KeyEvent& e);
   // UI thread: a key went up (the Enter that opened or sent the box is released: its auto-repeat is no longer swallowed).
   void OnWindowKeyUp(ui::KeyEvent& e);
+  // XeniaDestiny (CMD-2): UI thread, a typed character (before the ImGui drawer). '/' while the box is closed opens it with "/"
+  // typed (layouts where '/' is a shifted key); the '/' of the key that just opened the box is swallowed (no "//"). True: handled.
+  bool OnWindowKeyChar(ui::KeyEvent& e);
   // UI thread: the window lost the focus: the box closes, the draft stays.
   void OnFocusLost();
   bool capturing() const { return open_; }
@@ -61,6 +64,8 @@ class ChatOverlay {
 
   void Open();
   void Close();
+  void OpenWithSlash();          // XeniaDestiny (CMD-2): opens the box with "/" typed, the cursor after it
+  bool PickerKeyDown(ui::KeyEvent& e);  // XeniaDestiny (CMD-2): the title picker's keys (Up / Down / Enter / Esc)
   void SetCapture(bool on);
   void InjectKey(int vk, uint32_t key_char, bool shift, bool ctrl);
 
@@ -82,6 +87,11 @@ class ChatOverlay {
   int recall_ = -1;                 // -1: not recalling; else the index into sent_
   std::string recall_draft_;        // what was typed before Up started recalling
   uint64_t seen_serial_ = 0;
+  // XeniaDestiny (CMD-2)
+  bool slash_char_pending_ = false;  // the key-down of '/' opened the box: its character event is swallowed
+  bool cursor_to_end_ = false;       // the next frame puts the input cursor after the prefilled text
+  bool picker_open_ = false;         // the title picker replaces the scrollback and the input line
+  int picker_sel_ = 0;               // index into the pickable entries: the earned titles, then None
 };
 
 }  // namespace app

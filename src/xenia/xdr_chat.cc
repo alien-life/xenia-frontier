@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdlib>
 #include <deque>
 #include <mutex>
@@ -42,6 +43,8 @@ namespace {
 constexpr size_t kRingMax = 200;
 constexpr size_t kTextMaxCp = 400;   // display cap (the server sends <= 200)
 constexpr size_t kFromMaxCp = 32;
+constexpr size_t kTitleMaxCp = 24;   // XeniaDestiny (CMD-2): "[CROTA BREAKER]" and longer names fit
+constexpr size_t kTitlesMax = 32;    // XeniaDestiny (CMD-2): entries kept per list of a "titles" push
 constexpr int kLogCap = 300;
 constexpr double kHistoryAt = -1.0e9;  // history lines never pop up while the box is closed
 
@@ -54,6 +57,8 @@ struct State {
   std::function<void()> on_change;
   std::atomic<int> log_lines{0};
   std::atomic<long long> next_cid{1};
+  Titles titles;              // XeniaDestiny (CMD-2): the last "titles" push (self_name: the push's "name" only)
+  std::string profile_name;   // XeniaDestiny (CMD-2): SetSelfName
 };
 
 State* S() {
@@ -124,6 +129,33 @@ bool PushLocked(Line l) {
   return true;
 }
 
+// XeniaDestiny (CMD-2): [r, g, b] (numbers 0-255) -> out; false (out unchanged) for anything else.
+bool RgbFromJson(const xdr_notice::JsonValue* v, uint8_t out[3]) {
+  if (!v || v->kind != xdr_notice::JsonValue::kArr || v->vals.size() != 3) return false;
+  uint8_t c[3];
+  for (int i = 0; i < 3; ++i) {
+    if (v->vals[i].kind != xdr_notice::JsonValue::kNum) return false;
+    double d = v->vals[i].n;
+    if (!(d >= 0.0)) d = 0.0;
+    if (d > 255.0) d = 255.0;
+    c[i] = static_cast<uint8_t>(d + 0.5);
+  }
+  std::copy(c, c + 3, out);
+  return true;
+}
+
+// XeniaDestiny (CMD-2): {"id","name","rgb"} -> out; false without an id or a name.
+bool TitleFromJson(const xdr_notice::JsonValue& o, Title* out) {
+  if (o.kind != xdr_notice::JsonValue::kObj) return false;
+  const xdr_notice::JsonValue* id = o.Get("id");
+  const xdr_notice::JsonValue* name = o.Get("name");
+  if (!id || id->kind != xdr_notice::JsonValue::kStr || !name || name->kind != xdr_notice::JsonValue::kStr) return false;
+  out->id = Clean(id->s, 32);
+  out->name = Clean(name->s, kTitleMaxCp);
+  RgbFromJson(o.Get("rgb"), out->rgb);
+  return !out->id.empty() && !out->name.empty();
+}
+
 bool LineFromJson(const xdr_notice::JsonValue& o, bool history, Line* out) {
   if (o.kind != xdr_notice::JsonValue::kObj) return false;
   auto str = [&o](const char* k) {
@@ -141,6 +173,19 @@ bool LineFromJson(const xdr_notice::JsonValue& o, bool history, Line* out) {
   out->from_x = Clean(str("from_x"), 16);
   out->text = Clean(str("text"), kTextMaxCp);
   out->at = history ? kHistoryAt : xdr_notice::Now();
+  // XeniaDestiny (CMD-2): the sender's title (player lines only; the colour stays neutral when title_rgb is missing or malformed)
+  if (ch != Channel::kServer && !out->from.empty()) {
+    out->title = Clean(str("title"), kTitleMaxCp);
+    if (!out->title.empty()) {
+      RgbFromJson(o.Get("title_rgb"), out->title_rgb);
+      // a name that already carries the title (the form for clients without the cap, "[Crota Breaker] xtc") is not shown twice
+      const std::string pre = "[" + out->title + "] ";
+      if (out->from.size() > pre.size() &&
+          std::equal(pre.begin(), pre.end(), out->from.begin(), [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b)); })) {
+        out->from.erase(0, pre.size());
+      }
+    }
+  }
   return !out->text.empty();
 }
 
@@ -166,7 +211,9 @@ void HandleChat(const xdr_notice::JsonValue& root) {
     added = PushLocked(l);
   }
   if (LogText()) {
-    Log(fmt::format("recv id={} ch={} from={} text=\"{}\"{}", l.id, ChannelName(l.ch), l.from, l.text, added ? "" : " (duplicate)"));
+    Log(fmt::format("recv id={} ch={} from={}{} text=\"{}\"{}", l.id, ChannelName(l.ch), l.from,
+                    l.title.empty() ? std::string() : fmt::format(" title=\"{}\" rgb={},{},{}", l.title, l.title_rgb[0], l.title_rgb[1], l.title_rgb[2]),
+                    l.text, added ? "" : " (duplicate)"));
   } else {
     Log(fmt::format("recv id={} ch={} len={}{}", l.id, ChannelName(l.ch), Utf8Count(l.text), added ? "" : " (duplicate)"));
   }
@@ -200,6 +247,33 @@ void HandleAck(const xdr_notice::JsonValue& root) {
   Log(fmt::format("ack refused cid={} why={}", cid && cid->kind == xdr_notice::JsonValue::kNum ? static_cast<long long>(cid->n) : -1,
                   w));
   AddSystemLine(m);
+}
+
+// XeniaDestiny (CMD-2): {"type":"titles","have":[..],"all":[..],"equipped":id|null[,"name":".."]}
+void HandleTitles(const xdr_notice::JsonValue& root) {
+  Titles t;
+  t.known = true;
+  auto list = [&root](const char* key, std::vector<Title>* out) {
+    const xdr_notice::JsonValue* a = root.Get(key);
+    if (!a || a->kind != xdr_notice::JsonValue::kArr) return;
+    for (const auto& v : a->vals) {
+      Title ti;
+      if (out->size() < kTitlesMax && TitleFromJson(v, &ti)) out->push_back(ti);
+    }
+  };
+  list("have", &t.have);
+  list("all", &t.all);
+  const xdr_notice::JsonValue* eq = root.Get("equipped");
+  if (eq && eq->kind == xdr_notice::JsonValue::kStr) t.equipped = Clean(eq->s, 32);
+  const xdr_notice::JsonValue* name = root.Get("name");
+  if (name && name->kind == xdr_notice::JsonValue::kStr) t.self_name = Clean(name->s, kFromMaxCp);
+  Log(fmt::format("titles have={} all={} equipped={}", t.have.size(), t.all.size(), t.equipped.empty() ? "none" : t.equipped));
+  {
+    std::lock_guard<std::mutex> lock(S()->mu);
+    S()->titles = std::move(t);
+    S()->serial++;
+  }
+  Notify();
 }
 
 void HandleState(const xdr_notice::JsonValue& root) {
@@ -248,10 +322,10 @@ bool Enabled() {
   return on;
 }
 
-std::vector<std::string> Caps() { return {"chat"}; }
+std::vector<std::string> Caps() { return {"chat", "titles"}; }  // XeniaDestiny (CMD-2): + titles
 
 bool HandleNoticeLine(const std::string& type, const std::string& line) {
-  if (type != "chat" && type != "chat_ack" && type != "chat_state" && type != "chat_history") return false;
+  if (type != "chat" && type != "chat_ack" && type != "chat_state" && type != "chat_history" && type != "titles") return false;
   if (!Enabled()) return false;
   xdr_notice::JsonValue root;
   if (!xdr_notice::ParseJson(line, &root)) {
@@ -261,6 +335,7 @@ bool HandleNoticeLine(const std::string& type, const std::string& line) {
   if (type == "chat") HandleChat(root);
   else if (type == "chat_history") HandleHistory(root);
   else if (type == "chat_ack") HandleAck(root);
+  else if (type == "titles") HandleTitles(root);  // XeniaDestiny (CMD-2)
   else HandleState(root);
   return true;
 }
@@ -287,6 +362,27 @@ ChannelInfo Info(Channel ch) {
   if (i < 0 || i >= kSendChannels) return ChannelInfo();
   std::lock_guard<std::mutex> lock(S()->mu);
   return S()->info[i];
+}
+
+Titles TitlesSnapshot() {
+  std::lock_guard<std::mutex> lock(S()->mu);
+  Titles t = S()->titles;
+  if (t.self_name.empty()) t.self_name = S()->profile_name;
+  return t;
+}
+
+void SetSelfName(const std::string& utf8_name) {
+  std::lock_guard<std::mutex> lock(S()->mu);
+  S()->profile_name = Clean(utf8_name, kFromMaxCp);
+}
+
+bool SendTitleSet(const std::string& id) {
+  const std::string line = id.empty() ? std::string("{\"event\":\"title_set\",\"id\":null}\n")
+                                      : fmt::format("{{\"event\":\"title_set\",\"id\":\"{}\"}}\n", JsonEscapeAscii(id));
+  const bool sent = xdr_notice::SendLine(line);
+  Log(fmt::format("title_set id={} sent={}", id.empty() ? "none" : JsonEscapeAscii(id), sent ? "true" : "false"));
+  if (!sent) AddSystemLine("not connected - title not changed");
+  return sent;
 }
 
 bool Send(Channel ch, const std::string& utf8_text) {

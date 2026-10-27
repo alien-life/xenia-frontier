@@ -264,6 +264,9 @@ void EmulatorWindow::OnEmulatorInitialized() {
   // XeniaDestiny: the notice client says hello with the guest's XUID (the key the server's accounts use).
   if (xdr_notice::Enabled() && emulator_->kernel_state() && emulator_->kernel_state()->user_profile()) {
     xdr_notice::SetPlayer(emulator_->kernel_state()->user_profile()->xuid());
+    if (chat_overlay_) {
+      xdr_chat::SetSelfName(emulator_->kernel_state()->user_profile()->name());  // XeniaDestiny (CMD-2): the title picker's preview
+    }
   }
   window_->SetMainMenuEnabled(true);
   // When the user can see that the emulator isn't initializing anymore (the
@@ -299,6 +302,17 @@ void EmulatorWindow::EmulatorWindowListener::OnKeyUp(ui::KeyEvent& e) {
 void EmulatorWindow::OnKeyUp(ui::KeyEvent& e) {
   if (chat_overlay_) {
     chat_overlay_->OnWindowKeyUp(e);  // never handled here: the key-up goes on to the other listeners
+  }
+}
+
+// XeniaDestiny (CMD-2): typed characters pass the chat first ('/' opens it; the '/' of the key that opened it is swallowed).
+void EmulatorWindow::EmulatorWindowListener::OnKeyChar(ui::KeyEvent& e) {
+  emulator_window_.OnKeyChar(e);
+}
+
+void EmulatorWindow::OnKeyChar(ui::KeyEvent& e) {
+  if (chat_overlay_ && emulator_initialized_) {
+    chat_overlay_->OnWindowKeyChar(e);
   }
 }
 

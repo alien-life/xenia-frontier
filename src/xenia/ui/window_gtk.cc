@@ -473,6 +473,10 @@ static VirtualKey XdrKeyvalToVirtualKey(guint keyval) {
     case GDK_KEY_space:
     case GDK_KEY_KP_Space:
       return VirtualKey::kSpace;
+    case GDK_KEY_slash:  // XeniaDestiny (CMD-2): '/' opens the chat (the overlay reads the event's character; these are for ImGui)
+      return VirtualKey::kOem2;
+    case GDK_KEY_KP_Divide:
+      return VirtualKey::kDivide;
     case GDK_KEY_Shift_L:
     case GDK_KEY_Shift_R:
       return VirtualKey::kShift;
