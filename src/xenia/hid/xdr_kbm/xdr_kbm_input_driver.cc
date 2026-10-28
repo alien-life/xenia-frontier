@@ -465,6 +465,7 @@ void XdrKbmInputDriver::InputListener::OnLostFocus(xe::ui::UISetupEvent& e) {
 
 // XDR_KBM_SCRIPT=<file>: lines appended to the file are input, read every 20 ms: `m <dx> <dy>` raw mouse counts, `k <KEY> <1|0>`
 // a key or mouse button (names as in a bindings file) down / up, `w <n>` wheel detents (+ up, - down).
+// `c <1|0>` runs the platform's relative-mouse switch on the UI thread (the real grab path, also in test mode) and logs the result.
 void XdrKbmInputDriver::ScriptThread(std::string path) {
   std::streamoff pos = 0;
   std::string partial;
@@ -507,6 +508,18 @@ void XdrKbmInputDriver::ScriptThread(std::string path) {
             shared_->input_events.fetch_add(1, std::memory_order_relaxed);
           }
         }
+      } else if (op == "c") {
+        int on = 0;
+        line >> on;
+        std::weak_ptr<Shared> weak = shared_;
+        window()->app_context().CallInUIThreadDeferred([this, weak, on] {
+          auto s = weak.lock();
+          if (!s || !s->alive.load()) {
+            return;
+          }
+          bool ok = window()->XdrSetRelativeMouse(on != 0);
+          XELOGI("XDR: kbm: script capture {} -> {} (relative {})", on, ok ? "ok" : "refused", window()->XdrRelativeMouse());
+        });
       } else if (op == "w") {
         int n = 0;
         line >> n;

@@ -333,11 +333,15 @@ bool GTKWindow::XdrApplyRelativeMouse(bool on) {
   Display* dpy = gdk_x11_display_get_xdisplay(display);
   if (xdr_xi_opcode_ < 0) {
     xdr_xi_opcode_ = 0;
+    // GDK already announced its XInput2 version on this connection, and the server refuses a lower one with BadValue (GDK makes any
+    // X error fatal: the first build exited at the first capture). Ask for 2.4 - the server answers with the version already agreed -
+    // and trap every error here: a failure means no relative mouse, never an exit.
+    gdk_x11_display_error_trap_push(display);
     int opcode = 0, first_event = 0, first_error = 0;
-    int major = 2, minor = 0;
-    if (XQueryExtension(dpy, "XInputExtension", &opcode, &first_event,
-                        &first_error) &&
-        XIQueryVersion(dpy, &major, &minor) == Success) {
+    int major = 2, minor = 4;
+    bool ok = XQueryExtension(dpy, "XInputExtension", &opcode, &first_event, &first_error) &&
+              XIQueryVersion(dpy, &major, &minor) == Success && major >= 2;
+    if (ok) {
       unsigned char mask_bits[XIMaskLen(XI_LASTEVENT)] = {};
       XISetMask(mask_bits, XI_RawMotion);
       XIEventMask mask;
@@ -345,11 +349,14 @@ bool GTKWindow::XdrApplyRelativeMouse(bool on) {
       mask.mask_len = sizeof(mask_bits);
       mask.mask = mask_bits;
       XISelectEvents(dpy, DefaultRootWindow(dpy), &mask, 1);
-      XFlush(dpy);
-      xdr_xi_opcode_ = opcode;
     }
-    if (!xdr_xi_opcode_) {
-      XELOGW("XDR: kbm: no XInput2 on this display: no relative mouse");
+    XSync(dpy, False);
+    int error = gdk_x11_display_error_trap_pop(display);
+    if (ok && !error) {
+      xdr_xi_opcode_ = opcode;
+      XELOGI("XDR: kbm: XInput2 {}.{} raw motion selected", major, minor);
+    } else {
+      XELOGW("XDR: kbm: no XInput2 raw motion on this display (X error {}): no relative mouse", error);
     }
   }
   if (!xdr_xi_opcode_) {
