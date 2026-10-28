@@ -22,6 +22,10 @@ std::unique_ptr<InputDriver> Create(xe::ui::Window* window, size_t window_z_orde
 // whenever the patch is not applied) the mouse drives the right stick instead.
 void SetGuestMemory(std::function<uint8_t*(uint32_t guest_address)> translate);
 
+// Whether [address, address + length) is committed and readable guest memory (the menu cursor object the game publishes is checked
+// before it is read).
+void SetGuestReadable(std::function<bool(uint32_t address, uint32_t length)> readable);
+
 // The active device (true = mouse and keyboard, false = a pad), told on every change and once a minute, on the UI thread: the app
 // reports it to the server (the notice link's `input_mode` event; PLAN_KBM D2: other players see what a player uses).
 void SetModeListener(std::function<void(bool kbm)> listener);

@@ -37,7 +37,11 @@ DEFINE_double(xdr_kbm_fov_ref, 105.0,
               "HID");
 DEFINE_double(xdr_kbm_ads_mult, 1.0, "XeniaDestiny KBM: an extra sensitivity multiplier while zoomed in.", "HID");
 DEFINE_double(xdr_kbm_menu_counts, 18.0,
-              "XeniaDestiny KBM: mouse counts per frame that move the menu cursor at full speed.", "HID");
+              "XeniaDestiny KBM: mouse counts per frame that push the left stick fully (the menu fallback while no game cursor "
+              "is published - patch kbm_menu_cursor - and the right stick without the look patch).",
+              "HID");
+DEFINE_double(xdr_kbm_menu_gain, 1.0,
+              "XeniaDestiny KBM: menu cursor speed, screen pixels (of the game's 1280x720) per mouse count.", "HID");
 DEFINE_string(xdr_kbm_bindings, "",
               "XeniaDestiny KBM: a bindings file (lines `action = KEY KEY`, research/kbm/kbm_bindings.txt); empty = the built-in "
               "layout.",
@@ -58,12 +62,20 @@ constexpr uint32_t kLookGate = kData + 0x00, kConsume = kData + 0x04, kDYaw = kD
 constexpr uint32_t kFollowOff = kData + 0x10, kACount = kData + 0x14;
 // The game's camera (FINDINGS X627): G = *(u32)0x835BA060, the horizontal FOV in radians at G+0x2E0.
 constexpr uint32_t kCameraPtr = 0x835BA060, kCameraHfov = 0x2E0;
+// The menu cursor (NOTES_KBM_R KR-10): the patch kbm_menu_cursor (cave C in the cursor's update 0x829CDE98) publishes the object of
+// each update past its early-out and counts them. The object starts with its class's vtable 0x82047DD0; the position (x, y) in the
+// game's 1280x720 screen is at +0x230. The game keeps a written position (run kbm-r5d) while the stick is still.
+constexpr uint32_t kSiteC = 0x829CDF7C, kSiteCBranch = 0x4895F684;
+constexpr uint32_t kCursorObj = kData + 0x20, kCursorCount = kData + 0x24;
+constexpr uint32_t kCursorVtable = 0x82047DD0, kCursorPos = 0x230;
+constexpr int kCursorIdleFrames = 4;  // frames without a cursor update before the mouse falls back to the stick
 
 constexpr double kPi = 3.14159265358979323846;
 constexpr int kMenuAfterFrames = 4;  // frames without the look update before the controls switch to the menu layout
 
 std::mutex g_memory_mutex;
 std::function<uint8_t*(uint32_t)> g_translate;
+std::function<bool(uint32_t, uint32_t)> g_readable;
 std::mutex g_mode_mutex;
 std::function<void(bool)> g_mode_listener;
 constexpr uint64_t kModeRepeatFrames = 1800;  // the mode is told again about once a minute (a reconnected link learns it)
@@ -150,6 +162,17 @@ void WriteF32(uint32_t address, float value) {
 
 int16_t Axis(float v) { return int16_t(std::clamp(v, -1.0f, 1.0f) * 32767.0f); }
 
+bool Readable(uint32_t address, uint32_t length) {
+  std::lock_guard<std::mutex> lock(g_memory_mutex);
+  return g_translate && g_readable && g_readable(address, length);
+}
+
+// The published cursor object if it is a live cursor: committed memory that starts with the class's vtable (a freed object's
+// pointer stays in the data word after its menu closed).
+bool CursorObjectValid(uint32_t obj) {
+  return obj && Readable(obj, kCursorPos + 8) && ReadU32(obj) == kCursorVtable;
+}
+
 }  // namespace
 
 // State shared between the UI thread (events), the script thread and the game thread (Frame).
@@ -192,6 +215,11 @@ struct XdrKbmInputDriver::Shared {
 void SetGuestMemory(std::function<uint8_t*(uint32_t)> translate) {
   std::lock_guard<std::mutex> lock(g_memory_mutex);
   g_translate = std::move(translate);
+}
+
+void SetGuestReadable(std::function<bool(uint32_t, uint32_t)> readable) {
+  std::lock_guard<std::mutex> lock(g_memory_mutex);
+  g_readable = std::move(readable);
 }
 
 void SetModeListener(std::function<void(bool)> listener) {
@@ -602,6 +630,38 @@ void XdrKbmInputDriver::Frame(X_INPUT_GAMEPAD& pad) {
       if (applied) {
         last_a_count_ = ReadU32(kACount);
       }
+      cursor_patch_ = ReadU32(kSiteC) == kSiteCBranch;
+      if (cursor_patch_) {
+        last_cursor_count_ = ReadU32(kCursorCount);
+      }
+      XELOGI("XDR: kbm: menu cursor patch {}", cursor_patch_ ? "applied: the mouse moves the game's cursor directly"
+                                                            : "NOT applied: the mouse pushes the left stick in menus");
+    }
+  }
+
+  // The free menu cursor: its update counts once per frame while one is up (kbm_menu_cursor).
+  if (cursor_patch_) {
+    uint32_t c = ReadU32(kCursorCount);
+    if (c != last_cursor_count_) {
+      last_cursor_count_ = c;
+      cursor_still_frames_ = 0;
+    } else if (cursor_still_frames_ < 1000) {
+      ++cursor_still_frames_;
+    }
+    uint32_t obj = 0;
+    if (cursor_still_frames_ < kCursorIdleFrames) {
+      obj = ReadU32(kCursorObj);
+      if (!CursorObjectValid(obj)) {
+        obj = 0;
+      }
+    }
+    if (obj != cursor_obj_) {
+      if (obj) {
+        XELOGI("XDR: kbm: menu cursor at {:08X} (the mouse moves it directly)", obj);
+      } else {
+        XELOGI("XDR: kbm: menu cursor gone");
+      }
+      cursor_obj_ = obj;
     }
   }
 
@@ -704,15 +764,30 @@ void XdrKbmInputDriver::Frame(X_INPUT_GAMEPAD& pad) {
     }
     prev_heavy_ = heavy;
   } else {
-    // Menus: the mouse moves the cursor (the left stick), left click = A, right click / Esc = B, the wheel = LB / RB (tabs).
-    float c = float(cvars::xdr_kbm_menu_counts);
-    menu_x_ = menu_x_ * 0.5f + (dx / c) * 0.5f;
-    menu_y_ = menu_y_ * 0.5f + (-dy / c) * 0.5f;
-    auto curve = [](float v) { return v == 0.0f ? 0.0f : std::copysign(0.25f + 0.75f * std::min(1.0f, std::abs(v)), v); };
-    float mx = std::abs(menu_x_) > 0.02f ? curve(menu_x_) : 0.0f;
-    float my = std::abs(menu_y_) > 0.02f ? curve(menu_y_) : 0.0f;
-    if (std::abs(mx) > std::abs(lx)) lx = mx;
-    if (std::abs(my) > std::abs(ly)) ly = my;
+    // Menus: the mouse moves the game's own cursor (published by kbm_menu_cursor, written directly, KR-10), left click = A, right
+    // click / Esc = B, the wheel = LB / RB (tabs). The written position starts from where the game has the cursor this frame, so
+    // the game's own snapping to buttons between moves is kept. Without the cursor (no patch, none up) the mouse pushes the left
+    // stick instead.
+    bool owned = false;
+    if (mouse_mode_ && cursor_obj_) {
+      owned = true;
+      if (dx != 0.0f || dy != 0.0f) {
+        float gain = float(cvars::xdr_kbm_menu_gain);
+        uint32_t pos = cursor_obj_ + kCursorPos;
+        WriteF32(pos, std::clamp(ReadF32(pos) + dx * gain, 0.0f, 1279.0f));
+        WriteF32(pos + 4, std::clamp(ReadF32(pos + 4) + dy * gain, 0.0f, 719.0f));
+      }
+    }
+    if (!owned) {
+      float c = float(cvars::xdr_kbm_menu_counts);
+      menu_x_ = menu_x_ * 0.5f + (dx / c) * 0.5f;
+      menu_y_ = menu_y_ * 0.5f + (-dy / c) * 0.5f;
+      auto curve = [](float v) { return v == 0.0f ? 0.0f : std::copysign(0.25f + 0.75f * std::min(1.0f, std::abs(v)), v); };
+      float mx = std::abs(menu_x_) > 0.02f ? curve(menu_x_) : 0.0f;
+      float my = std::abs(menu_y_) > 0.02f ? curve(menu_y_) : 0.0f;
+      if (std::abs(mx) > std::abs(lx)) lx = mx;
+      if (std::abs(my) > std::abs(ly)) ly = my;
+    }
     if (Bound(kFire)) buttons |= kA;
     if (Bound(kAim) || Bound(kMenu)) buttons |= kB;
     if (wheel_up && tap_lb_ == 0) tap_lb_ = 6;

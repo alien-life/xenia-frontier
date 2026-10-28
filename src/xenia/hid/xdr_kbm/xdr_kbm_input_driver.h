@@ -130,6 +130,10 @@ class XdrKbmInputDriver final : public InputDriver {
   int heavy_hold_ = 0;
   bool prev_switch_ = false, prev_heavy_ = false;
   float menu_x_ = 0.0f, menu_y_ = 0.0f;
+  bool cursor_patch_ = false;         // kbm_menu_cursor applied (checked with the look patch)
+  uint32_t last_cursor_count_ = 0;
+  int cursor_still_frames_ = 1000;    // frames since the cursor's update last ran
+  uint32_t cursor_obj_ = 0;           // the cursor the mouse owns (0 = none)
   uint32_t packet_ = 0;
   uint64_t stats_frame_ = 0;
   double stats_counts_ = 0.0;

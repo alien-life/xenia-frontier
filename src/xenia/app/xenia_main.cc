@@ -543,6 +543,13 @@ void EmulatorApp::EmulatorThread() {
     xe::Memory* memory = emulator_->memory();
     xe::hid::xdr_kbm::SetGuestMemory(
         [memory](uint32_t address) { return memory->TranslateVirtual<uint8_t*>(address); });
+    xe::hid::xdr_kbm::SetGuestReadable([memory](uint32_t address, uint32_t length) {
+      xe::BaseHeap* heap = memory->LookupHeap(address);
+      uint32_t last = address + length - 1, protect_first = 0, protect_last = 0;
+      return length && last >= address && heap && heap == memory->LookupHeap(last) &&
+             heap->QueryProtect(address, &protect_first) && heap->QueryProtect(last, &protect_last) &&
+             (protect_first & xe::kMemoryProtectRead) && (protect_last & xe::kMemoryProtectRead);
+    });
     // PLAN_KBM D2: the server learns the active device (others see it); lost when no notice link is up (told again a minute later).
     xe::hid::xdr_kbm::SetModeListener([](bool kbm) {
       xe::xdr_notice::SendLine(std::string("{\"event\":\"input_mode\",\"mode\":\"") + (kbm ? "kbm" : "pad") + "\"}\n");
