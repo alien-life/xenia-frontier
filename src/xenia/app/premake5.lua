@@ -94,6 +94,7 @@ project("xenia-app")
       "xenia-debug-ui",
       "xenia-helper-sdl",
       "xenia-hid-sdl",
+      "xenia-hid-xdrkbm",  -- XeniaDestiny (KBM)
     })
 
   filter("platforms:Linux")
@@ -101,6 +102,7 @@ project("xenia-app")
       "X11",
       "xcb",
       "X11-xcb",
+      "Xi",  -- XeniaDestiny (KBM): XInput2 raw mouse motion (ui/window_gtk.cc)
       "SDL2",
     })
 

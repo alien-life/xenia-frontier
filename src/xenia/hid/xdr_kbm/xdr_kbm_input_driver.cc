@@ -1,0 +1,808 @@
+/**
+ * XeniaDestiny (KBM, XeniaDestiny/research/kbm/PLAN_KBM.md): the mouse-and-keyboard input driver; see xdr_kbm_input_driver.h.
+ */
+
+#include "xenia/hid/xdr_kbm/xdr_kbm_input_driver.h"
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <mutex>
+#include <sstream>
+
+#include "xenia/base/cvar.h"
+#include "xenia/base/logging.h"
+#include "xenia/base/memory.h"
+#include "xenia/hid/input_system.h"
+#include "xenia/hid/xdr_kbm/xdr_kbm_hid.h"
+#include "xenia/ui/window.h"
+#include "xenia/ui/windowed_app_context.h"
+
+DEFINE_bool(xdr_kbm, false,
+            "XeniaDestiny: mouse and keyboard (research/kbm/PLAN_KBM.md). Needs --hid=any; mouse look without aim assist needs the "
+            "patch file patches/game/kbm_look.json. Click into the window to capture the mouse, F9 releases / captures it.",
+            "HID");
+DEFINE_double(xdr_kbm_sens, 0.04, "XeniaDestiny KBM: mouse look, degrees per mouse count at --xdr_kbm_fov_ref.", "HID");
+DEFINE_bool(xdr_kbm_invert_y, false, "XeniaDestiny KBM: invert the mouse's vertical look.", "HID");
+DEFINE_bool(xdr_kbm_fov_scale, true,
+            "XeniaDestiny KBM: scale the mouse with the zoom (aiming down sights, scopes) so a count moves the picture the same "
+            "distance on screen.",
+            "HID");
+DEFINE_double(xdr_kbm_fov_ref, 105.0,
+              "XeniaDestiny KBM: the horizontal FOV in degrees at which --xdr_kbm_sens applies unscaled (the play default is 105).",
+              "HID");
+DEFINE_double(xdr_kbm_ads_mult, 1.0, "XeniaDestiny KBM: an extra sensitivity multiplier while zoomed in.", "HID");
+DEFINE_double(xdr_kbm_menu_counts, 18.0,
+              "XeniaDestiny KBM: mouse counts per frame that move the menu cursor at full speed.", "HID");
+DEFINE_string(xdr_kbm_bindings, "",
+              "XeniaDestiny KBM: a bindings file (lines `action = KEY KEY`, research/kbm/kbm_bindings.txt); empty = the built-in "
+              "layout.",
+              "HID");
+
+namespace xe {
+namespace hid {
+namespace xdr_kbm {
+
+namespace {
+
+// The look patch (research/kbm/make_kbm_look_patch.py, NOTES_KBM_R KR-8 / KR-9): its site in the look update 0x8298A2A8, cave A
+// and the data words. Units (run 20261028T031738Z-kbm-r1e): the deltas are radians per frame; +yaw turns left, +pitch looks down.
+constexpr uint32_t kSiteA = 0x8298A8C0, kSiteABranch = 0x489A2C40;
+constexpr uint32_t kCaveA = 0x8332D500, kCaveAWord0 = 0x3D608370;
+constexpr uint32_t kData = 0x837027C0;
+constexpr uint32_t kLookGate = kData + 0x00, kConsume = kData + 0x04, kDYaw = kData + 0x08, kDPitch = kData + 0x0C;
+constexpr uint32_t kFollowOff = kData + 0x10, kACount = kData + 0x14;
+// The game's camera (FINDINGS X627): G = *(u32)0x835BA060, the horizontal FOV in radians at G+0x2E0.
+constexpr uint32_t kCameraPtr = 0x835BA060, kCameraHfov = 0x2E0;
+
+constexpr double kPi = 3.14159265358979323846;
+constexpr int kMenuAfterFrames = 4;  // frames without the look update before the controls switch to the menu layout
+
+std::mutex g_memory_mutex;
+std::function<uint8_t*(uint32_t)> g_translate;
+std::mutex g_mode_mutex;
+std::function<void(bool)> g_mode_listener;
+constexpr uint64_t kModeRepeatFrames = 1800;  // the mode is told again about once a minute (a reconnected link learns it)
+
+struct KeyName {
+  const char* name;
+  uint16_t code;
+};
+// evdev codes (linux/input-event-codes.h) and the mouse codes.
+const KeyName kKeyNames[] = {
+    {"ESC", 1},         {"1", 2},           {"2", 3},          {"3", 4},          {"4", 5},           {"5", 6},
+    {"6", 7},           {"7", 8},           {"8", 9},          {"9", 10},         {"0", 11},          {"MINUS", 12},
+    {"EQUAL", 13},      {"BACKSPACE", 14},  {"TAB", 15},       {"Q", 16},         {"W", 17},          {"E", 18},
+    {"R", 19},          {"T", 20},          {"Y", 21},         {"U", 22},         {"I", 23},          {"O", 24},
+    {"P", 25},          {"LBRACKET", 26},   {"RBRACKET", 27},  {"ENTER", 28},     {"LCTRL", 29},      {"A", 30},
+    {"S", 31},          {"D", 32},          {"F", 33},         {"G", 34},         {"H", 35},          {"J", 36},
+    {"K", 37},          {"L", 38},          {"SEMICOLON", 39}, {"APOSTROPHE", 40}, {"GRAVE", 41},     {"LSHIFT", 42},
+    {"BACKSLASH", 43},  {"Z", 44},          {"X", 45},         {"C", 46},         {"V", 47},          {"B", 48},
+    {"N", 49},          {"M", 50},          {"COMMA", 51},     {"DOT", 52},       {"SLASH", 53},      {"RSHIFT", 54},
+    {"KPASTERISK", 55}, {"LALT", 56},       {"SPACE", 57},     {"CAPSLOCK", 58},  {"F1", 59},         {"F2", 60},
+    {"F3", 61},         {"F4", 62},         {"F5", 63},        {"F6", 64},        {"F7", 65},         {"F8", 66},
+    {"F9", 67},         {"F10", 68},        {"KP7", 71},       {"KP8", 72},       {"KP9", 73},        {"KPMINUS", 74},
+    {"KP4", 75},        {"KP5", 76},        {"KP6", 77},       {"KPPLUS", 78},    {"KP1", 79},        {"KP2", 80},
+    {"KP3", 81},        {"KP0", 82},        {"F11", 87},       {"F12", 88},       {"KPENTER", 96},    {"RCTRL", 97},
+    {"RALT", 100},      {"HOME", 102},      {"UP", 103},       {"PAGEUP", 104},   {"LEFT", 105},      {"RIGHT", 106},
+    {"END", 107},       {"DOWN", 108},      {"PAGEDOWN", 109}, {"INSERT", 110},   {"DELETE", 111},    {"MOUSE1", kCodeMouse1},
+    {"MOUSE2", kCodeMouse2}, {"MOUSE3", kCodeMouse3}, {"MOUSE4", kCodeMouse4}, {"MOUSE5", kCodeMouse5},
+    {"WHEELUP", kCodeWheelUp}, {"WHEELDOWN", kCodeWheelDown},
+};
+
+const char* const kActionNames[kActionCount] = {
+    "move_forward", "move_back",  "move_left",  "move_right", "walk",          "fire",       "aim",
+    "jump",         "crouch",     "sprint",     "reload",     "interact",      "grenade",    "melee",
+    "super",        "weapon_switch", "heavy",   "ghost",      "emote_up",      "emote_down", "emote_left",
+    "emote_right",  "menu",       "highlight",  "capture_toggle",
+};
+
+uint16_t CodeOf(std::string name) {
+  for (char& c : name) {
+    c = char(std::toupper(static_cast<unsigned char>(c)));
+  }
+  for (const KeyName& k : kKeyNames) {
+    if (name == k.name) {
+      return k.code;
+    }
+  }
+  return 0;
+}
+
+// XINPUT_GAMEPAD button bits.
+constexpr uint16_t kDpadUp = 0x0001, kDpadDown = 0x0002, kDpadLeft = 0x0004, kDpadRight = 0x0008, kStart = 0x0010,
+                   kBack = 0x0020, kL3 = 0x0040, kR3 = 0x0080, kLB = 0x0100, kRB = 0x0200, kA = 0x1000, kB = 0x2000,
+                   kX = 0x4000, kY = 0x8000;
+
+uint32_t ReadU32(uint32_t address) {
+  std::lock_guard<std::mutex> lock(g_memory_mutex);
+  if (!g_translate) {
+    return 0;
+  }
+  return xe::load_and_swap<uint32_t>(g_translate(address));
+}
+
+float ReadF32(uint32_t address) {
+  std::lock_guard<std::mutex> lock(g_memory_mutex);
+  if (!g_translate) {
+    return 0.0f;
+  }
+  return xe::load_and_swap<float>(g_translate(address));
+}
+
+void WriteU32(uint32_t address, uint32_t value) {
+  std::lock_guard<std::mutex> lock(g_memory_mutex);
+  if (g_translate) {
+    xe::store_and_swap<uint32_t>(g_translate(address), value);
+  }
+}
+
+void WriteF32(uint32_t address, float value) {
+  std::lock_guard<std::mutex> lock(g_memory_mutex);
+  if (g_translate) {
+    xe::store_and_swap<float>(g_translate(address), value);
+  }
+}
+
+int16_t Axis(float v) { return int16_t(std::clamp(v, -1.0f, 1.0f) * 32767.0f); }
+
+}  // namespace
+
+// State shared between the UI thread (events), the script thread and the game thread (Frame).
+struct XdrKbmInputDriver::Shared {
+  std::atomic<bool> alive{true};
+  xe::ui::Window* window = nullptr;
+  std::array<std::atomic<uint64_t>, (kCodeCount + 63) / 64> down = {};
+  std::atomic<int64_t> motion_x{0}, motion_y{0};  // raw counts * 256
+  std::atomic<int32_t> wheel_up{0}, wheel_down{0};
+  std::atomic<uint64_t> input_events{0};  // key presses, clicks and motion (the active-device choice)
+  std::atomic<bool> captured{false};
+  std::atomic<bool> test_mode{false};     // XDR_KBM_TEST: captured without a platform grab (headless lanes)
+
+  void SetDown(uint16_t code, bool on) {
+    if (code >= kCodeCount) {
+      return;
+    }
+    uint64_t bit = uint64_t(1) << (code & 63);
+    if (on) {
+      down[code >> 6].fetch_or(bit, std::memory_order_relaxed);
+    } else {
+      down[code >> 6].fetch_and(~bit, std::memory_order_relaxed);
+    }
+  }
+  bool IsDown(uint16_t code) const {
+    return code < kCodeCount && (down[code >> 6].load(std::memory_order_relaxed) >> (code & 63)) & 1;
+  }
+  void ClearAll() {
+    for (auto& word : down) {
+      word.store(0, std::memory_order_relaxed);
+    }
+  }
+  void AddMotion(float dx, float dy) {
+    motion_x.fetch_add(int64_t(dx * 256.0f), std::memory_order_relaxed);
+    motion_y.fetch_add(int64_t(dy * 256.0f), std::memory_order_relaxed);
+    input_events.fetch_add(1, std::memory_order_relaxed);
+  }
+};
+
+void SetGuestMemory(std::function<uint8_t*(uint32_t)> translate) {
+  std::lock_guard<std::mutex> lock(g_memory_mutex);
+  g_translate = std::move(translate);
+}
+
+void SetModeListener(std::function<void(bool)> listener) {
+  std::lock_guard<std::mutex> lock(g_mode_mutex);
+  g_mode_listener = std::move(listener);
+}
+
+std::unique_ptr<InputDriver> Create(xe::ui::Window* window, size_t window_z_order) {
+  return std::make_unique<XdrKbmInputDriver>(window, window_z_order);
+}
+
+XdrKbmInputDriver::XdrKbmInputDriver(xe::ui::Window* window, size_t window_z_order)
+    : InputDriver(window, window_z_order), shared_(std::make_shared<Shared>()), listener_(*this) {
+  shared_->window = window;
+}
+
+XdrKbmInputDriver::~XdrKbmInputDriver() {
+  shared_->alive.store(false);
+  if (script_thread_.joinable()) {
+    script_thread_.join();
+  }
+  if (listening_) {
+    window()->XdrSetRawMotionCallback(nullptr);
+    window()->RemoveInputListener(&listener_);
+    window()->RemoveListener(&listener_);
+  }
+  XdrSetKbmCaptured(false);
+}
+
+X_STATUS XdrKbmInputDriver::Setup() {
+  if (!cvars::xdr_kbm) {
+    return X_STATUS_UNSUCCESSFUL;
+  }
+  LoadBindings();
+  std::weak_ptr<Shared> weak = shared_;
+  window()->XdrSetRawMotionCallback([weak](float dx, float dy) {
+    if (auto s = weak.lock()) {
+      s->AddMotion(dx, dy);
+    }
+  });
+  window()->AddInputListener(&listener_, window_z_order());
+  window()->AddListener(&listener_);
+  listening_ = true;
+  const char* test = std::getenv("XDR_KBM_TEST");
+  if (test && *test && std::strcmp(test, "0") != 0) {
+    shared_->test_mode.store(true);
+    shared_->captured.store(true);
+    XdrSetKbmCaptured(true);
+  }
+  const char* script = std::getenv("XDR_KBM_SCRIPT");
+  if (script && *script) {
+    script_thread_ = std::thread(&XdrKbmInputDriver::ScriptThread, this, std::string(script));
+  }
+  XELOGI("XDR: kbm: on (sens {} deg/count, fov ref {}, invert {}, bindings '{}'{}{})", cvars::xdr_kbm_sens,
+         cvars::xdr_kbm_fov_ref, cvars::xdr_kbm_invert_y, cvars::xdr_kbm_bindings,
+         shared_->test_mode.load() ? ", test mode" : "", script && *script ? ", script" : "");
+  return X_STATUS_SUCCESS;
+}
+
+void XdrKbmInputDriver::LoadBindings() {
+  auto bind = [this](Action a, std::initializer_list<uint16_t> codes) {
+    size_t i = 0;
+    for (uint16_t c : codes) {
+      if (i < bindings_[a].size()) {
+        bindings_[a][i++] = c;
+      }
+    }
+  };
+  // The built-in layout (PLAN_KBM 3.6).
+  bind(kMoveForward, {17});          // W
+  bind(kMoveBack, {31});             // S
+  bind(kMoveLeft, {30});             // A
+  bind(kMoveRight, {32});            // D
+  bind(kWalk, {56});                 // left Alt
+  bind(kFire, {kCodeMouse1});
+  bind(kAim, {kCodeMouse2});
+  bind(kJump, {57});                 // Space
+  bind(kCrouch, {29, 46});           // left Ctrl, C
+  bind(kSprint, {42});               // left Shift
+  bind(kReload, {19});               // R
+  bind(kInteract, {18});             // E
+  bind(kGrenade, {16});              // Q
+  bind(kMelee, {47, kCodeMouse4});   // V, side button
+  bind(kSuper, {33});                // F
+  bind(kWeaponSwitch, {2, 3, kCodeWheelUp, kCodeWheelDown});  // 1, 2, the wheel
+  bind(kHeavy, {4});                 // 3
+  bind(kGhost, {15});                // Tab
+  bind(kEmoteUp, {103});
+  bind(kEmoteDown, {108});
+  bind(kEmoteLeft, {105});
+  bind(kEmoteRight, {106});
+  bind(kMenu, {1});                  // Esc
+  bind(kHighlight, {kCodeMouse5});
+  bind(kCaptureToggle, {67});        // F9
+  const std::string& path = cvars::xdr_kbm_bindings;
+  if (path.empty()) {
+    return;
+  }
+  std::ifstream in(path);
+  if (!in) {
+    XELOGW("XDR: kbm: bindings file '{}' not readable: the built-in layout stays", path);
+    return;
+  }
+  std::string line;
+  int n = 0;
+  while (std::getline(in, line)) {
+    auto hash = line.find('#');
+    if (hash != std::string::npos) {
+      line.resize(hash);
+    }
+    auto eq = line.find('=');
+    if (eq == std::string::npos) {
+      continue;
+    }
+    std::string name = line.substr(0, eq);
+    name.erase(std::remove_if(name.begin(), name.end(), [](unsigned char c) { return std::isspace(c); }), name.end());
+    int action = -1;
+    for (int a = 0; a < kActionCount; ++a) {
+      if (name == kActionNames[a]) {
+        action = a;
+      }
+    }
+    if (action < 0) {
+      XELOGW("XDR: kbm: bindings: unknown action '{}'", name);
+      continue;
+    }
+    bindings_[action] = {};
+    std::istringstream keys(line.substr(eq + 1));
+    std::string key;
+    size_t i = 0;
+    while (keys >> key) {
+      uint16_t code = CodeOf(key);
+      if (!code) {
+        XELOGW("XDR: kbm: bindings: unknown key '{}' for {}", key, name);
+      } else if (i < bindings_[action].size()) {
+        bindings_[action][i++] = code;
+      }
+    }
+    ++n;
+  }
+  XELOGI("XDR: kbm: {} bindings from '{}'", n, path);
+}
+
+bool XdrKbmInputDriver::Bound(Action action) const {
+  for (uint16_t code : bindings_[action]) {
+    if (code && code != kCodeWheelUp && code != kCodeWheelDown && shared_->IsDown(code)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// ---- UI thread ----
+
+void XdrKbmInputDriver::SetCapture(bool on) {
+  if (shared_->test_mode.load()) {
+    return;
+  }
+  if (on && (!window()->HasFocus() || XdrKeyboardCaptured())) {
+    return;
+  }
+  bool ok = window()->XdrSetRelativeMouse(on);
+  bool now = window()->XdrRelativeMouse();
+  shared_->captured.store(now);
+  XdrSetKbmCaptured(now);
+  if (on && !ok) {
+    XELOGW("XDR: kbm: the mouse could not be captured on this platform");
+  } else {
+    XELOGI("XDR: kbm: mouse {}", now ? "captured (F9 releases it)" : "released (click into the window to capture it)");
+  }
+}
+
+void XdrKbmInputDriver::RequestCapture(bool on) {
+  std::weak_ptr<Shared> weak = shared_;
+  window()->app_context().CallInUIThreadDeferred([this, weak, on] {
+    auto s = weak.lock();
+    if (s && s->alive.load()) {
+      SetCapture(on);
+    }
+  });
+}
+
+void XdrKbmInputDriver::InputListener::OnKeyDown(xe::ui::KeyEvent& e) {
+  uint16_t code = e.xdr_scancode();
+  if (!code || XdrKeyboardCaptured()) {
+    return;
+  }
+  for (uint16_t c : driver_.bindings_[kCaptureToggle]) {
+    if (c && c == code) {
+      if (!e.prev_state()) {
+        driver_.SetCapture(!driver_.window()->XdrRelativeMouse());
+      }
+      return;
+    }
+  }
+  driver_.shared_->SetDown(code, true);
+  if (!e.prev_state()) {
+    driver_.shared_->input_events.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+void XdrKbmInputDriver::InputListener::OnKeyUp(xe::ui::KeyEvent& e) {
+  if (uint16_t code = e.xdr_scancode()) {
+    driver_.shared_->SetDown(code, false);
+  }
+}
+
+static uint16_t MouseCode(xe::ui::MouseEvent::Button button) {
+  switch (button) {
+    case xe::ui::MouseEvent::Button::kLeft:
+      return kCodeMouse1;
+    case xe::ui::MouseEvent::Button::kRight:
+      return kCodeMouse2;
+    case xe::ui::MouseEvent::Button::kMiddle:
+      return kCodeMouse3;
+    case xe::ui::MouseEvent::Button::kX1:
+      return kCodeMouse4;
+    case xe::ui::MouseEvent::Button::kX2:
+      return kCodeMouse5;
+    default:
+      return 0;
+  }
+}
+
+void XdrKbmInputDriver::InputListener::OnMouseDown(xe::ui::MouseEvent& e) {
+  uint16_t code = MouseCode(e.button());
+  if (!code) {
+    return;
+  }
+  auto& s = *driver_.shared_;
+  if (!s.captured.load()) {
+    // The click that captures the mouse is not a game click (it would fire the weapon).
+    if (e.button() == xe::ui::MouseEvent::Button::kLeft) {
+      driver_.SetCapture(true);
+      e.set_handled(true);
+    }
+    return;
+  }
+  s.SetDown(code, true);
+  s.input_events.fetch_add(1, std::memory_order_relaxed);
+  e.set_handled(true);
+}
+
+void XdrKbmInputDriver::InputListener::OnMouseUp(xe::ui::MouseEvent& e) {
+  if (uint16_t code = MouseCode(e.button())) {
+    driver_.shared_->SetDown(code, false);
+  }
+}
+
+void XdrKbmInputDriver::InputListener::OnMouseWheel(xe::ui::MouseEvent& e) {
+  auto& s = *driver_.shared_;
+  if (!s.captured.load() || !e.scroll_y()) {
+    return;
+  }
+  int detents = std::max(1, std::abs(e.scroll_y()) / int(xe::ui::MouseEvent::kScrollPerDetent));
+  (e.scroll_y() > 0 ? s.wheel_up : s.wheel_down).fetch_add(detents, std::memory_order_relaxed);
+  s.input_events.fetch_add(1, std::memory_order_relaxed);
+  e.set_handled(true);
+}
+
+void XdrKbmInputDriver::InputListener::OnLostFocus(xe::ui::UISetupEvent& e) {
+  // Keys released while the window had no focus never send their key-up.
+  driver_.shared_->ClearAll();
+  if (!driver_.shared_->test_mode.load()) {
+    driver_.shared_->captured.store(false);
+    XdrSetKbmCaptured(false);
+  }
+}
+
+// ---- script (headless tests) ----
+
+// XDR_KBM_SCRIPT=<file>: lines appended to the file are input, read every 20 ms: `m <dx> <dy>` raw mouse counts, `k <KEY> <1|0>`
+// a key or mouse button (names as in a bindings file) down / up, `w <n>` wheel detents (+ up, - down).
+void XdrKbmInputDriver::ScriptThread(std::string path) {
+  std::streamoff pos = 0;
+  std::string partial;
+  while (shared_->alive.load()) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+      continue;
+    }
+    in.seekg(0, std::ios::end);
+    std::streamoff size = in.tellg();
+    if (size < pos) {
+      pos = 0;  // truncated: start over
+    }
+    if (size == pos) {
+      continue;
+    }
+    in.seekg(pos);
+    std::string chunk(size_t(size - pos), '\0');
+    in.read(chunk.data(), chunk.size());
+    pos = size;
+    partial += chunk;
+    size_t nl;
+    while ((nl = partial.find('\n')) != std::string::npos) {
+      std::istringstream line(partial.substr(0, nl));
+      partial.erase(0, nl + 1);
+      std::string op;
+      line >> op;
+      if (op == "m") {
+        float dx = 0, dy = 0;
+        line >> dx >> dy;
+        shared_->AddMotion(dx, dy);
+      } else if (op == "k") {
+        std::string key;
+        int on = 0;
+        line >> key >> on;
+        if (uint16_t code = CodeOf(key)) {
+          shared_->SetDown(code, on != 0);
+          if (on) {
+            shared_->input_events.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+      } else if (op == "w") {
+        int n = 0;
+        line >> n;
+        (n > 0 ? shared_->wheel_up : shared_->wheel_down).fetch_add(std::abs(n), std::memory_order_relaxed);
+        shared_->input_events.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  }
+}
+
+// ---- game thread ----
+
+void XdrKbmInputDriver::Frame(X_INPUT_GAMEPAD& pad) {
+  ++frame_;
+  auto& s = *shared_;
+
+  // The active device: the last one used.
+  uint64_t pad_activity = XdrPadActivity();
+  if (pad_activity != last_pad_activity_) {
+    last_pad_activity_ = pad_activity;
+    pad_frame_ = frame_;
+  }
+  uint64_t events = s.input_events.load(std::memory_order_relaxed);
+  if (events != seen_kbm_input_) {
+    seen_kbm_input_ = events;
+    kbm_frame_ = frame_;
+  }
+  bool mouse_mode = kbm_frame_ != 0 && kbm_frame_ >= pad_frame_;
+  bool mode_changed = mouse_mode != mouse_mode_;
+  if (mode_changed) {
+    mouse_mode_ = mouse_mode;
+    XELOGI("XDR: kbm: active device {}", mouse_mode ? "mouse and keyboard" : "pad (stock aim assist)");
+  }
+  if (mode_changed || frame_ - mode_told_frame_ >= kModeRepeatFrames) {
+    mode_told_frame_ = frame_;
+    std::function<void(bool)> listener;
+    {
+      std::lock_guard<std::mutex> lock(g_mode_mutex);
+      listener = g_mode_listener;
+    }
+    if (listener) {
+      bool kbm = mouse_mode_;
+      window()->app_context().CallInUIThreadDeferred([listener, kbm] { listener(kbm); });
+    }
+  }
+
+  // Chat: release the mouse while the chat box owns the keyboard, take it back when the box closes.
+  bool captured = s.captured.load();
+  if (!s.test_mode.load()) {
+    if (captured && !window()->XdrRelativeMouse()) {
+      // The platform dropped the grab (focus lost).
+      s.captured.store(false);
+      XdrSetKbmCaptured(false);
+      captured = false;
+    }
+    if (XdrKeyboardCaptured()) {
+      if (captured) {
+        recapture_after_chat_ = true;
+        s.ClearAll();
+        RequestCapture(false);
+      }
+    } else if (recapture_after_chat_) {
+      recapture_after_chat_ = false;
+      RequestCapture(true);
+    }
+  }
+
+  // The patch.
+  if (patch_state_ == 0) {
+    bool have_memory;
+    {
+      std::lock_guard<std::mutex> lock(g_memory_mutex);
+      have_memory = bool(g_translate);
+    }
+    if (have_memory) {
+      bool applied = ReadU32(kSiteA) == kSiteABranch && ReadU32(kCaveA) == kCaveAWord0;
+      patch_state_ = applied ? 1 : -1;
+      XELOGI("XDR: kbm: look patch {}", applied ? "applied: mouse look without reticle friction / adhesion"
+                                               : "NOT applied (patches/game/kbm_look.json): the mouse drives the right stick");
+      if (applied) {
+        last_a_count_ = ReadU32(kACount);
+      }
+    }
+  }
+
+  // Gameplay or menus: the patch's counter moves once per frame while the look update runs.
+  if (patch_state_ == 1) {
+    uint32_t a = ReadU32(kACount);
+    if (a != last_a_count_) {
+      last_a_count_ = a;
+      still_frames_ = 0;
+    } else if (still_frames_ < 1000) {
+      ++still_frames_;
+    }
+    bool in_control = still_frames_ < kMenuAfterFrames;
+    if (in_control != in_control_) {
+      in_control_ = in_control;
+      XELOGI("XDR: kbm: {}", in_control ? "in control (mouse look)" : "menu or no control (mouse moves the cursor)");
+    }
+  } else {
+    in_control_ = true;
+  }
+
+  // The mouse movement of this frame.
+  float dx = float(s.motion_x.exchange(0, std::memory_order_relaxed)) / 256.0f;
+  float dy = float(s.motion_y.exchange(0, std::memory_order_relaxed)) / 256.0f;
+  int wheel_up = s.wheel_up.exchange(0, std::memory_order_relaxed);
+  int wheel_down = s.wheel_down.exchange(0, std::memory_order_relaxed);
+  if (!captured || !active_) {
+    dx = dy = 0.0f;
+  }
+
+  bool look_override = false;
+  float rx = 0.0f, ry = 0.0f;
+  if (mouse_mode_ && in_control_) {
+    double scale = 1.0;
+    if (cvars::xdr_kbm_fov_scale && patch_state_ == 1) {
+      uint32_t g = ReadU32(kCameraPtr);
+      float hfov = g ? ReadF32(g + kCameraHfov) : 0.0f;
+      double ref = cvars::xdr_kbm_fov_ref * kPi / 180.0;
+      if (hfov > 0.05f && hfov < 3.0f && ref > 0.05) {
+        scale = std::tan(hfov * 0.5) / std::tan(ref * 0.5);
+        if (hfov < ref * 0.98) {
+          scale *= cvars::xdr_kbm_ads_mult;
+        }
+      }
+    }
+    double rad_per_count = cvars::xdr_kbm_sens * kPi / 180.0 * scale;
+    if (patch_state_ == 1) {
+      look_override = true;
+      double yaw = -double(dx) * rad_per_count;    // mouse right turns right: the yaw delta is negative
+      double pitch = double(dy) * rad_per_count;   // mouse down looks down: the pitch delta is positive
+      if (cvars::xdr_kbm_invert_y) {
+        pitch = -pitch;
+      }
+      WriteF32(kDYaw, float(yaw));
+      WriteF32(kDPitch, float(pitch));
+      stats_counts_ += std::abs(dx) + std::abs(dy);
+    } else {
+      // No patch: the mouse pushes the right stick (aim assist stays; the stick curve applies).
+      rx = dx / float(cvars::xdr_kbm_menu_counts);
+      ry = -dy / float(cvars::xdr_kbm_menu_counts);
+    }
+  }
+  if (patch_state_ == 1) {
+    WriteU32(kConsume, 1);
+    WriteU32(kFollowOff, look_override ? 1 : 0);
+    WriteU32(kLookGate, look_override ? 1 : 0);
+    if (!look_override) {
+      WriteF32(kDYaw, 0.0f);
+      WriteF32(kDPitch, 0.0f);
+    }
+  }
+
+  // The pad state.
+  uint16_t buttons = 0;
+  uint8_t lt = 0, rt = 0;
+  float lx = float(Bound(kMoveRight)) - float(Bound(kMoveLeft));
+  float ly = float(Bound(kMoveForward)) - float(Bound(kMoveBack));
+  if (lx != 0.0f && ly != 0.0f) {
+    lx *= 0.70710678f;
+    ly *= 0.70710678f;
+  }
+  if (Bound(kWalk)) {
+    lx *= 0.5f;
+    ly *= 0.5f;
+  }
+  if (in_control_) {
+    if (Bound(kFire)) rt = 255;
+    if (Bound(kAim)) lt = 255;
+    if (Bound(kMenu)) buttons |= kStart;
+    // Weapon switch: a short tap of Y per press or wheel detent; heavy: Y held (at least 2/3 s, the game's heavy hold).
+    bool sw = Bound(kWeaponSwitch);
+    int taps = (sw && !prev_switch_ ? 1 : 0) + wheel_up + wheel_down;
+    prev_switch_ = sw;
+    if (taps > 0 && tap_y_ == 0) {
+      tap_y_ = 6;
+    }
+    bool heavy = Bound(kHeavy);
+    if (heavy && !prev_heavy_) {
+      heavy_hold_ = 20;
+    }
+    prev_heavy_ = heavy;
+  } else {
+    // Menus: the mouse moves the cursor (the left stick), left click = A, right click / Esc = B, the wheel = LB / RB (tabs).
+    float c = float(cvars::xdr_kbm_menu_counts);
+    menu_x_ = menu_x_ * 0.5f + (dx / c) * 0.5f;
+    menu_y_ = menu_y_ * 0.5f + (-dy / c) * 0.5f;
+    auto curve = [](float v) { return v == 0.0f ? 0.0f : std::copysign(0.25f + 0.75f * std::min(1.0f, std::abs(v)), v); };
+    float mx = std::abs(menu_x_) > 0.02f ? curve(menu_x_) : 0.0f;
+    float my = std::abs(menu_y_) > 0.02f ? curve(menu_y_) : 0.0f;
+    if (std::abs(mx) > std::abs(lx)) lx = mx;
+    if (std::abs(my) > std::abs(ly)) ly = my;
+    if (Bound(kFire)) buttons |= kA;
+    if (Bound(kAim) || Bound(kMenu)) buttons |= kB;
+    if (wheel_up && tap_lb_ == 0) tap_lb_ = 6;
+    if (wheel_down && tap_rb_ == 0) tap_rb_ = 6;
+    prev_switch_ = Bound(kWeaponSwitch);
+    prev_heavy_ = Bound(kHeavy);
+  }
+  if (Bound(kJump)) buttons |= kA;
+  if (Bound(kCrouch)) buttons |= kB;
+  if (Bound(kSprint)) buttons |= kL3;
+  if (Bound(kReload) || Bound(kInteract)) buttons |= kX;
+  if (Bound(kGrenade)) buttons |= kLB;
+  if (Bound(kMelee)) buttons |= kRB;
+  if (Bound(kSuper)) buttons |= kLB | kRB;
+  if (Bound(kGhost)) buttons |= kBack;
+  if (Bound(kEmoteUp)) buttons |= kDpadUp;
+  if (Bound(kEmoteDown)) buttons |= kDpadDown;
+  if (Bound(kEmoteLeft)) buttons |= kDpadLeft;
+  if (Bound(kEmoteRight)) buttons |= kDpadRight;
+  if (Bound(kHighlight)) buttons |= kR3;
+  if (tap_y_ > 0) {
+    if (tap_y_ > 2) buttons |= kY;
+    --tap_y_;
+  }
+  if (heavy_hold_ > 0 || Bound(kHeavy)) {
+    buttons |= kY;
+    if (heavy_hold_ > 0) --heavy_hold_;
+  }
+  if (tap_lb_ > 0) {
+    if (tap_lb_ > 2) buttons |= kLB;
+    --tap_lb_;
+  }
+  if (tap_rb_ > 0) {
+    if (tap_rb_ > 2) buttons |= kRB;
+    --tap_rb_;
+  }
+
+  pad.buttons = buttons;
+  pad.left_trigger = lt;
+  pad.right_trigger = rt;
+  pad.thumb_lx = Axis(lx);
+  pad.thumb_ly = Axis(ly);
+  pad.thumb_rx = Axis(rx);
+  pad.thumb_ry = Axis(ry);
+
+  if (s.test_mode.load() && frame_ - stats_frame_ >= 150) {
+    XELOGI("XDR: kbm: stats frame {} mode {} control {} patch {} counts {:.0f} a_count {}", frame_,
+           mouse_mode_ ? "kbm" : "pad", in_control_ ? 1 : 0, patch_state_, stats_counts_,
+           patch_state_ == 1 ? ReadU32(kACount) : 0);
+    stats_frame_ = frame_;
+    stats_counts_ = 0.0;
+  }
+}
+
+X_RESULT XdrKbmInputDriver::GetCapabilities(uint32_t user_index, uint32_t flags, X_INPUT_CAPABILITIES* out_caps) {
+  if (user_index != 0) {
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  out_caps->type = 0x01;      // XINPUT_DEVTYPE_GAMEPAD
+  out_caps->sub_type = 0x01;  // XINPUT_DEVSUBTYPE_GAMEPAD
+  out_caps->flags = 0;
+  out_caps->gamepad.buttons = 0xFFFF;
+  out_caps->gamepad.left_trigger = 0xFF;
+  out_caps->gamepad.right_trigger = 0xFF;
+  out_caps->gamepad.thumb_lx = int16_t(0xFFFFu);
+  out_caps->gamepad.thumb_ly = int16_t(0xFFFFu);
+  out_caps->gamepad.thumb_rx = int16_t(0xFFFFu);
+  out_caps->gamepad.thumb_ry = int16_t(0xFFFFu);
+  out_caps->vibration.left_motor_speed = 0;
+  out_caps->vibration.right_motor_speed = 0;
+  return X_ERROR_SUCCESS;
+}
+
+X_RESULT XdrKbmInputDriver::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+  if (user_index != 0) {
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  // The frame logic always runs (the patch's gates must never go stale); while the system UI is up the game gets a neutral pad
+  // and no mouse look.
+  X_INPUT_GAMEPAD pad = {};
+  active_ = is_active() || shared_->test_mode.load();
+  Frame(pad);
+  if (!active_) {
+    pad = {};
+  }
+  if (out_state) {
+    if (std::memcmp(&pad, &out_state->gamepad, sizeof(pad)) != 0) {
+      ++packet_;
+    }
+    out_state->packet_number = packet_;
+    out_state->gamepad = pad;
+  }
+  return X_ERROR_SUCCESS;
+}
+
+X_RESULT XdrKbmInputDriver::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration) {
+  return user_index == 0 ? X_ERROR_SUCCESS : X_ERROR_DEVICE_NOT_CONNECTED;
+}
+
+X_RESULT XdrKbmInputDriver::GetKeystroke(uint32_t user_index, uint32_t flags, X_INPUT_KEYSTROKE* out_keystroke) {
+  return user_index == 0 ? X_ERROR_EMPTY : X_ERROR_DEVICE_NOT_CONNECTED;
+}
+
+}  // namespace xdr_kbm
+}  // namespace hid
+}  // namespace xe

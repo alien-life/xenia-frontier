@@ -11,6 +11,7 @@
 #include <string>
 
 #include <X11/Xlib-xcb.h>
+#include <X11/extensions/XInput2.h>  // XeniaDestiny (KBM): raw mouse motion
 #include <gdk/gdkx.h>
 #include <xcb/xcb.h>
 
@@ -41,6 +42,14 @@ GTKWindow::GTKWindow(WindowedAppContext& app_context,
 
 GTKWindow::~GTKWindow() {
   EnterDestructor();
+  // XeniaDestiny (KBM): no grab or event filter may outlive the window.
+  if (xdr_grabbed_) {
+    XdrApplyRelativeMouse(false);
+  }
+  if (xdr_filter_installed_) {
+    gdk_window_remove_filter(nullptr, XdrXEventFilter, this);
+    xdr_filter_installed_ = false;
+  }
   if (window_) {
     // Set window_ to null to ignore events from now on since this ui::GTKWindow
     // is entering an indeterminate state.
@@ -301,6 +310,128 @@ std::unique_ptr<Surface> GTKWindow::CreateSurfaceImpl(
 
 void GTKWindow::RequestPaintImpl() { gtk_widget_queue_draw(drawing_area_); }
 
+// XeniaDestiny (KBM, research/kbm/PLAN_KBM.md 3.1): relative mouse on X11. A seat grab of the drawing area with a blank cursor
+// keeps the clicks ours and the pointer invisible; the movement comes from XInput2 raw motion (device deltas, before pointer
+// acceleration and not stopped by the screen edge), selected once on the root window and read by a GDK event filter.
+bool GTKWindow::XdrApplyRelativeMouse(bool on) {
+  if (!window_ || !drawing_area_) {
+    return false;
+  }
+  GdkDisplay* display = gtk_widget_get_display(drawing_area_);
+  GdkWindow* gdk_window = gtk_widget_get_window(drawing_area_);
+  if (!display || !gdk_window || !GDK_IS_X11_DISPLAY(display)) {
+    return false;
+  }
+  GdkSeat* seat = gdk_display_get_default_seat(display);
+  if (!on) {
+    if (xdr_grabbed_) {
+      gdk_seat_ungrab(seat);
+      xdr_grabbed_ = false;
+    }
+    return true;
+  }
+  Display* dpy = gdk_x11_display_get_xdisplay(display);
+  if (xdr_xi_opcode_ < 0) {
+    xdr_xi_opcode_ = 0;
+    int opcode = 0, first_event = 0, first_error = 0;
+    int major = 2, minor = 0;
+    if (XQueryExtension(dpy, "XInputExtension", &opcode, &first_event,
+                        &first_error) &&
+        XIQueryVersion(dpy, &major, &minor) == Success) {
+      unsigned char mask_bits[XIMaskLen(XI_LASTEVENT)] = {};
+      XISetMask(mask_bits, XI_RawMotion);
+      XIEventMask mask;
+      mask.deviceid = XIAllMasterDevices;
+      mask.mask_len = sizeof(mask_bits);
+      mask.mask = mask_bits;
+      XISelectEvents(dpy, DefaultRootWindow(dpy), &mask, 1);
+      XFlush(dpy);
+      xdr_xi_opcode_ = opcode;
+    }
+    if (!xdr_xi_opcode_) {
+      XELOGW("XDR: kbm: no XInput2 on this display: no relative mouse");
+    }
+  }
+  if (!xdr_xi_opcode_) {
+    return false;
+  }
+  if (!xdr_filter_installed_) {
+    gdk_window_add_filter(nullptr, XdrXEventFilter, this);
+    xdr_filter_installed_ = true;
+  }
+  GdkCursor* blank = gdk_cursor_new_for_display(display, GDK_BLANK_CURSOR);
+  GdkGrabStatus status =
+      gdk_seat_grab(seat, gdk_window, GDK_SEAT_CAPABILITY_ALL_POINTING, TRUE,
+                    blank, nullptr, nullptr, nullptr);
+  if (blank) {
+    g_object_unref(blank);
+  }
+  if (status != GDK_GRAB_SUCCESS) {
+    XELOGW("XDR: kbm: pointer grab refused ({})", int(status));
+    return false;
+  }
+  xdr_grabbed_ = true;
+  XdrRecentrePointer(-1e9, -1e9);
+  return true;
+}
+
+// Warps the hidden pointer back to the middle of the drawing area when it has wandered more than a quarter of the way out (so a
+// click never lands outside and the pointer is in a sane place when the grab ends). (x, y) = its position in the drawing area.
+void GTKWindow::XdrRecentrePointer(double x, double y) {
+  GdkWindow* gdk_window = drawing_area_ ? gtk_widget_get_window(drawing_area_) : nullptr;
+  if (!gdk_window) {
+    return;
+  }
+  int w = gdk_window_get_width(gdk_window), h = gdk_window_get_height(gdk_window);
+  if (x > w * 0.25 && x < w * 0.75 && y > h * 0.25 && y < h * 0.75) {
+    return;
+  }
+  int root_x = 0, root_y = 0;
+  gdk_window_get_root_coords(gdk_window, w / 2, h / 2, &root_x, &root_y);
+  GdkSeat* seat = gdk_display_get_default_seat(gdk_window_get_display(gdk_window));
+  GdkDevice* pointer = seat ? gdk_seat_get_pointer(seat) : nullptr;
+  if (pointer) {
+    gdk_device_warp(pointer, gdk_window_get_screen(gdk_window), root_x, root_y);
+  }
+}
+
+GdkFilterReturn GTKWindow::XdrXEventFilter(GdkXEvent* gdk_xevent, GdkEvent* event, gpointer data) {
+  auto* self = static_cast<GTKWindow*>(data);
+  auto* xev = static_cast<XEvent*>(gdk_xevent);
+  if (xev->type != GenericEvent || self->xdr_xi_opcode_ <= 0 ||
+      xev->xcookie.extension != self->xdr_xi_opcode_ || !self->XdrRelativeMouse()) {
+    return GDK_FILTER_CONTINUE;
+  }
+  XGenericEventCookie* cookie = &xev->xcookie;
+  // GDK normally fetches the cookie's data before running the filters; fetch (and free) it here only if it did not.
+  bool own = false;
+  if (!cookie->data) {
+    own = XGetEventData(xev->xany.display, cookie);
+  }
+  if (cookie->data && cookie->evtype == XI_RawMotion) {
+    auto* raw = static_cast<const XIRawEvent*>(cookie->data);
+    double dx = 0.0, dy = 0.0;
+    const double* value = raw->raw_values;
+    for (int i = 0; i < raw->valuators.mask_len * 8; ++i) {
+      if (XIMaskIsSet(raw->valuators.mask, i)) {
+        if (i == 0) {
+          dx = *value;
+        } else if (i == 1) {
+          dy = *value;
+        }
+        ++value;
+      }
+    }
+    if (dx != 0.0 || dy != 0.0) {
+      self->XdrOnRawMotion(float(dx), float(dy));
+    }
+  }
+  if (own) {
+    XFreeEventData(xev->xany.display, cookie);
+  }
+  return GDK_FILTER_CONTINUE;
+}
+
 void GTKWindow::HandleSizeUpdate(
     WindowDestructionReceiver& destruction_receiver) {
   if (!drawing_area_) {
@@ -362,6 +493,10 @@ bool GTKWindow::HandleMouse(GdkEvent* event,
       auto motion_event = reinterpret_cast<const GdkEventMotion*>(event);
       x = motion_event->x;
       y = motion_event->y;
+      // XeniaDestiny (KBM): keep the hidden pointer near the middle while it is captured (the movement comes from raw motion).
+      if (XdrRelativeMouse()) {
+        XdrRecentrePointer(motion_event->x, motion_event->y);
+      }
     } break;
     case GDK_BUTTON_PRESS:
     case GDK_BUTTON_RELEASE: {
@@ -380,6 +515,13 @@ bool GTKWindow::HandleMouse(GdkEvent* event,
           button = MouseEvent::Button::kX1;
           break;
         case 5:
+          button = MouseEvent::Button::kX2;
+          break;
+        // XeniaDestiny (KBM): X11 reports the side buttons as 8 (back) and 9 (forward); 4-7 are the wheel.
+        case 8:
+          button = MouseEvent::Button::kX1;
+          break;
+        case 9:
           button = MouseEvent::Button::kX2;
           break;
         default:
@@ -535,6 +677,10 @@ bool GTKWindow::HandleKeyboard(
   if (xdr_translate) {
     e.set_key_char(key_char);
   }
+  // XeniaDestiny (KBM): the physical key (X11 keycodes are evdev codes + 8 under evdev / libinput).
+  if (event->hardware_keycode >= 8) {
+    e.set_xdr_scancode(uint16_t(event->hardware_keycode - 8));
+  }
   switch (event->type) {
     case GDK_KEY_PRESS:
       OnKeyDown(e, destruction_receiver);
@@ -590,6 +736,10 @@ gboolean GTKWindow::WindowEventHandler(GdkEvent* event) {
 
     case GDK_FOCUS_CHANGE: {
       auto focus_event = reinterpret_cast<const GdkEventFocus*>(event);
+      // XeniaDestiny (KBM): losing the focus releases the pointer (the listeners hear about the focus right after).
+      if (!focus_event->in && XdrRelativeMouse()) {
+        XdrSetRelativeMouse(false);
+      }
       WindowDestructionReceiver destruction_receiver(this);
       OnFocusUpdate(bool(focus_event->in), destruction_receiver);
       if (destruction_receiver.IsWindowDestroyedOrClosed()) {

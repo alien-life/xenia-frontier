@@ -46,6 +46,9 @@ class InputDriver {
     is_active_callback_ = is_active_callback;
   }
 
+  // XeniaDestiny (KBM): the mouse-and-keyboard driver (hid/xdr_kbm); its input does not count as pad activity.
+  virtual bool XdrIsKbm() const { return false; }
+
  protected:
   explicit InputDriver(xe::ui::Window* window, size_t window_z_order)
       : window_(window), window_z_order_(window_z_order) {}

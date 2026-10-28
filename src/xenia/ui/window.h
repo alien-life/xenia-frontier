@@ -326,6 +326,15 @@ class Window {
   // (kind 0 = key down, 1 = key up, 2 = character). UI thread only.
   void XdrInjectKey(KeyEvent& e, int kind);
 
+  // XeniaDestiny (KBM, research/kbm/PLAN_KBM.md 3.1): relative mouse. While on, the platform keeps the pointer inside the client
+  // area, hides it and reports raw mouse movement through the callback, on the UI thread (X11: XInput2 raw motion, unaccelerated;
+  // Windows: WM_INPUT). XdrSetRelativeMouse returns false when the platform cannot do it (the mode stays off). UI thread only. The
+  // platform turns the mode off by itself when the window loses focus.
+  using XdrRawMotionCallback = std::function<void(float dx, float dy)>;
+  void XdrSetRawMotionCallback(XdrRawMotionCallback callback);
+  bool XdrSetRelativeMouse(bool on);
+  bool XdrRelativeMouse() const { return xdr_relative_mouse_; }
+
   bool HasFocus() const { return HasActualState() ? has_focus_ : false; }
   // May be applied in a delayed way or dropped at all, HasFocus will not
   // necessarily be true immediately.
@@ -536,6 +545,10 @@ class Window {
   // closed window is always assumed to be not in focus).
   virtual void FocusImpl() {}
 
+  // XeniaDestiny (KBM): the platform part of XdrSetRelativeMouse (false = cannot); XdrOnRawMotion delivers raw movement.
+  virtual bool XdrApplyRelativeMouse(bool on) { return false; }
+  void XdrOnRawMotion(float dx, float dy);
+
   Presenter* presenter() const { return presenter_; }
   bool HasSurface() const { return presenter_surface_ != nullptr; }
   // If new_surface_potentially_exists is false, creation of the new surface for
@@ -683,6 +696,10 @@ class Window {
   }
 
   WindowedAppContext& app_context_;
+
+  // XeniaDestiny (KBM)
+  XdrRawMotionCallback xdr_raw_motion_;
+  bool xdr_relative_mouse_ = false;
 
   Phase phase_ = Phase::kClosedOpenable;
   WindowDestructionReceiver* innermost_destruction_receiver_ = nullptr;

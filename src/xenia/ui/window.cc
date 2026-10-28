@@ -704,6 +704,29 @@ void Window::XdrSetKeyTranslation(bool on) { g_xdr_key_translation = on; }
 
 bool Window::XdrKeyTranslation() { return g_xdr_key_translation; }
 
+// XeniaDestiny (KBM)
+void Window::XdrSetRawMotionCallback(XdrRawMotionCallback callback) { xdr_raw_motion_ = std::move(callback); }
+
+bool Window::XdrSetRelativeMouse(bool on) {
+  if (on == xdr_relative_mouse_) {
+    return true;
+  }
+  if (!XdrApplyRelativeMouse(on)) {
+    if (!on) {
+      xdr_relative_mouse_ = false;
+    }
+    return !on;
+  }
+  xdr_relative_mouse_ = on;
+  return true;
+}
+
+void Window::XdrOnRawMotion(float dx, float dy) {
+  if (xdr_relative_mouse_ && xdr_raw_motion_) {
+    xdr_raw_motion_(dx, dy);
+  }
+}
+
 void Window::XdrInjectKey(KeyEvent& e, int kind) {
   WindowDestructionReceiver destruction_receiver(this);
   if (kind == 0) {

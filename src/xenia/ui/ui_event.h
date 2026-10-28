@@ -105,10 +105,16 @@ class KeyEvent : public UIEvent {
   uint32_t key_char() const { return key_char_; }
   void set_key_char(uint32_t c) { key_char_ = c; }
 
+  // XeniaDestiny (KBM): the physical key as a Linux evdev code (GTK: the X11 keycode - 8; Windows: the set-1 scan code mapped to
+  // evdev), independent of the keyboard layout and of the chat's key translation; 0 = not known.
+  uint16_t xdr_scancode() const { return xdr_scancode_; }
+  void set_xdr_scancode(uint16_t c) { xdr_scancode_ = c; }
+
  private:
   bool handled_ = false;
   VirtualKey virtual_key_ = VirtualKey::kNone;
   uint32_t key_char_ = 0;  // XeniaDestiny (CHAT-C)
+  uint16_t xdr_scancode_ = 0;  // XeniaDestiny (KBM)
 
   int repeat_count_ = 0;
   bool prev_state_ = false;  // Key previously down(true) or up(false)

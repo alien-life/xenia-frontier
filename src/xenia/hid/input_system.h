@@ -41,6 +41,15 @@ XdrPadSample XdrLastPadUser0();
 void XdrSetKeyboardCaptured(bool captured);
 bool XdrKeyboardCaptured();
 
+// XeniaDestiny (KBM, research/kbm/PLAN_KBM.md 3.1): with a mouse-and-keyboard driver loaded, GetState merges the drivers' states
+// (buttons OR'd; each stick and each trigger from the driver with the larger value) instead of returning the first driver's, so
+// a pad and the keyboard work side by side. XdrPadActivity counts the user-0 reads in which a pad (any driver but the KBM one)
+// was moved or pressed; the KBM driver compares it with its own input to pick the active device (the last one used).
+// XdrKbmActive: the KBM driver is loaded and the mouse is captured (EmulatorWindow then leaves Esc to the game).
+uint64_t XdrPadActivity();
+void XdrSetKbmCaptured(bool captured);
+bool XdrKbmCaptured();
+
 class InputSystem {
  public:
   explicit InputSystem(xe::ui::Window* window);
@@ -60,9 +69,15 @@ class InputSystem {
                         X_INPUT_KEYSTROKE* out_keystroke);
 
  private:
+  // XeniaDestiny (KBM): the merged read (see XdrPadActivity).
+  X_RESULT XdrMergedGetState(uint32_t user_index, X_INPUT_STATE* out_state);
+
   xe::ui::Window* window_ = nullptr;
 
   std::vector<std::unique_ptr<InputDriver>> drivers_;
+  bool xdr_merge_ = false;  // XeniaDestiny (KBM): a KBM driver was added
+  uint32_t xdr_packet_[4] = {};
+  X_INPUT_GAMEPAD xdr_last_[4] = {};
 };
 
 }  // namespace hid

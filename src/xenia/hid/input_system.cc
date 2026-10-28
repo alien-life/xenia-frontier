@@ -9,8 +9,10 @@
 
 #include "xenia/hid/input_system.h"
 
+#include <algorithm>  // XeniaDestiny (KBM)
 #include <atomic>
 #include <cstdlib>
+#include <cstring>  // XeniaDestiny (KBM)
 
 #include "xenia/apu/xdr_audio_diag.h"  // XeniaDestiny (AU2): end-to-end audio probe (XDR_AUDIO_DIAG only)
 #include "xenia/base/profiling.h"
@@ -39,6 +41,80 @@ void XdrSetKeyboardCaptured(bool captured) { g_xdr_keyboard_captured.store(captu
 
 bool XdrKeyboardCaptured() { return g_xdr_keyboard_captured.load(std::memory_order_relaxed); }
 
+// XeniaDestiny (KBM)
+namespace {
+std::atomic<uint64_t> g_xdr_pad_activity{0};
+std::atomic<bool> g_xdr_kbm_captured{false};
+
+// A pad read counts as activity when a button is down, a trigger is past a third of its travel or a stick is past a quarter
+// (resting sticks drift, so the dead zone is generous).
+bool XdrPadMoved(const X_INPUT_GAMEPAD& g) {
+  auto past = [](int v) { return v > 8192 || v < -8192; };
+  return uint16_t(g.buttons) != 0 || g.left_trigger > 85 || g.right_trigger > 85 || past(int16_t(g.thumb_lx)) ||
+         past(int16_t(g.thumb_ly)) || past(int16_t(g.thumb_rx)) || past(int16_t(g.thumb_ry));
+}
+}  // namespace
+
+uint64_t XdrPadActivity() { return g_xdr_pad_activity.load(std::memory_order_relaxed); }
+
+void XdrSetKbmCaptured(bool captured) { g_xdr_kbm_captured.store(captured, std::memory_order_relaxed); }
+
+bool XdrKbmCaptured() { return g_xdr_kbm_captured.load(std::memory_order_relaxed); }
+
+X_RESULT InputSystem::XdrMergedGetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+  bool any_connected = false, any_success = false, pad_moved = false;
+  X_INPUT_GAMEPAD merged = {};
+  int lx = 0, ly = 0, rx = 0, ry = 0;
+  auto magnitude = [](int x, int y) { return int64_t(x) * x + int64_t(y) * y; };
+  for (auto& driver : drivers_) {
+    X_INPUT_STATE state = {};
+    X_RESULT result = driver->GetState(user_index, &state);
+    if (result != X_ERROR_DEVICE_NOT_CONNECTED) {
+      any_connected = true;
+    }
+    if (result != X_ERROR_SUCCESS) {
+      continue;
+    }
+    any_success = true;
+    const X_INPUT_GAMEPAD& g = state.gamepad;
+    if (!driver->XdrIsKbm() && XdrPadMoved(g)) {
+      pad_moved = true;
+    }
+    merged.buttons = uint16_t(uint16_t(merged.buttons) | uint16_t(g.buttons));
+    merged.left_trigger = std::max(merged.left_trigger, g.left_trigger);
+    merged.right_trigger = std::max(merged.right_trigger, g.right_trigger);
+    if (magnitude(g.thumb_lx, g.thumb_ly) > magnitude(lx, ly)) {
+      lx = g.thumb_lx;
+      ly = g.thumb_ly;
+    }
+    if (magnitude(g.thumb_rx, g.thumb_ry) > magnitude(rx, ry)) {
+      rx = g.thumb_rx;
+      ry = g.thumb_ry;
+    }
+  }
+  if (!any_success) {
+    return any_connected ? X_ERROR_EMPTY : X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  merged.thumb_lx = int16_t(lx);
+  merged.thumb_ly = int16_t(ly);
+  merged.thumb_rx = int16_t(rx);
+  merged.thumb_ry = int16_t(ry);
+  if ((user_index & 0xFF) == 0 && pad_moved) {
+    g_xdr_pad_activity.fetch_add(1, std::memory_order_relaxed);
+  }
+  // XInput semantics: the packet number changes exactly when the state does.
+  uint32_t u = user_index & 3;
+  if (std::memcmp(&merged, &xdr_last_[u], sizeof(merged)) != 0) {
+    xdr_last_[u] = merged;
+    ++xdr_packet_[u];
+  }
+  if (out_state) {
+    out_state->packet_number = xdr_packet_[u];
+    out_state->gamepad = merged;
+  }
+  return X_ERROR_SUCCESS;
+}
+
 XdrPadSample XdrLastPadUser0() {
   XdrPadSample out;
   out.buttons = g_xdr_buttons.load(std::memory_order_relaxed);
@@ -53,6 +129,9 @@ InputSystem::~InputSystem() = default;
 X_STATUS InputSystem::Setup() { return X_STATUS_SUCCESS; }
 
 void InputSystem::AddDriver(std::unique_ptr<InputDriver> driver) {
+  if (driver->XdrIsKbm()) {
+    xdr_merge_ = true;  // XeniaDestiny (KBM)
+  }
   drivers_.push_back(std::move(driver));
 }
 
@@ -75,6 +154,21 @@ X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
 
 X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
   SCOPE_profile_cpu_f("hid");
+
+  // XeniaDestiny (KBM): merged read; the hooks below see the merged state.
+  if (xdr_merge_) {
+    X_RESULT result = XdrMergedGetState(user_index, out_state);
+    if (result == X_ERROR_SUCCESS && out_state && (user_index & 0xFF) == 0) {
+      if (g_xdr_record) {
+        g_xdr_buttons.store(static_cast<uint16_t>(out_state->gamepad.buttons), std::memory_order_relaxed);
+        g_xdr_seq.fetch_add(1, std::memory_order_relaxed);
+      }
+      if (xe::apu::xdr_audio::On()) {
+        xe::apu::xdr_audio::OnInputRt(out_state->gamepad.right_trigger);
+      }
+    }
+    return result;
+  }
 
   bool any_connected = false;
   for (auto& driver : drivers_) {

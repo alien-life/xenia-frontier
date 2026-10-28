@@ -316,6 +316,7 @@ workspace("xenia")
     include("src/xenia/apu/sdl")
     include("src/xenia/helper/sdl")
     include("src/xenia/hid/sdl")
+    include("src/xenia/hid/xdr_kbm")  -- XeniaDestiny (KBM)
   end
 
   if os.istarget("windows") then

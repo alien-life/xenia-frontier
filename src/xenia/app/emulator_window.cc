@@ -39,6 +39,7 @@
 #include "xenia/xdr_notice_player.h"  // XeniaDestiny: the player position for the notice channel
 #include "xenia/gpu/command_processor.h"
 #include "xenia/gpu/graphics_system.h"
+#include "xenia/hid/input_system.h"  // XeniaDestiny (KBM): XdrKbmCaptured
 #include "xenia/ui/file_picker.h"
 #include "xenia/ui/graphics_provider.h"
 #include "xenia/ui/imgui_dialog.h"
@@ -864,7 +865,8 @@ void EmulatorWindow::OnKeyDown(ui::KeyEvent& e) {
     } break;
     case ui::VirtualKey::kEscape: {
       // Allow users to escape fullscreen (but not enter it).
-      if (!window_->IsFullscreen()) {
+      // XeniaDestiny (KBM): while the mouse is captured Esc is the game's menu key (F11 still leaves fullscreen).
+      if (!window_->IsFullscreen() || xe::hid::XdrKbmCaptured()) {
         return;
       }
       SetFullscreen(false);

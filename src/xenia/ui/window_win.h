@@ -62,10 +62,17 @@ class Win32Window : public Window {
       Surface::TypeFlags allowed_types) override;
   void RequestPaintImpl() override;
 
+  // XeniaDestiny (KBM): relative mouse on Windows - raw input (WM_INPUT), the cursor clipped to the client area and hidden.
+  bool XdrApplyRelativeMouse(bool on) override;
+
  private:
   enum : UINT {
     kUserMessageAutoHideCursor = WM_USER,
   };
+
+  // XeniaDestiny (KBM)
+  void XdrClipCursorToClient() const;
+  bool xdr_raw_input_registered_ = false;
 
   BOOL AdjustWindowRectangle(RECT& rect, DWORD style, BOOL menu, DWORD ex_style,
                              UINT dpi) const;

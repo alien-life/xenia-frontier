@@ -54,6 +54,8 @@
 #include "xenia/hid/nop/nop_hid.h"
 #if !XE_PLATFORM_ANDROID
 #include "xenia/hid/sdl/sdl_hid.h"
+#include "xenia/hid/xdr_kbm/xdr_kbm_hid.h"  // XeniaDestiny (KBM)
+#include "xenia/xdr_notice.h"               // XeniaDestiny (KBM): input_mode
 #endif  // !XE_PLATFORM_ANDROID
 #if XE_PLATFORM_WIN32
 #include "xenia/hid/winkey/winkey_hid.h"
@@ -99,6 +101,7 @@ DEFINE_transient_bool(portable, false,
                       "General");
 
 DECLARE_bool(debug);
+DECLARE_bool(xdr_kbm);  // XeniaDestiny (KBM): hid/xdr_kbm
 
 DEFINE_bool(discord, true, "Enable Discord rich presence", "General");
 
@@ -380,6 +383,15 @@ std::vector<std::unique_ptr<hid::InputDriver>> EmulatorApp::CreateInputDrivers(
   if (cvars::hid.compare("nop") == 0) {
     drivers.emplace_back(
         xe::hid::nop::Create(window, EmulatorWindow::kZOrderHidInput));
+#if !XE_PLATFORM_ANDROID
+    // XeniaDestiny (KBM): agent lanes (the scripted pad of the nop driver) test the KBM driver beside it (XDR_KBM_SCRIPT).
+    if (cvars::xdr_kbm) {
+      auto kbm = xe::hid::xdr_kbm::Create(window, EmulatorWindow::kZOrderHidInput);
+      if (XSUCCEEDED(kbm->Setup())) {
+        drivers.emplace_back(std::move(kbm));
+      }
+    }
+#endif  // !XE_PLATFORM_ANDROID
   } else {
     Factory<hid::InputDriver, ui::Window*, size_t> factory;
 #if XE_PLATFORM_WIN32
@@ -387,10 +399,14 @@ std::vector<std::unique_ptr<hid::InputDriver>> EmulatorApp::CreateInputDrivers(
 #endif  // XE_PLATFORM_WIN32
 #if !XE_PLATFORM_ANDROID
     factory.Add("sdl", xe::hid::sdl::Create);
+    // XeniaDestiny (KBM): the mouse-and-keyboard driver (only with --xdr_kbm; its Setup fails otherwise). It replaces winkey.
+    factory.Add("xdr_kbm", xe::hid::xdr_kbm::Create);
 #endif  // !XE_PLATFORM_ANDROID
 #if XE_PLATFORM_WIN32
     // WinKey input driver should always be the last input driver added!
-    factory.Add("winkey", xe::hid::winkey::Create);
+    if (!cvars::xdr_kbm) {
+      factory.Add("winkey", xe::hid::winkey::Create);
+    }
 #endif  // XE_PLATFORM_WIN32
     for (auto& driver : factory.CreateAll(cvars::hid, window,
                                           EmulatorWindow::kZOrderHidInput)) {
@@ -521,6 +537,18 @@ void EmulatorApp::EmulatorThread() {
     app_context().RequestDeferredQuit();
     return;
   }
+#if !XE_PLATFORM_ANDROID
+  // XeniaDestiny (KBM): the driver writes the look patch's words into guest memory.
+  if (cvars::xdr_kbm) {
+    xe::Memory* memory = emulator_->memory();
+    xe::hid::xdr_kbm::SetGuestMemory(
+        [memory](uint32_t address) { return memory->TranslateVirtual<uint8_t*>(address); });
+    // PLAN_KBM D2: the server learns the active device (others see it); lost when no notice link is up (told again a minute later).
+    xe::hid::xdr_kbm::SetModeListener([](bool kbm) {
+      xe::xdr_notice::SendLine(std::string("{\"event\":\"input_mode\",\"mode\":\"") + (kbm ? "kbm" : "pad") + "\"}\n");
+    });
+  }
+#endif  // !XE_PLATFORM_ANDROID
 
   app_context().CallInUIThread(
       [this]() { emulator_window_->SetupGraphicsSystemPresenterPainting(); });

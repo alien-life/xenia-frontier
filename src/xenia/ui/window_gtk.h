@@ -50,7 +50,18 @@ class GTKWindow : public Window {
       Surface::TypeFlags allowed_types) override;
   void RequestPaintImpl() override;
 
+  // XeniaDestiny (KBM): relative mouse on X11 - a cursorless seat grab of the drawing area plus XInput2 raw motion.
+  bool XdrApplyRelativeMouse(bool on) override;
+
  private:
+  // XeniaDestiny (KBM)
+  static GdkFilterReturn XdrXEventFilter(GdkXEvent* xevent, GdkEvent* event,
+                                         gpointer data);
+  void XdrRecentrePointer(double x, double y);
+  int xdr_xi_opcode_ = -1;  // -1: not set up yet, 0: no XInput2
+  bool xdr_filter_installed_ = false;
+  bool xdr_grabbed_ = false;
+
   void HandleSizeUpdate(WindowDestructionReceiver& destruction_receiver);
   // For updating multiple factors that may influence the window size at once,
   // without handling the configure event multiple times (that may not only

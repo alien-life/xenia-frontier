@@ -551,6 +551,73 @@ std::unique_ptr<Surface> Win32Window::CreateSurfaceImpl(
 
 void Win32Window::RequestPaintImpl() { InvalidateRect(hwnd_, nullptr, FALSE); }
 
+// XeniaDestiny (KBM, research/kbm/PLAN_KBM.md 3.1): relative mouse on Windows. Raw input (registered once, foreground only)
+// delivers the device deltas as WM_INPUT; the cursor is clipped to the client area and hidden while the mode is on.
+bool Win32Window::XdrApplyRelativeMouse(bool on) {
+  if (!hwnd_) {
+    return false;
+  }
+  if (!on) {
+    ClipCursor(nullptr);
+    return true;
+  }
+  if (!xdr_raw_input_registered_) {
+    RAWINPUTDEVICE device = {};
+    device.usUsagePage = 0x01;  // generic desktop
+    device.usUsage = 0x02;      // mouse
+    device.dwFlags = 0;
+    device.hwndTarget = hwnd_;
+    if (!RegisterRawInputDevices(&device, 1, sizeof(device))) {
+      XELOGW("XDR: kbm: RegisterRawInputDevices failed ({}): no relative mouse", GetLastError());
+      return false;
+    }
+    xdr_raw_input_registered_ = true;
+  }
+  XdrClipCursorToClient();
+  SetCursor(nullptr);
+  return true;
+}
+
+void Win32Window::XdrClipCursorToClient() const {
+  RECT rect;
+  if (!GetClientRect(hwnd_, &rect)) {
+    return;
+  }
+  POINT corners[2] = {{rect.left, rect.top}, {rect.right, rect.bottom}};
+  MapWindowPoints(hwnd_, nullptr, corners, 2);
+  RECT screen_rect = {corners[0].x, corners[0].y, corners[1].x, corners[1].y};
+  ClipCursor(&screen_rect);
+}
+
+// XeniaDestiny (KBM): a set-1 scan code (lParam bits 16-23, extended flag bit 24) -> the Linux evdev code of the same physical
+// key, so a bindings file is the same on both platforms. The main block's set-1 codes 1-88 equal the evdev codes; the extended
+// (E0) keys are mapped one by one; 0 = unknown.
+static uint16_t XdrWinScanToEvdev(uint32_t scan, bool extended) {
+  if (!extended) {
+    return (scan >= 1 && scan <= 88) ? uint16_t(scan) : 0;
+  }
+  switch (scan) {
+    case 0x1C: return 96;   // keypad Enter
+    case 0x1D: return 97;   // right Ctrl
+    case 0x35: return 98;   // keypad /
+    case 0x38: return 100;  // right Alt
+    case 0x47: return 102;  // Home
+    case 0x48: return 103;  // Up
+    case 0x49: return 104;  // Page Up
+    case 0x4B: return 105;  // Left
+    case 0x4D: return 106;  // Right
+    case 0x4F: return 107;  // End
+    case 0x50: return 108;  // Down
+    case 0x51: return 109;  // Page Down
+    case 0x52: return 110;  // Insert
+    case 0x53: return 111;  // Delete
+    case 0x5B: return 125;  // left Windows
+    case 0x5C: return 126;  // right Windows
+    case 0x5D: return 127;  // menu
+    default: return 0;
+  }
+}
+
 BOOL Win32Window::AdjustWindowRectangle(RECT& rect, DWORD style, BOOL menu,
                                         DWORD ex_style, UINT dpi) const {
   const Win32WindowedAppContext& win32_app_context =
@@ -909,6 +976,19 @@ bool Win32Window::HandleKeyboard(
              !!(lParam & (LPARAM(1) << 30)), !!(GetKeyState(VK_SHIFT) & 0x80),
              !!(GetKeyState(VK_CONTROL) & 0x80),
              !!(GetKeyState(VK_MENU) & 0x80), !!(GetKeyState(VK_LWIN) & 0x80));
+  // XeniaDestiny (KBM): the physical key.
+  e.set_xdr_scancode(XdrWinScanToEvdev(uint32_t(lParam >> 16) & 0xFF, ((lParam >> 24) & 1) != 0));
+  // XeniaDestiny (KBM): while the mouse is captured, Alt is a game key (walk), not the menu bar's: the system key messages of Alt
+  // itself go to the listeners as plain key events and are consumed (Alt+F4 and Alt+Tab still reach the system).
+  if (XdrRelativeMouse() && wParam == VK_MENU &&
+      (message == WM_SYSKEYDOWN || message == WM_SYSKEYUP)) {
+    if (message == WM_SYSKEYDOWN) {
+      OnKeyDown(e, destruction_receiver);
+    } else {
+      OnKeyUp(e, destruction_receiver);
+    }
+    return true;
+  }
   switch (message) {
     case WM_KEYDOWN:
       OnKeyDown(e, destruction_receiver);
@@ -1048,6 +1128,25 @@ LRESULT Win32Window::WndProc(HWND hWnd, UINT message, WPARAM wParam,
 
     case WM_MOVE: {
       OnMonitorUpdate(MonitorUpdateEvent(this, false));
+      if (XdrRelativeMouse()) {
+        XdrClipCursorToClient();  // XeniaDestiny (KBM)
+      }
+    } break;
+
+    // XeniaDestiny (KBM): raw mouse movement while the mouse is captured (relative motion only; tablets report absolute and are
+    // ignored). DefWindowProc still runs for the message (it frees the raw input buffer).
+    case WM_INPUT: {
+      if (XdrRelativeMouse()) {
+        RAWINPUT raw;
+        UINT size = sizeof(raw);
+        if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, &raw, &size,
+                            sizeof(RAWINPUTHEADER)) != UINT(-1) &&
+            raw.header.dwType == RIM_TYPEMOUSE &&
+            !(raw.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) &&
+            (raw.data.mouse.lLastX || raw.data.mouse.lLastY)) {
+          XdrOnRawMotion(float(raw.data.mouse.lLastX), float(raw.data.mouse.lLastY));
+        }
+      }
     } break;
 
     case WM_SIZE: {
@@ -1059,6 +1158,9 @@ LRESULT Win32Window::WndProc(HWND hWnd, UINT message, WPARAM wParam,
         if (destruction_receiver.IsWindowDestroyedOrClosed()) {
           break;
         }
+      }
+      if (XdrRelativeMouse()) {
+        XdrClipCursorToClient();  // XeniaDestiny (KBM)
       }
     } break;
 
@@ -1124,6 +1226,10 @@ LRESULT Win32Window::WndProc(HWND hWnd, UINT message, WPARAM wParam,
     } break;
 
     case WM_KILLFOCUS: {
+      // XeniaDestiny (KBM): losing the focus releases the pointer.
+      if (XdrRelativeMouse()) {
+        XdrSetRelativeMouse(false);
+      }
       WindowDestructionReceiver destruction_receiver(this);
       OnFocusUpdate(false, destruction_receiver);
       if (destruction_receiver.IsWindowDestroyedOrClosed()) {
@@ -1140,6 +1246,12 @@ LRESULT Win32Window::WndProc(HWND hWnd, UINT message, WPARAM wParam,
     } break;
 
     case WM_SETCURSOR: {
+      // XeniaDestiny (KBM): no cursor over the client area while the mouse is captured.
+      if (XdrRelativeMouse() && reinterpret_cast<HWND>(wParam) == hwnd_ &&
+          LOWORD(lParam) == HTCLIENT) {
+        SetCursor(nullptr);
+        return TRUE;
+      }
       if (reinterpret_cast<HWND>(wParam) == hwnd_ && HasFocus() &&
           LOWORD(lParam) == HTCLIENT) {
         switch (GetCursorVisibility()) {
