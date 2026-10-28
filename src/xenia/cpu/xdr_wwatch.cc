@@ -7,6 +7,7 @@
  */
 #include "xenia/cpu/xdr_wwatch.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <string>
@@ -44,6 +45,9 @@ struct Hit {
   uint64_t host_rip;       // host PC of the storing instruction
   uint32_t value_after;    // big-endian 4 bytes at guest_address after the store
   uint32_t value_done;     // 1 once value_after is set
+  uint32_t range_after[4]; // XeniaDestiny (KBM drift probe): the first 16 bytes of the watched range after the store (a vector
+                           // store at its start shows the whole vector, not only its first word)
+  uint32_t range_words;    // how many of range_after are set (the range's length / 4, at most 4)
 };
 
 std::atomic<bool> g_armed{false};
@@ -135,6 +139,12 @@ void OnTrap(int /*sig*/, siginfo_t* /*info*/, void* context) {
     uint32_t raw = 0;
     std::memcpy(&raw, reinterpret_cast<const void*>(h.host_address), 4);
     h.value_after = __builtin_bswap32(raw);
+    uint32_t words = std::min<uint32_t>(4, (g_watch_hi - g_watch_lo) / 4);
+    for (uint32_t i = 0; i < words; ++i) {
+      std::memcpy(&raw, reinterpret_cast<const void*>(g_membase + g_watch_lo + 4 * i), 4);
+      h.range_after[i] = __builtin_bswap32(raw);
+    }
+    h.range_words = words;
     h.value_done = 1;
   }
   mprotect(reinterpret_cast<void*>(page), kPage, PROT_READ);
@@ -222,10 +232,16 @@ void Poll() {
       fname = fn->name();
       name = fname.c_str();
     }
+    // XeniaDestiny (KBM drift probe): " range W,W,.." (the watched range after the store) after the old fields, so their readers
+    // still match
+    std::string range;
+    for (uint32_t i = 0; i < h.range_words; ++i) {
+      range += fmt::format("{}{:08X}", i ? "," : " range ", h.range_after[i]);
+    }
     XELOGI("XDR: wwatch hit {} store {:08X} guest pc {:08X} in {} host rip "
-           "{:016X} value {:08X}",
+           "{:016X} value {:08X}{}",
            g_polled, h.guest_address, guest_pc, name, h.host_rip,
-           h.value_after);
+           h.value_after, range);
   }
 }
 

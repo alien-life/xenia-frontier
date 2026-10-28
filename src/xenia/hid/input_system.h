@@ -47,6 +47,8 @@ bool XdrKeyboardCaptured();
 // was moved or pressed; the KBM driver compares it with its own input to pick the active device (the last one used).
 // XdrKbmActive: the KBM driver is loaded and the mouse is captured (EmulatorWindow then leaves Esc to the game).
 uint64_t XdrPadActivity();
+// XeniaDestiny (KBM): user 0's last merged right stick (XDR_KBM_DIAG lines: a connected pad's stick shows here while the mouse plays).
+void XdrLastMergedRightStick(int16_t* rx, int16_t* ry);
 void XdrSetKbmCaptured(bool captured);
 bool XdrKbmCaptured();
 

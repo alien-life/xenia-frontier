@@ -269,13 +269,16 @@ X_STATUS XdrKbmInputDriver::Setup() {
     shared_->captured.store(true);
     XdrSetKbmCaptured(true);
   }
+  // XDR_KBM_DIAG=1 (research/kbm/drift_probe.py): one log line per frame with what the driver sent the look patch
+  const char* diag = std::getenv("XDR_KBM_DIAG");
+  diag_ = diag && *diag && std::strcmp(diag, "0") != 0;
   const char* script = std::getenv("XDR_KBM_SCRIPT");
   if (script && *script) {
     script_thread_ = std::thread(&XdrKbmInputDriver::ScriptThread, this, std::string(script));
   }
-  XELOGI("XDR: kbm: on (sens {} deg/count, fov ref {}, invert {}, bindings '{}'{}{})", cvars::xdr_kbm_sens,
+  XELOGI("XDR: kbm: on (sens {} deg/count, fov ref {}, invert {}, bindings '{}'{}{}{})", cvars::xdr_kbm_sens,
          cvars::xdr_kbm_fov_ref, cvars::xdr_kbm_invert_y, cvars::xdr_kbm_bindings,
-         shared_->test_mode.load() ? ", test mode" : "", script && *script ? ", script" : "");
+         shared_->test_mode.load() ? ", test mode" : "", script && *script ? ", script" : "", diag_ ? ", diag" : "");
   return X_STATUS_SUCCESS;
 }
 
@@ -694,6 +697,7 @@ void XdrKbmInputDriver::Frame(X_INPUT_GAMEPAD& pad) {
 
   bool look_override = false;
   float rx = 0.0f, ry = 0.0f;
+  double diag_yaw = 0.0, diag_pitch = 0.0;
   if (mouse_mode_ && in_control_) {
     double scale = 1.0;
     if (cvars::xdr_kbm_fov_scale && patch_state_ == 1) {
@@ -717,6 +721,8 @@ void XdrKbmInputDriver::Frame(X_INPUT_GAMEPAD& pad) {
       }
       WriteF32(kDYaw, float(yaw));
       WriteF32(kDPitch, float(pitch));
+      diag_yaw = yaw;
+      diag_pitch = pitch;
       stats_counts_ += std::abs(dx) + std::abs(dy);
     } else {
       // No patch: the mouse pushes the right stick (aim assist stays; the stick curve applies).
@@ -731,6 +737,14 @@ void XdrKbmInputDriver::Frame(X_INPUT_GAMEPAD& pad) {
     if (!look_override) {
       WriteF32(kDYaw, 0.0f);
       WriteF32(kDPitch, 0.0f);
+    }
+    if (diag_) {
+      int16_t mrx = 0, mry = 0;
+      XdrLastMergedRightStick(&mrx, &mry);
+      XELOGI("XDR: kbm diag f={} mode={} ctl={} dx={:.2f} dy={:.2f} dyaw={:.6f} dpitch={:.6f} gate={} rs={},{} fire={} aim={} sprint={} "
+             "a_count={}",
+             frame_, mouse_mode_ ? "kbm" : "pad", in_control_ ? 1 : 0, dx, dy, diag_yaw, diag_pitch, look_override ? 1 : 0, mrx, mry,
+             Bound(kFire) ? 1 : 0, Bound(kAim) ? 1 : 0, Bound(kSprint) ? 1 : 0, last_a_count_);
     }
   }
 

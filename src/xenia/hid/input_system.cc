@@ -44,6 +44,7 @@ bool XdrKeyboardCaptured() { return g_xdr_keyboard_captured.load(std::memory_ord
 // XeniaDestiny (KBM)
 namespace {
 std::atomic<uint64_t> g_xdr_pad_activity{0};
+std::atomic<uint32_t> g_xdr_merged_right{0};  // user 0's last merged right stick (rx low 16 bits, ry high), for XDR_KBM_DIAG
 std::atomic<bool> g_xdr_kbm_captured{false};
 
 // A pad read counts as activity when a button is down, a trigger is past a third of its travel or a stick is past a quarter
@@ -56,6 +57,12 @@ bool XdrPadMoved(const X_INPUT_GAMEPAD& g) {
 }  // namespace
 
 uint64_t XdrPadActivity() { return g_xdr_pad_activity.load(std::memory_order_relaxed); }
+
+void XdrLastMergedRightStick(int16_t* rx, int16_t* ry) {
+  uint32_t v = g_xdr_merged_right.load(std::memory_order_relaxed);
+  *rx = int16_t(v & 0xFFFF);
+  *ry = int16_t(v >> 16);
+}
 
 void XdrSetKbmCaptured(bool captured) { g_xdr_kbm_captured.store(captured, std::memory_order_relaxed); }
 
@@ -101,6 +108,9 @@ X_RESULT InputSystem::XdrMergedGetState(uint32_t user_index, X_INPUT_STATE* out_
   merged.thumb_ry = int16_t(ry);
   if ((user_index & 0xFF) == 0 && pad_moved) {
     g_xdr_pad_activity.fetch_add(1, std::memory_order_relaxed);
+  }
+  if ((user_index & 0xFF) == 0) {
+    g_xdr_merged_right.store(uint32_t(uint16_t(rx)) | (uint32_t(uint16_t(ry)) << 16), std::memory_order_relaxed);
   }
   // XInput semantics: the packet number changes exactly when the state does.
   uint32_t u = user_index & 3;

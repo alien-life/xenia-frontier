@@ -124,6 +124,7 @@ class XdrKbmInputDriver final : public InputDriver {
   int patch_state_ = 0;         // 0 unknown, 1 applied, -1 not applied
   uint32_t last_a_count_ = 0;
   int still_frames_ = 0;        // frames without the look update
+  bool diag_ = false;           // XDR_KBM_DIAG: a log line per frame (research/kbm/drift_probe.py)
   bool in_control_ = true;      // the look update runs (gameplay); false = menus / cutscenes
   bool recapture_after_chat_ = false;
   int tap_y_ = 0, tap_lb_ = 0, tap_rb_ = 0;
