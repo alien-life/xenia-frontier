@@ -10,11 +10,13 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <sstream>
 
 #include "xenia/base/cvar.h"
+#include "xenia/base/filesystem.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/memory.h"
 #include "xenia/hid/input_system.h"
@@ -113,9 +115,22 @@ const char* const kActionNames[kActionCount] = {
     "emote_right",  "menu",       "highlight",  "capture_toggle",
 };
 
+// The settings page's names for the actions (kActionNames are the file's).
+const char* const kActionLabels[kActionCount] = {
+    "Move forward",  "Move back",     "Move left",       "Move right",     "Walk (hold)",     "Fire",
+    "Aim down sights", "Jump",        "Crouch",          "Sprint",         "Reload",          "Interact (hold)",
+    "Grenade",       "Melee",         "Super",           "Switch weapon",  "Heavy weapon",    "Ghost",
+    "Emote up",      "Emote down",    "Emote left",      "Emote right",    "Menu (character)", "Highlight",
+    "Release / capture the mouse",
+};
+
 uint16_t CodeOf(std::string name) {
   for (char& c : name) {
     c = char(std::toupper(static_cast<unsigned char>(c)));
+  }
+  if (name.size() > 1 && name[0] == '#') {  // a key without a name, by its code (the settings page writes these)
+    long v = std::strtol(name.c_str() + 1, nullptr, 10);
+    return v > 0 && v < kCodeCount ? uint16_t(v) : 0;
   }
   for (const KeyName& k : kKeyNames) {
     if (name == k.name) {
@@ -123,6 +138,184 @@ uint16_t CodeOf(std::string name) {
     }
   }
   return 0;
+}
+
+std::string FileNameOf(uint16_t code) {
+  for (const KeyName& k : kKeyNames) {
+    if (k.code == code) {
+      return k.name;
+    }
+  }
+  return "#" + std::to_string(code);
+}
+
+// ---- the live settings (xdr_kbm_settings.h) ----
+std::mutex g_settings_mutex;
+Settings g_settings;                          // guarded by g_settings_mutex
+Settings g_defaults;                          // guarded by g_settings_mutex
+std::filesystem::path g_settings_path;        // guarded by g_settings_mutex
+std::atomic<uint64_t> g_settings_version{1};  // bumped by every change; the driver re-reads its snapshot
+std::atomic<int> g_rebind_action{-1}, g_rebind_slot{-1};
+std::atomic<bool> g_ui_wants_mouse{false};
+std::atomic<bool> g_driver_active{false};
+std::mutex g_capture_mutex;
+std::function<void(bool)> g_capture_listener;
+std::function<void(bool)> g_page_request;  // guarded by g_capture_mutex: the settings page's open / close (test scripts)
+
+void NotifyCapture(bool captured) {
+  std::function<void(bool)> listener;
+  {
+    std::lock_guard<std::mutex> lock(g_capture_mutex);
+    listener = g_capture_listener;
+  }
+  if (listener) {
+    listener(captured);
+  }
+}
+
+// The built-in layout (PLAN_KBM 3.6, the user's 2026-10-28 list: E interact, R reload, F super, Esc / F1 menu).
+void BindDefaults(Settings& s) {
+  s.bindings = {};
+  auto bind = [&s](Action a, std::initializer_list<uint16_t> codes) {
+    size_t i = 0;
+    for (uint16_t c : codes) {
+      if (i < kMaxBind) {
+        s.bindings[a][i++] = c;
+      }
+    }
+  };
+  bind(kMoveForward, {17});          // W
+  bind(kMoveBack, {31});             // S
+  bind(kMoveLeft, {30});             // A
+  bind(kMoveRight, {32});            // D
+  bind(kWalk, {56});                 // left Alt
+  bind(kFire, {kCodeMouse1});
+  bind(kAim, {kCodeMouse2});
+  bind(kJump, {57});                 // Space
+  bind(kCrouch, {29, 46});           // left Ctrl, C
+  bind(kSprint, {42});               // left Shift
+  bind(kReload, {19});               // R
+  bind(kInteract, {18});             // E
+  bind(kGrenade, {16});              // Q
+  bind(kMelee, {47, kCodeMouse4});   // V, side button
+  bind(kSuper, {33});                // F
+  bind(kWeaponSwitch, {2, 3, kCodeWheelUp, kCodeWheelDown});  // 1, 2, the wheel
+  bind(kHeavy, {4});                 // 3
+  bind(kGhost, {15});                // Tab
+  bind(kEmoteUp, {103});
+  bind(kEmoteDown, {108});
+  bind(kEmoteLeft, {105});
+  bind(kEmoteRight, {106});
+  bind(kMenu, {1, 59});              // Esc, F1
+  bind(kHighlight, {kCodeMouse5});
+  bind(kCaptureToggle, {67});        // F9
+}
+
+// A bindings / settings file: `action = KEY KEY` lines (names as in kKeyNames, or #code) and the mouse lines `sens = 0.04`,
+// `ads_mult = 1`, `menu_gain = 1`, `invert_y = true|false`. Returns the lines taken.
+int ParseSettingsFile(const std::filesystem::path& path, Settings& s) {
+  std::ifstream in(path);
+  if (!in) {
+    return -1;
+  }
+  std::string line;
+  int n = 0;
+  while (std::getline(in, line)) {
+    auto hash = line.find('#');
+    auto eq = line.find('=');
+    if (hash != std::string::npos && (eq == std::string::npos || hash < eq)) {
+      continue;  // a comment line ("#" after the "=" is a key code)
+    }
+    if (eq == std::string::npos) {
+      continue;
+    }
+    std::string name = line.substr(0, eq);
+    name.erase(std::remove_if(name.begin(), name.end(), [](unsigned char c) { return std::isspace(c); }), name.end());
+    std::string value = line.substr(eq + 1);
+    std::istringstream vs(value);
+    if (name == "sens" || name == "ads_mult" || name == "menu_gain") {
+      double v = 0.0;
+      if (vs >> v && v > 0.0 && v < 100.0) {
+        (name == "sens" ? s.sens : name == "ads_mult" ? s.ads_mult : s.menu_gain) = v;
+        ++n;
+      }
+      continue;
+    }
+    if (name == "invert_y") {
+      std::string v;
+      vs >> v;
+      s.invert_y = v == "true" || v == "1" || v == "on";
+      ++n;
+      continue;
+    }
+    int action = -1;
+    for (int a = 0; a < kActionCount; ++a) {
+      if (name == kActionNames[a]) {
+        action = a;
+      }
+    }
+    if (action < 0) {
+      XELOGW("XDR: kbm: settings: unknown action '{}' in '{}'", name, xe::path_to_utf8(path));
+      continue;
+    }
+    s.bindings[action] = {};
+    std::string key;
+    size_t i = 0;
+    while (vs >> key) {
+      if (key[0] == '#' && (key.size() == 1 || !std::isdigit(static_cast<unsigned char>(key[1])))) {
+        break;  // a trailing comment ("#123" is a key by its code)
+      }
+      uint16_t code = CodeOf(key);
+      if (!code) {
+        XELOGW("XDR: kbm: settings: unknown key '{}' for {}", key, name);
+      } else if (i < kMaxBind) {
+        s.bindings[action][i++] = code;
+      }
+    }
+    ++n;
+  }
+  return n;
+}
+
+// Only what differs from the defaults is written, so an action the player never touched follows the defaults of later builds;
+// "Reset to defaults" leaves the header alone.
+bool WriteSettingsFile(const std::filesystem::path& path, const Settings& s, const Settings& d) {
+  if (path.empty()) {
+    return false;
+  }
+  std::error_code ec;
+  std::filesystem::create_directories(path.parent_path(), ec);
+  std::filesystem::path tmp = path;
+  tmp += ".tmp";
+  {
+    std::ofstream out(tmp, std::ios::trunc);
+    if (!out) {
+      return false;
+    }
+    out << "# THE FRONTIER - mouse and keyboard settings (written by the settings page: the gear at the top right while the mouse is free)\n";
+    out << "# Only the changes from the defaults are kept here.\n";
+    if (s.sens != d.sens) out << "sens = " << s.sens << "\n";
+    if (s.ads_mult != d.ads_mult) out << "ads_mult = " << s.ads_mult << "\n";
+    if (s.menu_gain != d.menu_gain) out << "menu_gain = " << s.menu_gain << "\n";
+    if (s.invert_y != d.invert_y) out << "invert_y = " << (s.invert_y ? "true" : "false") << "\n";
+    for (int a = 0; a < kActionCount; ++a) {
+      if (s.bindings[a] == d.bindings[a]) {
+        continue;
+      }
+      out << kActionNames[a] << " =";
+      for (uint16_t c : s.bindings[a]) {
+        if (c) {
+          out << " " << FileNameOf(c);
+        }
+      }
+      out << "\n";
+    }
+    if (!out) {
+      return false;
+    }
+  }
+  std::filesystem::rename(tmp, path, ec);
+  return !ec;
 }
 
 // XINPUT_GAMEPAD button bits.
@@ -227,6 +420,139 @@ void SetModeListener(std::function<void(bool)> listener) {
   g_mode_listener = std::move(listener);
 }
 
+const char* ActionName(int action) { return action >= 0 && action < kActionCount ? kActionNames[action] : ""; }
+
+const char* ActionLabel(int action) { return action >= 0 && action < kActionCount ? kActionLabels[action] : ""; }
+
+std::string KeyLabel(uint16_t code) {
+  static const std::pair<const char*, const char*> kPretty[] = {
+      {"MOUSE1", "Mouse 1"},        {"MOUSE2", "Mouse 2"},        {"MOUSE3", "Mouse 3"},           {"MOUSE4", "Mouse 4"},
+      {"MOUSE5", "Mouse 5"},        {"WHEELUP", "Wheel up"},      {"WHEELDOWN", "Wheel down"},     {"LSHIFT", "Left Shift"},
+      {"RSHIFT", "Right Shift"},    {"LCTRL", "Left Ctrl"},       {"RCTRL", "Right Ctrl"},         {"LALT", "Left Alt"},
+      {"RALT", "Right Alt"},        {"SPACE", "Space"},           {"ESC", "Esc"},                  {"TAB", "Tab"},
+      {"ENTER", "Enter"},           {"BACKSPACE", "Backspace"},   {"CAPSLOCK", "Caps Lock"},       {"UP", "Arrow up"},
+      {"DOWN", "Arrow down"},       {"LEFT", "Arrow left"},       {"RIGHT", "Arrow right"},        {"GRAVE", "`"},
+      {"MINUS", "-"},               {"EQUAL", "="},               {"LBRACKET", "["},               {"RBRACKET", "]"},
+      {"SEMICOLON", ";"},           {"APOSTROPHE", "'"},          {"BACKSLASH", "\\"},             {"COMMA", ","},
+      {"DOT", "."},                 {"SLASH", "/"},               {"PAGEUP", "Page Up"},           {"PAGEDOWN", "Page Down"},
+      {"HOME", "Home"},             {"END", "End"},               {"INSERT", "Insert"},            {"DELETE", "Delete"},
+      {"KPENTER", "Num Enter"},     {"KPPLUS", "Num +"},          {"KPMINUS", "Num -"},            {"KPASTERISK", "Num *"},
+  };
+  if (!code) {
+    return "";
+  }
+  std::string name = FileNameOf(code);
+  for (const auto& p : kPretty) {
+    if (name == p.first) {
+      return p.second;
+    }
+  }
+  if (name.size() == 3 && name[0] == 'K' && name[1] == 'P') {
+    return std::string("Num ") + name[2];
+  }
+  return name;
+}
+
+Settings GetSettings() {
+  std::lock_guard<std::mutex> lock(g_settings_mutex);
+  return g_settings;
+}
+
+Settings DefaultSettings() {
+  std::lock_guard<std::mutex> lock(g_settings_mutex);
+  return g_defaults;
+}
+
+void SetSettings(const Settings& settings) {
+  std::filesystem::path path;
+  Settings defaults;
+  {
+    std::lock_guard<std::mutex> lock(g_settings_mutex);
+    g_settings = settings;
+    path = g_settings_path;
+    defaults = g_defaults;
+  }
+  g_settings_version.fetch_add(1);
+  if (!WriteSettingsFile(path, settings, defaults)) {
+    XELOGW("XDR: kbm: settings file '{}' not written", xe::path_to_utf8(path));
+  }
+}
+
+void ApplySettings(const Settings& settings) {
+  {
+    std::lock_guard<std::mutex> lock(g_settings_mutex);
+    g_settings = settings;
+  }
+  g_settings_version.fetch_add(1);
+}
+
+void SetSettingsPath(const std::filesystem::path& path) {
+  std::lock_guard<std::mutex> lock(g_settings_mutex);
+  g_settings_path = path;
+}
+
+std::filesystem::path SettingsPath() {
+  std::lock_guard<std::mutex> lock(g_settings_mutex);
+  return g_settings_path;
+}
+
+void BeginRebind(int action, int slot) {
+  if (action < 0 || action >= kActionCount || slot < 0 || slot >= int(kMaxBind)) {
+    return;
+  }
+  g_rebind_slot.store(slot);
+  g_rebind_action.store(action);
+}
+
+void CancelRebind() { g_rebind_action.store(-1); }
+
+bool RebindPending(int* action, int* slot) {
+  int a = g_rebind_action.load();
+  if (a < 0) {
+    return false;
+  }
+  if (action) *action = a;
+  if (slot) *slot = g_rebind_slot.load();
+  return true;
+}
+
+bool DriverActive() { return g_driver_active.load(); }
+
+bool MouseCaptured() { return XdrKbmCaptured(); }
+
+void SetUiWantsMouse(bool want) { g_ui_wants_mouse.store(want); }
+
+void SetCaptureListener(std::function<void(bool)> listener) {
+  std::lock_guard<std::mutex> lock(g_capture_mutex);
+  g_capture_listener = std::move(listener);
+}
+
+void SetPageRequestHandler(std::function<void(bool)> handler) {
+  std::lock_guard<std::mutex> lock(g_capture_mutex);
+  g_page_request = std::move(handler);
+}
+
+namespace {
+// A pending rebind takes this code (UI thread): Esc cancels, Backspace / Delete clears the slot. The code leaves the other actions
+// and slots alone (a key may serve several actions, as the defaults do).
+bool TakeRebind(uint16_t code) {
+  int action = g_rebind_action.load();
+  if (action < 0) {
+    return false;
+  }
+  int slot = g_rebind_slot.load();
+  g_rebind_action.store(-1);
+  if (code == kCodeEscape) {
+    return true;
+  }
+  Settings s = GetSettings();
+  s.bindings[action][slot] = (code == kCodeBackspace || code == kCodeDelete) ? 0 : code;
+  SetSettings(s);
+  XELOGI("XDR: kbm: {} slot {} = {}", kActionNames[action], slot + 1, s.bindings[action][slot] ? FileNameOf(code) : "(none)");
+  return true;
+}
+}  // namespace
+
 std::unique_ptr<InputDriver> Create(xe::ui::Window* window, size_t window_z_order) {
   return std::make_unique<XdrKbmInputDriver>(window, window_z_order);
 }
@@ -247,6 +573,7 @@ XdrKbmInputDriver::~XdrKbmInputDriver() {
     window()->RemoveListener(&listener_);
   }
   XdrSetKbmCaptured(false);
+  g_driver_active.store(false);
 }
 
 X_STATUS XdrKbmInputDriver::Setup() {
@@ -276,98 +603,50 @@ X_STATUS XdrKbmInputDriver::Setup() {
   if (script && *script) {
     script_thread_ = std::thread(&XdrKbmInputDriver::ScriptThread, this, std::string(script));
   }
-  XELOGI("XDR: kbm: on (sens {} deg/count, fov ref {}, invert {}, bindings '{}'{}{}{})", cvars::xdr_kbm_sens,
-         cvars::xdr_kbm_fov_ref, cvars::xdr_kbm_invert_y, cvars::xdr_kbm_bindings,
+  g_driver_active.store(true);
+  Settings cfg = GetSettings();
+  XELOGI("XDR: kbm: on (sens {} deg/count, fov ref {}, invert {}, bindings '{}'{}{}{})", cfg.sens, cvars::xdr_kbm_fov_ref,
+         cfg.invert_y, cvars::xdr_kbm_bindings,
          shared_->test_mode.load() ? ", test mode" : "", script && *script ? ", script" : "", diag_ ? ", diag" : "");
   return X_STATUS_SUCCESS;
 }
 
 void XdrKbmInputDriver::LoadBindings() {
-  auto bind = [this](Action a, std::initializer_list<uint16_t> codes) {
-    size_t i = 0;
-    for (uint16_t c : codes) {
-      if (i < bindings_[a].size()) {
-        bindings_[a][i++] = c;
-      }
+  // The defaults: the built-in layout, the --xdr_kbm_* mouse options and a --xdr_kbm_bindings file; the page's "Reset" returns here.
+  Settings d;
+  BindDefaults(d);
+  d.sens = cvars::xdr_kbm_sens;
+  d.ads_mult = cvars::xdr_kbm_ads_mult;
+  d.menu_gain = cvars::xdr_kbm_menu_gain;
+  d.invert_y = cvars::xdr_kbm_invert_y;
+  const std::string& bindings = cvars::xdr_kbm_bindings;
+  if (!bindings.empty()) {
+    int n = ParseSettingsFile(bindings, d);
+    if (n < 0) {
+      XELOGW("XDR: kbm: bindings file '{}' not readable: the built-in layout stays", bindings);
+    } else {
+      XELOGI("XDR: kbm: {} bindings from '{}'", n, bindings);
     }
-  };
-  // The built-in layout (PLAN_KBM 3.6).
-  bind(kMoveForward, {17});          // W
-  bind(kMoveBack, {31});             // S
-  bind(kMoveLeft, {30});             // A
-  bind(kMoveRight, {32});            // D
-  bind(kWalk, {56});                 // left Alt
-  bind(kFire, {kCodeMouse1});
-  bind(kAim, {kCodeMouse2});
-  bind(kJump, {57});                 // Space
-  bind(kCrouch, {29, 46});           // left Ctrl, C
-  bind(kSprint, {42});               // left Shift
-  bind(kReload, {19});               // R
-  bind(kInteract, {18});             // E
-  bind(kGrenade, {16});              // Q
-  bind(kMelee, {47, kCodeMouse4});   // V, side button
-  bind(kSuper, {33});                // F
-  bind(kWeaponSwitch, {2, 3, kCodeWheelUp, kCodeWheelDown});  // 1, 2, the wheel
-  bind(kHeavy, {4});                 // 3
-  bind(kGhost, {15});                // Tab
-  bind(kEmoteUp, {103});
-  bind(kEmoteDown, {108});
-  bind(kEmoteLeft, {105});
-  bind(kEmoteRight, {106});
-  bind(kMenu, {1});                  // Esc
-  bind(kHighlight, {kCodeMouse5});
-  bind(kCaptureToggle, {67});        // F9
-  const std::string& path = cvars::xdr_kbm_bindings;
-  if (path.empty()) {
-    return;
   }
-  std::ifstream in(path);
-  if (!in) {
-    XELOGW("XDR: kbm: bindings file '{}' not readable: the built-in layout stays", path);
-    return;
+  // The player's own settings (the settings page) override them.
+  Settings live = d;
+  std::filesystem::path path = SettingsPath();
+  int n = path.empty() ? -1 : ParseSettingsFile(path, live);
+  {
+    std::lock_guard<std::mutex> lock(g_settings_mutex);
+    g_defaults = d;
+    g_settings = live;
   }
-  std::string line;
-  int n = 0;
-  while (std::getline(in, line)) {
-    auto hash = line.find('#');
-    if (hash != std::string::npos) {
-      line.resize(hash);
-    }
-    auto eq = line.find('=');
-    if (eq == std::string::npos) {
-      continue;
-    }
-    std::string name = line.substr(0, eq);
-    name.erase(std::remove_if(name.begin(), name.end(), [](unsigned char c) { return std::isspace(c); }), name.end());
-    int action = -1;
-    for (int a = 0; a < kActionCount; ++a) {
-      if (name == kActionNames[a]) {
-        action = a;
-      }
-    }
-    if (action < 0) {
-      XELOGW("XDR: kbm: bindings: unknown action '{}'", name);
-      continue;
-    }
-    bindings_[action] = {};
-    std::istringstream keys(line.substr(eq + 1));
-    std::string key;
-    size_t i = 0;
-    while (keys >> key) {
-      uint16_t code = CodeOf(key);
-      if (!code) {
-        XELOGW("XDR: kbm: bindings: unknown key '{}' for {}", key, name);
-      } else if (i < bindings_[action].size()) {
-        bindings_[action][i++] = code;
-      }
-    }
-    ++n;
+  g_settings_version.fetch_add(1);
+  if (n >= 0) {
+    XELOGI("XDR: kbm: {} settings from '{}'", n, xe::path_to_utf8(path));
+  } else {
+    XELOGI("XDR: kbm: no settings file yet ('{}'): the defaults", xe::path_to_utf8(path));
   }
-  XELOGI("XDR: kbm: {} bindings from '{}'", n, path);
 }
 
 bool XdrKbmInputDriver::Bound(Action action) const {
-  for (uint16_t code : bindings_[action]) {
+  for (uint16_t code : cfg_.bindings[action]) {
     if (code && code != kCodeWheelUp && code != kCodeWheelDown && shared_->IsDown(code)) {
       return true;
     }
@@ -388,6 +667,7 @@ void XdrKbmInputDriver::SetCapture(bool on) {
   bool now = window()->XdrRelativeMouse();
   shared_->captured.store(now);
   XdrSetKbmCaptured(now);
+  NotifyCapture(now);
   if (on && !ok) {
     XELOGW("XDR: kbm: the mouse could not be captured on this platform");
   } else {
@@ -407,10 +687,14 @@ void XdrKbmInputDriver::RequestCapture(bool on) {
 
 void XdrKbmInputDriver::InputListener::OnKeyDown(xe::ui::KeyEvent& e) {
   uint16_t code = e.xdr_scancode();
+  if (code && !e.prev_state() && TakeRebind(code)) {  // the settings page is waiting for a key
+    e.set_handled(true);
+    return;
+  }
   if (!code || XdrKeyboardCaptured()) {
     return;
   }
-  for (uint16_t c : driver_.bindings_[kCaptureToggle]) {
+  for (uint16_t c : GetSettings().bindings[kCaptureToggle]) {
     if (c && c == code) {
       if (!e.prev_state()) {
         driver_.SetCapture(!driver_.window()->XdrRelativeMouse());
@@ -452,9 +736,17 @@ void XdrKbmInputDriver::InputListener::OnMouseDown(xe::ui::MouseEvent& e) {
   if (!code) {
     return;
   }
+  if (TakeRebind(code)) {  // the settings page is waiting for a key: a mouse button
+    e.set_handled(true);
+    return;
+  }
   auto& s = *driver_.shared_;
   if (!s.captured.load()) {
-    // The click that captures the mouse is not a game click (it would fire the weapon).
+    // The click that captures the mouse is not a game click (it would fire the weapon). A click on the settings gear / page (an
+    // ImGui window under the cursor) or with the page open captures nothing.
+    if (g_ui_wants_mouse.load() || XdrKeyboardCaptured()) {
+      return;
+    }
     if (e.button() == xe::ui::MouseEvent::Button::kLeft) {
       driver_.SetCapture(true);
       e.set_handled(true);
@@ -474,6 +766,10 @@ void XdrKbmInputDriver::InputListener::OnMouseUp(xe::ui::MouseEvent& e) {
 
 void XdrKbmInputDriver::InputListener::OnMouseWheel(xe::ui::MouseEvent& e) {
   auto& s = *driver_.shared_;
+  if (e.scroll_y() && TakeRebind(e.scroll_y() > 0 ? kCodeWheelUp : kCodeWheelDown)) {
+    e.set_handled(true);
+    return;
+  }
   if (!s.captured.load() || !e.scroll_y()) {
     return;
   }
@@ -489,6 +785,7 @@ void XdrKbmInputDriver::InputListener::OnLostFocus(xe::ui::UISetupEvent& e) {
   if (!driver_.shared_->test_mode.load()) {
     driver_.shared_->captured.store(false);
     XdrSetKbmCaptured(false);
+    NotifyCapture(false);
   }
 }
 
@@ -497,6 +794,8 @@ void XdrKbmInputDriver::InputListener::OnLostFocus(xe::ui::UISetupEvent& e) {
 // XDR_KBM_SCRIPT=<file>: lines appended to the file are input, read every 20 ms: `m <dx> <dy>` raw mouse counts, `k <KEY> <1|0>`
 // a key or mouse button (names as in a bindings file) down / up, `w <n>` wheel detents (+ up, - down).
 // `c <1|0>` runs the platform's relative-mouse switch on the UI thread (the real grab path, also in test mode) and logs the result.
+// The settings page: `u <1|0>` the capture state (test mode; u 0 shows the gear), `p <1|0>` the page open / closed, `r <action> <slot>`
+// a rebind (the next `k` key down takes it), `s <sens|ads_mult|menu_gain> <v>` / `s defaults` a saved change.
 void XdrKbmInputDriver::ScriptThread(std::string path) {
   std::streamoff pos = 0;
   std::string partial;
@@ -534,6 +833,13 @@ void XdrKbmInputDriver::ScriptThread(std::string path) {
         int on = 0;
         line >> key >> on;
         if (uint16_t code = CodeOf(key)) {
+          if (on && RebindPending(nullptr, nullptr)) {  // as a real key press: the settings page's pending rebind takes it
+            std::weak_ptr<Shared> weak = shared_;
+            window()->app_context().CallInUIThreadDeferred([weak, code] {
+              if (auto s = weak.lock(); s && s->alive.load()) TakeRebind(code);
+            });
+            continue;
+          }
           shared_->SetDown(code, on != 0);
           if (on) {
             shared_->input_events.fetch_add(1, std::memory_order_relaxed);
@@ -551,6 +857,49 @@ void XdrKbmInputDriver::ScriptThread(std::string path) {
           bool ok = window()->XdrSetRelativeMouse(on != 0);
           XELOGI("XDR: kbm: script capture {} -> {} (relative {})", on, ok ? "ok" : "refused", window()->XdrRelativeMouse());
         });
+      } else if (op == "u" && shared_->test_mode.load()) {
+        // test mode: the capture state as a click / F9 would set it (u 0 shows the settings gear)
+        int on = 1;
+        line >> on;
+        std::weak_ptr<Shared> weak = shared_;
+        window()->app_context().CallInUIThreadDeferred([weak, on] {
+          auto s = weak.lock();
+          if (!s || !s->alive.load()) return;
+          s->captured.store(on != 0);
+          XdrSetKbmCaptured(on != 0);
+          NotifyCapture(on != 0);
+          XELOGI("XDR: kbm: script capture state {}", on);
+        });
+      } else if (op == "p") {
+        // the settings page open (1) / closed (0), as its gear would
+        int on = 1;
+        line >> on;
+        std::function<void(bool)> handler;
+        {
+          std::lock_guard<std::mutex> lock(g_capture_mutex);
+          handler = g_page_request;
+        }
+        if (handler) handler(on != 0);
+        XELOGI("XDR: kbm: script settings page {} ({})", on, handler ? "ok" : "no page");
+      } else if (op == "r") {
+        // a rebind as the page starts it: r <action name> <slot 1..4>
+        std::string name;
+        int slot = 1;
+        line >> name >> slot;
+        for (int a = 0; a < kActionCount; ++a) {
+          if (name == kActionNames[a]) BeginRebind(a, slot - 1);
+        }
+      } else if (op == "s") {
+        // a mouse setting as the page sets it (saved): s <sens|ads_mult|menu_gain> <value> | s defaults
+        std::string key;
+        line >> key;
+        Settings cfg = key == "defaults" ? DefaultSettings() : GetSettings();
+        double v = 0.0;
+        if (key != "defaults" && (line >> v)) {
+          (key == "sens" ? cfg.sens : key == "ads_mult" ? cfg.ads_mult : cfg.menu_gain) = v;
+        }
+        SetSettings(cfg);
+        XELOGI("XDR: kbm: script settings {} (sens {})", key, cfg.sens);
       } else if (op == "w") {
         int n = 0;
         line >> n;
@@ -566,6 +915,11 @@ void XdrKbmInputDriver::ScriptThread(std::string path) {
 void XdrKbmInputDriver::Frame(X_INPUT_GAMEPAD& pad) {
   ++frame_;
   auto& s = *shared_;
+  // The settings page's changes, from this frame on.
+  if (uint64_t v = g_settings_version.load(); v != cfg_version_) {
+    cfg_version_ = v;
+    cfg_ = GetSettings();
+  }
 
   // The active device: the last one used.
   uint64_t pad_activity = XdrPadActivity();
@@ -707,16 +1061,16 @@ void XdrKbmInputDriver::Frame(X_INPUT_GAMEPAD& pad) {
       if (hfov > 0.05f && hfov < 3.0f && ref > 0.05) {
         scale = std::tan(hfov * 0.5) / std::tan(ref * 0.5);
         if (hfov < ref * 0.98) {
-          scale *= cvars::xdr_kbm_ads_mult;
+          scale *= cfg_.ads_mult;
         }
       }
     }
-    double rad_per_count = cvars::xdr_kbm_sens * kPi / 180.0 * scale;
+    double rad_per_count = cfg_.sens * kPi / 180.0 * scale;
     if (patch_state_ == 1) {
       look_override = true;
       double yaw = -double(dx) * rad_per_count;    // mouse right turns right: the yaw delta is negative
       double pitch = double(dy) * rad_per_count;   // mouse down looks down: the pitch delta is positive
-      if (cvars::xdr_kbm_invert_y) {
+      if (cfg_.invert_y) {
         pitch = -pitch;
       }
       WriteF32(kDYaw, float(yaw));
@@ -779,14 +1133,14 @@ void XdrKbmInputDriver::Frame(X_INPUT_GAMEPAD& pad) {
     prev_heavy_ = heavy;
   } else {
     // Menus: the mouse moves the game's own cursor (published by kbm_menu_cursor, written directly, KR-10), left click = A, right
-    // click / Esc = B, the wheel = LB / RB (tabs). The written position starts from where the game has the cursor this frame, so
-    // the game's own snapping to buttons between moves is kept. Without the cursor (no patch, none up) the mouse pushes the left
-    // stick instead.
+    // click / Esc / F1 = B, the wheel and Q / E = LB / RB (tabs). The written position starts from where the game has the cursor
+    // this frame, so the game's own snapping to buttons between moves is kept. Without the cursor (no patch, none up) the mouse
+    // pushes the left stick instead.
     bool owned = false;
     if (mouse_mode_ && cursor_obj_) {
       owned = true;
       if (dx != 0.0f || dy != 0.0f) {
-        float gain = float(cvars::xdr_kbm_menu_gain);
+        float gain = float(cfg_.menu_gain);
         uint32_t pos = cursor_obj_ + kCursorPos;
         WriteF32(pos, std::clamp(ReadF32(pos) + dx * gain, 0.0f, 1279.0f));
         WriteF32(pos + 4, std::clamp(ReadF32(pos + 4) + dy * gain, 0.0f, 719.0f));
@@ -812,10 +1166,19 @@ void XdrKbmInputDriver::Frame(X_INPUT_GAMEPAD& pad) {
   if (Bound(kJump)) buttons |= kA;
   if (Bound(kCrouch)) buttons |= kB;
   if (Bound(kSprint)) buttons |= kL3;
-  if (Bound(kReload) || Bound(kInteract)) buttons |= kX;
-  if (Bound(kGrenade)) buttons |= kLB;
-  if (Bound(kMelee)) buttons |= kRB;
-  if (Bound(kSuper)) buttons |= kLB | kRB;
+  if (in_control_) {
+    // Reload and interact are one button on the pad (X: a tap reloads, a hold interacts); the game cannot tell them apart.
+    if (Bound(kReload) || Bound(kInteract)) buttons |= kX;
+    if (Bound(kGrenade)) buttons |= kLB;
+    if (Bound(kMelee)) buttons |= kRB;
+    if (Bound(kSuper)) buttons |= kLB | kRB;
+  } else {
+    // Menus (the user, 2026-10-28): the grenade and interact keys (Q / E) are the tabs, LB / RB like the wheel; the reload key (R)
+    // is the menus' X (dismantle and the like). Super and melee do nothing here (they would press both tab buttons).
+    if (Bound(kGrenade)) buttons |= kLB;
+    if (Bound(kInteract)) buttons |= kRB;
+    if (Bound(kReload)) buttons |= kX;
+  }
   if (Bound(kGhost)) buttons |= kBack;
   if (Bound(kEmoteUp)) buttons |= kDpadUp;
   if (Bound(kEmoteDown)) buttons |= kDpadDown;

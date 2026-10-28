@@ -35,11 +35,16 @@ const bool g_xdr_record = [] {
 // XeniaDestiny (CHAT-C)
 namespace {
 std::atomic<bool> g_xdr_keyboard_captured{false};
+std::atomic<bool> g_xdr_settings_open{false};  // XeniaDestiny (KBM): the settings page (app/xdr_kbm_settings)
 }  // namespace
 
 void XdrSetKeyboardCaptured(bool captured) { g_xdr_keyboard_captured.store(captured, std::memory_order_relaxed); }
 
-bool XdrKeyboardCaptured() { return g_xdr_keyboard_captured.load(std::memory_order_relaxed); }
+void XdrSetSettingsOpen(bool open) { g_xdr_settings_open.store(open, std::memory_order_relaxed); }
+
+bool XdrKeyboardCaptured() {
+  return g_xdr_keyboard_captured.load(std::memory_order_relaxed) || g_xdr_settings_open.load(std::memory_order_relaxed);
+}
 
 // XeniaDestiny (KBM)
 namespace {

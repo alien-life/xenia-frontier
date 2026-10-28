@@ -29,6 +29,7 @@ namespace xe {
 namespace app {
 
 class NoticeOverlay;  // XeniaDestiny: xdr_notice_overlay.h
+class KbmSettingsOverlay;  // XeniaDestiny (KBM): xdr_kbm_settings.h
 class ChatOverlay;    // XeniaDestiny (CHAT-C): xdr_chat_overlay.h
 
 class EmulatorWindow {
@@ -158,6 +159,8 @@ class EmulatorWindow {
   std::unique_ptr<ui::ImGuiDrawer> imgui_drawer_;
   // XeniaDestiny: the notice overlay (app/xdr_notice_overlay.h); created only when XDR_NOTICE is set. Declared after the drawer.
   std::unique_ptr<NoticeOverlay> notice_overlay_;
+  // XeniaDestiny (KBM): the mouse-and-keyboard settings page (the gear while the mouse is free); only with --xdr_kbm.
+  std::unique_ptr<KbmSettingsOverlay> kbm_settings_;
   // XeniaDestiny (CHAT-C): the chat box (app/xdr_chat_overlay.h); created only when xdr_chat::Enabled() (XDR_NOTICE + --xdr_chat).
   std::unique_ptr<ChatOverlay> chat_overlay_;
   std::unique_ptr<DisplayConfigGameConfigLoadCallback>

@@ -29,6 +29,7 @@
 #include "xenia/base/threading.h"
 #include "xenia/cpu/processor.h"
 #include "xenia/emulator.h"
+#include "xenia/app/xdr_kbm_settings.h"    // XeniaDestiny (KBM): the settings page
 #include "xenia/app/xdr_notice_overlay.h"  // XeniaDestiny: notice overlay
 #include "xenia/app/xdr_chat_overlay.h"    // XeniaDestiny (CHAT-C): the chat box
 #include "xenia/xdr_chat.h"                // XeniaDestiny (CHAT-C)
@@ -40,6 +41,7 @@
 #include "xenia/gpu/command_processor.h"
 #include "xenia/gpu/graphics_system.h"
 #include "xenia/hid/input_system.h"  // XeniaDestiny (KBM): XdrKbmCaptured
+#include "xenia/hid/xdr_kbm/xdr_kbm_settings.h"  // XeniaDestiny (KBM): DriverActive (F1)
 #include "xenia/ui/file_picker.h"
 #include "xenia/ui/graphics_provider.h"
 #include "xenia/ui/imgui_dialog.h"
@@ -53,6 +55,7 @@
 #include "build/version.h"
 
 DECLARE_bool(debug);
+DECLARE_bool(xdr_kbm);  // XeniaDestiny (KBM): hid/xdr_kbm
 
 DEFINE_bool(fullscreen, false, "Whether to launch the emulator in fullscreen.",
             "Display");
@@ -153,6 +156,10 @@ EmulatorWindow::EmulatorWindow(Emulator* emulator,
           std::make_unique<ui::ImGuiDrawer>(window_.get(), kZOrderImGui)),
       display_config_game_config_load_callback_(
           new DisplayConfigGameConfigLoadCallback(*emulator, *this)) {
+  // XeniaDestiny (KBM): the settings page (the gear while the mouse is free), only with --xdr_kbm.
+  if (cvars::xdr_kbm) {
+    kbm_settings_ = std::make_unique<KbmSettingsOverlay>(imgui_drawer_.get(), app_context_);
+  }
   // XeniaDestiny: the notice overlay and its client, only when XDR_NOTICE is set (nothing is created otherwise).
   if (xdr_notice::Enabled()) {
     imgui_drawer_->AddFontsForXdrNotice();
@@ -895,6 +902,10 @@ void EmulatorWindow::OnKeyDown(ui::KeyEvent& e) {
     } break;
 
     case ui::VirtualKey::kF1: {
+      // XeniaDestiny (KBM): F1 opens the game's character menu (with Esc), not the FAQ.
+      if (xe::hid::xdr_kbm::DriverActive()) {
+        return;
+      }
       ShowFAQ();
     } break;
 

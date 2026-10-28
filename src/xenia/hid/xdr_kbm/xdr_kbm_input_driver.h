@@ -23,6 +23,7 @@
 #include <thread>
 
 #include "xenia/hid/input_driver.h"
+#include "xenia/hid/xdr_kbm/xdr_kbm_settings.h"
 #include "xenia/ui/window_listener.h"
 
 namespace xe {
@@ -30,44 +31,6 @@ namespace hid {
 namespace xdr_kbm {
 
 // Game actions a key or mouse button can be bound to.
-enum Action : uint8_t {
-  kMoveForward,
-  kMoveBack,
-  kMoveLeft,
-  kMoveRight,
-  kWalk,
-  kFire,
-  kAim,
-  kJump,
-  kCrouch,
-  kSprint,
-  kReload,
-  kInteract,
-  kGrenade,
-  kMelee,
-  kSuper,
-  kWeaponSwitch,
-  kHeavy,
-  kGhost,
-  kEmoteUp,
-  kEmoteDown,
-  kEmoteLeft,
-  kEmoteRight,
-  kMenu,
-  kHighlight,
-  kCaptureToggle,
-  kActionCount
-};
-
-// Input codes: 1-255 = evdev key codes; 256+ = mouse buttons and the wheel.
-constexpr uint16_t kCodeMouse1 = 256;  // left
-constexpr uint16_t kCodeMouse2 = 257;  // right
-constexpr uint16_t kCodeMouse3 = 258;  // middle
-constexpr uint16_t kCodeMouse4 = 259;  // side, back
-constexpr uint16_t kCodeMouse5 = 260;  // side, forward
-constexpr uint16_t kCodeWheelUp = 261;
-constexpr uint16_t kCodeWheelDown = 262;
-constexpr uint16_t kCodeCount = 264;
 
 class XdrKbmInputDriver final : public InputDriver {
  public:
@@ -104,13 +67,16 @@ class XdrKbmInputDriver final : public InputDriver {
   void SetCapture(bool on);          // UI thread
   void RequestCapture(bool on);      // any thread (deferred to the UI thread)
   void ScriptThread(std::string path);
-  bool Bound(Action action) const;   // any key / button bound to it is down
+  bool Bound(Action action) const;   // any key / button bound to it is down (the frame's settings snapshot)
   void Frame(X_INPUT_GAMEPAD& pad);  // game thread, once per user-0 read
 
   std::shared_ptr<Shared> shared_;
   InputListener listener_;
   bool listening_ = false;
-  std::array<std::array<uint16_t, 4>, kActionCount> bindings_ = {};
+
+  // Game-thread snapshot of the live settings (xdr_kbm_settings.h), refreshed at the start of a frame when they changed.
+  Settings cfg_;
+  uint64_t cfg_version_ = 0;
 
   // Game-thread state (Frame).
   uint64_t frame_ = 0;

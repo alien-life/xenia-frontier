@@ -39,6 +39,9 @@ XdrPadSample XdrLastPadUser0();
 // XeniaDestiny (CHAT-C): the chat box is open and owns the keyboard: keyboard-to-pad drivers (winkey) report a neutral pad and no
 // keystrokes while this is true. A controller stays live. Set on the UI thread by the chat overlay; false unless the chat is open.
 void XdrSetKeyboardCaptured(bool captured);
+// XeniaDestiny (KBM): the mouse-and-keyboard settings page is open: the same as the chat box for the keys (XdrKeyboardCaptured is
+// either), kept apart so the chat closing does not end it.
+void XdrSetSettingsOpen(bool open);
 bool XdrKeyboardCaptured();
 
 // XeniaDestiny (KBM, research/kbm/PLAN_KBM.md 3.1): with a mouse-and-keyboard driver loaded, GetState merges the drivers' states

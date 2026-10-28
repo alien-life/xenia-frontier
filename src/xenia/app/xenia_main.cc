@@ -54,7 +54,8 @@
 #include "xenia/hid/nop/nop_hid.h"
 #if !XE_PLATFORM_ANDROID
 #include "xenia/hid/sdl/sdl_hid.h"
-#include "xenia/hid/xdr_kbm/xdr_kbm_hid.h"  // XeniaDestiny (KBM)
+#include "xenia/hid/xdr_kbm/xdr_kbm_hid.h"       // XeniaDestiny (KBM)
+#include "xenia/hid/xdr_kbm/xdr_kbm_settings.h"  // XeniaDestiny (KBM): the settings file's path
 #include "xenia/xdr_notice.h"               // XeniaDestiny (KBM): input_mode
 #endif  // !XE_PLATFORM_ANDROID
 #if XE_PLATFORM_WIN32
@@ -446,6 +447,8 @@ bool EmulatorApp::OnInitialize() {
   }
   storage_root = std::filesystem::absolute(storage_root);
   XELOGI("Storage root: {}", xe::path_to_utf8(storage_root));
+  // XeniaDestiny (KBM): the player's mouse-and-keyboard settings (the settings page) live beside the config.
+  xe::hid::xdr_kbm::SetSettingsPath(storage_root / "xdr_kbm.txt");
 
   config::SetupConfig(storage_root);
 
