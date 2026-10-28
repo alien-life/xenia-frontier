@@ -12,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <mutex>
 #include <sstream>
 
@@ -72,6 +73,12 @@ constexpr uint32_t kCursorObj = kData + 0x20, kCursorCount = kData + 0x24;
 constexpr uint32_t kCursorVtable = 0x82047DD0, kCursorPos = 0x230;
 constexpr int kCursorIdleFrames = 4;  // frames without a cursor update before the mouse falls back to the stick
 
+// The raid sword in hand (NOTES_KBM_R KR-14): the HUD's record of the held weapon, in the image's data (memory diff over pickups and
+// drops, runs kbm-sword4 / kbm-sword5): its definition handle (the rifle 80AA2BFE in both sessions, the Sword of Crota relic 80AA9D0F)
+// and its magazine as shown (a float; -1 = the infinite ammo of a relic).
+constexpr uint32_t kHudWeaponDef = 0x8353FCA8, kHudWeaponMag = 0x8353FCC4;
+constexpr uint32_t kSwordDef = 0x80AA9D0F;
+
 constexpr double kPi = 3.14159265358979323846;
 constexpr int kMenuAfterFrames = 4;  // frames without the look update before the controls switch to the menu layout
 
@@ -108,21 +115,25 @@ const KeyName kKeyNames[] = {
     {"WHEELUP", kCodeWheelUp}, {"WHEELDOWN", kCodeWheelDown},
 };
 
-const char* const kActionNames[kActionCount] = {
+const char* const kActionNames[] = {
     "move_forward", "move_back",  "move_left",  "move_right", "walk",          "fire",       "aim",
     "jump",         "crouch",     "sprint",     "reload",     "interact",      "grenade",    "melee",
     "super",        "weapon_switch", "heavy",   "ghost",      "emote_up",      "emote_down", "emote_left",
-    "emote_right",  "menu",       "highlight",  "capture_toggle",
+    "emote_right",  "menu",       "highlight",  "pad_x",         "pad_y",      "pad_b",      "sword_light",
+    "sword_heavy",  "capture_toggle",
 };
+static_assert(std::size(kActionNames) == kActionCount, "one entry per Action");
 
 // The settings page's names for the actions (kActionNames are the file's).
-const char* const kActionLabels[kActionCount] = {
+const char* const kActionLabels[] = {
     "Move forward",  "Move back",     "Move left",       "Move right",     "Walk (hold)",     "Fire",
     "Aim down sights", "Jump",        "Crouch",          "Sprint",         "Reload",          "Interact (hold)",
     "Grenade",       "Melee",         "Super",           "Switch weapon",  "Heavy weapon",    "Ghost",
-    "Emote up",      "Emote down",    "Emote left",      "Emote right",    "Menu (character)", "Highlight",
+    "Emote up",      "Emote down",    "Emote left",      "Emote right",    "Menu (character)", "Highlight / inspect (R3)",
+    "X button (as on screen)", "Y button (as on screen)", "B button (as on screen)", "Sword: light swing", "Sword: heavy attack",
     "Release / capture the mouse",
 };
+static_assert(std::size(kActionLabels) == kActionCount, "one entry per Action");
 
 uint16_t CodeOf(std::string name) {
   for (char& c : name) {
@@ -207,7 +218,13 @@ void BindDefaults(Settings& s) {
   bind(kEmoteLeft, {105});
   bind(kEmoteRight, {106});
   bind(kMenu, {1, 59});              // Esc, F1
-  bind(kHighlight, {kCodeMouse5});
+  bind(kHighlight, {kCodeMouse3, 23, kCodeMouse5});  // middle button, I, side button (R3: inspect a player in the Tower)
+  // The pad's buttons by their letters, as the game's prompts show them: Y (orbit, the subclass / perk screens), X, B.
+  bind(kPadX, {45});                 // X
+  bind(kPadY, {21});                 // Y
+  bind(kPadB, {48});                 // B
+  bind(kSwordLight, {kCodeMouse1});  // the raid sword: light swing (RB) on the left button
+  bind(kSwordHeavy, {kCodeMouse2});  //                 heavy attack (RT) on the right button
   bind(kCaptureToggle, {67});        // F9
 }
 
@@ -996,6 +1013,22 @@ void XdrKbmInputDriver::Frame(X_INPUT_GAMEPAD& pad) {
     }
   }
 
+  // The raid sword: the mouse buttons swing it (light / heavy) instead of firing and aiming.
+  if (patch_state_ == 1) {
+    uint32_t def = ReadU32(kHudWeaponDef);
+    bool sword = def == kSwordDef;
+    if (sword != sword_held_) {
+      sword_held_ = sword;
+      XELOGI("XDR: kbm: {}", sword ? "sword in hand: the mouse buttons swing it (light / heavy)" : "sword put away");
+    }
+    // another relic (infinite ammo, another handle) keeps fire / aim; its handle is logged once, so it can be added
+    bool relic = !sword && ReadF32(kHudWeaponMag) == -1.0f;
+    if (relic && def != other_relic_logged_) {
+      other_relic_logged_ = def;
+      XELOGI("XDR: kbm: a relic in hand (weapon {:08X}, not the sword): the mouse stays fire / aim", def);
+    }
+  }
+
   // The free menu cursor: its update counts once per frame while one is up (kbm_menu_cursor).
   if (cursor_patch_) {
     uint32_t c = ReadU32(kCursorCount);
@@ -1092,14 +1125,6 @@ void XdrKbmInputDriver::Frame(X_INPUT_GAMEPAD& pad) {
       WriteF32(kDYaw, 0.0f);
       WriteF32(kDPitch, 0.0f);
     }
-    if (diag_) {
-      int16_t mrx = 0, mry = 0;
-      XdrLastMergedRightStick(&mrx, &mry);
-      XELOGI("XDR: kbm diag f={} mode={} ctl={} dx={:.2f} dy={:.2f} dyaw={:.6f} dpitch={:.6f} gate={} rs={},{} fire={} aim={} sprint={} "
-             "a_count={}",
-             frame_, mouse_mode_ ? "kbm" : "pad", in_control_ ? 1 : 0, dx, dy, diag_yaw, diag_pitch, look_override ? 1 : 0, mrx, mry,
-             Bound(kFire) ? 1 : 0, Bound(kAim) ? 1 : 0, Bound(kSprint) ? 1 : 0, last_a_count_);
-    }
   }
 
   // The pad state.
@@ -1116,8 +1141,14 @@ void XdrKbmInputDriver::Frame(X_INPUT_GAMEPAD& pad) {
     ly *= 0.5f;
   }
   if (in_control_) {
-    if (Bound(kFire)) rt = 255;
-    if (Bound(kAim)) lt = 255;
+    if (sword_held_) {
+      // The raid sword (the user, 2026-10-28): the light swing (the pad's RB) and the heavy attack (RT) on the mouse buttons.
+      if (Bound(kSwordLight)) buttons |= kRB;
+      if (Bound(kSwordHeavy)) rt = 255;
+    } else {
+      if (Bound(kFire)) rt = 255;
+      if (Bound(kAim)) lt = 255;
+    }
     if (Bound(kMenu)) buttons |= kStart;
     // Weapon switch: a short tap of Y per press or wheel detent; heavy: Y held (at least 2/3 s, the game's heavy hold).
     bool sw = Bound(kWeaponSwitch);
@@ -1180,6 +1211,9 @@ void XdrKbmInputDriver::Frame(X_INPUT_GAMEPAD& pad) {
     if (Bound(kReload)) buttons |= kX;
   }
   if (Bound(kGhost)) buttons |= kBack;
+  if (Bound(kPadX)) buttons |= kX;
+  if (Bound(kPadY)) buttons |= kY;
+  if (Bound(kPadB)) buttons |= kB;
   if (Bound(kEmoteUp)) buttons |= kDpadUp;
   if (Bound(kEmoteDown)) buttons |= kDpadDown;
   if (Bound(kEmoteLeft)) buttons |= kDpadLeft;
@@ -1209,6 +1243,15 @@ void XdrKbmInputDriver::Frame(X_INPUT_GAMEPAD& pad) {
   pad.thumb_ly = Axis(ly);
   pad.thumb_rx = Axis(rx);
   pad.thumb_ry = Axis(ry);
+
+  if (diag_ && patch_state_ == 1) {
+    int16_t mrx = 0, mry = 0;
+    XdrLastMergedRightStick(&mrx, &mry);
+    XELOGI("XDR: kbm diag f={} mode={} ctl={} dx={:.2f} dy={:.2f} dyaw={:.6f} dpitch={:.6f} gate={} rs={},{} fire={} aim={} sprint={} "
+           "a_count={} out={:04X} lt={} rt={} sword={}",
+           frame_, mouse_mode_ ? "kbm" : "pad", in_control_ ? 1 : 0, dx, dy, diag_yaw, diag_pitch, look_override ? 1 : 0, mrx, mry,
+           Bound(kFire) ? 1 : 0, Bound(kAim) ? 1 : 0, Bound(kSprint) ? 1 : 0, last_a_count_, buttons, lt, rt, sword_held_ ? 1 : 0);
+  }
 
   if (s.test_mode.load() && frame_ - stats_frame_ >= 150) {
     XELOGI("XDR: kbm: stats frame {} mode {} control {} patch {} counts {:.0f} a_count {}", frame_,

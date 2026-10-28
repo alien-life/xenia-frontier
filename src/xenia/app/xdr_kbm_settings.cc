@@ -198,7 +198,7 @@ void KbmSettingsDialog::DrawPage(ImGuiIO& io, float s) {
     ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.35f, 1.0f), "Press a key, a mouse button or the wheel for \"%s\"   (Esc: cancel, Backspace: clear)",
                        kbm::ActionLabel(pending_action));
   } else {
-    ImGui::TextDisabled("Click a key to change it; right-click clears it. Menus: Q / E switch tabs, R is X.");
+    ImGui::TextDisabled("Click a key to change it; right-click clears it. Menus: Q / E switch tabs; X / Y / B as on screen.");
   }
   const float footer = ImGui::GetFrameHeightWithSpacing() * 2.6f;
   const ImGuiTableFlags tflags = ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY |

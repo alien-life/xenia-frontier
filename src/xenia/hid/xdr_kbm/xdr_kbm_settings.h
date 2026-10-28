@@ -46,6 +46,11 @@ enum Action : uint8_t {
   kEmoteRight,
   kMenu,
   kHighlight,
+  kPadX,         // the keys named like the pad's buttons, as the game's prompts show them (the user, 2026-10-28)
+  kPadY,
+  kPadB,
+  kSwordLight,   // the raid sword in hand: its light swing (RB) and heavy attack (RT) on the mouse
+  kSwordHeavy,
   kCaptureToggle,
   kActionCount
 };
