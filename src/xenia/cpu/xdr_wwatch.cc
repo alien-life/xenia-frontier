@@ -10,7 +10,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <ctime>
 #include <string>
+#include <thread>
 
 #include "xenia/base/exception_handler.h"
 #include "xenia/base/logging.h"
@@ -64,6 +66,17 @@ std::atomic<uint32_t> g_hit_count{0};  // hits recorded in the handler
 uint32_t g_polled = 0;                 // hits logged by Poll (command processor thread)
 bool g_cap_logged = false;
 std::atomic<uintptr_t> g_pending_page{0};  // host page single-stepped now
+// XeniaDestiny (KBM drift probe): when this watch last released its pages (Control, the cap). A store that faulted on one of them
+// just before the release reaches the handler after it; within this window the handler lets it through instead of handing
+// Xenia's own handler a fault it does not own (run kbm-drift3 crashed so at a re-arm). Later faults there are Xenia's again.
+std::atomic<int64_t> g_release_ns{0};
+constexpr int64_t kReleaseWindowNs = 200 * 1000 * 1000;
+
+int64_t NowNs() {
+  timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);  // async-signal-safe
+  return int64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec;
+}
 std::atomic<int32_t> g_pending_hit{-1};    // hit index it belongs to (-1: none)
 struct sigaction g_old_trap;
 
@@ -76,7 +89,7 @@ void ProtectPages(bool protect) {
 
 // Runs before the emulator's own handler (InstallFirst).
 bool OnException(Exception* ex, void* /*data*/) {
-  if (!g_armed.load(std::memory_order_relaxed)) {
+  if (!g_installed.load(std::memory_order_relaxed)) {
     return false;
   }
   if (ex->code() != Exception::Code::kAccessViolation ||
@@ -100,12 +113,21 @@ bool OnException(Exception* ex, void* /*data*/) {
   if (!watched_page) {
     return false;
   }
+  if (!g_armed.load()) {
+    // released meanwhile (see g_release_ns): the store goes through, the page stays writable
+    if (NowNs() - g_release_ns.load() > kReleaseWindowNs) {
+      return false;
+    }
+    mprotect(reinterpret_cast<void*>(fault & ~(kPage - 1)), kPage, PROT_READ | PROT_WRITE);
+    return true;
+  }
   HostThreadContext* ctx = ex->thread_context();
   int32_t hit_index = -1;
   if (guest >= g_watch_lo && guest < g_watch_hi) {
     uint32_t n = g_hit_count.fetch_add(1, std::memory_order_relaxed);
     if (n >= g_max_hits) {
       // Cap reached: release every page; the store then completes on the retry.
+      g_release_ns.store(NowNs());
       g_armed.store(false);
       ProtectPages(false);
       return true;
@@ -129,7 +151,7 @@ bool OnException(Exception* ex, void* /*data*/) {
 
 void OnTrap(int /*sig*/, siginfo_t* /*info*/, void* context) {
   ucontext_t* uc = static_cast<ucontext_t*>(context);
-  uintptr_t page = g_pending_page.exchange(0);
+  uintptr_t page = g_pending_page.load();
   if (!page) {
     return;  // not ours
   }
@@ -147,8 +169,11 @@ void OnTrap(int /*sig*/, siginfo_t* /*info*/, void* context) {
     h.range_words = words;
     h.value_done = 1;
   }
-  mprotect(reinterpret_cast<void*>(page), kPage, PROT_READ);
+  if (g_armed.load()) {  // released meanwhile (Control): leave the page writable
+    mprotect(reinterpret_cast<void*>(page), kPage, PROT_READ);
+  }
   uc->uc_mcontext.gregs[REG_EFL] &= ~static_cast<greg_t>(kTrapFlag);
+  g_pending_page.store(0);  // last: Control waits for this before its second release
 }
 
 }  // namespace
@@ -160,8 +185,15 @@ void SetProcessor(Processor* processor, Memory* memory) {
 
 void Control(uint32_t guest_address, uint32_t length, uint32_t max_hits) {
   if (g_armed.load()) {
+    g_release_ns.store(NowNs());
     g_armed.store(false);
     ProtectPages(false);
+    // a store's single step may still re-protect its page (OnTrap read g_armed before the release): let it finish, release again
+    for (int i = 0; i < 10000 && g_pending_page.load() != 0; ++i) {
+      std::this_thread::yield();
+    }
+    ProtectPages(false);
+    g_release_ns.store(NowNs());
   }
   if (guest_address == 0 || !g_processor || !g_memory) {
     XELOGI("XDR: wwatch off");
