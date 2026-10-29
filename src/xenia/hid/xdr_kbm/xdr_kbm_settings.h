@@ -49,6 +49,7 @@ enum Action : uint8_t {
   kPadX,         // the keys named like the pad's buttons, as the game's prompts show them (the user, 2026-10-28)
   kPadY,
   kPadB,
+  kPadStart,     // the pad's Start in every mode, orbit included (F1; the user, 2026-10-29: "f1 always acting as start")
   kSwordLight,   // the raid sword in hand: its light swing (RB) and heavy attack (RT) on the mouse
   kSwordHeavy,
   kCaptureToggle,

@@ -902,7 +902,7 @@ void EmulatorWindow::OnKeyDown(ui::KeyEvent& e) {
     } break;
 
     case ui::VirtualKey::kF1: {
-      // XeniaDestiny (KBM): F1 opens the game's character menu (with Esc), not the FAQ.
+      // XeniaDestiny (KBM): F1 is the game's Start (the character menu, orbit included), not the FAQ.
       if (xe::hid::xdr_kbm::DriverActive()) {
         return;
       }

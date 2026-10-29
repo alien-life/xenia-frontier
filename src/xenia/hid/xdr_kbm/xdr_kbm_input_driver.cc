@@ -119,8 +119,8 @@ const char* const kActionNames[] = {
     "move_forward", "move_back",  "move_left",  "move_right", "walk",          "fire",       "aim",
     "jump",         "crouch",     "sprint",     "reload",     "interact",      "grenade",    "melee",
     "super",        "weapon_switch", "heavy",   "ghost",      "emote_up",      "emote_down", "emote_left",
-    "emote_right",  "menu",       "highlight",  "pad_x",         "pad_y",      "pad_b",      "sword_light",
-    "sword_heavy",  "capture_toggle",
+    "emote_right",  "menu",       "highlight",  "pad_x",         "pad_y",      "pad_b",      "pad_start",
+    "sword_light",  "sword_heavy", "capture_toggle",
 };
 static_assert(std::size(kActionNames) == kActionCount, "one entry per Action");
 
@@ -129,9 +129,9 @@ const char* const kActionLabels[] = {
     "Move forward",  "Move back",     "Move left",       "Move right",     "Walk (hold)",     "Fire",
     "Aim down sights", "Jump",        "Crouch",          "Sprint",         "Reload",          "Interact (hold)",
     "Grenade",       "Melee",         "Super",           "Switch weapon",  "Heavy weapon",    "Ghost",
-    "Emote up",      "Emote down",    "Emote left",      "Emote right",    "Menu (character)", "Highlight / inspect (R3)",
-    "X button (as on screen)", "Y button (as on screen)", "B button (as on screen)", "Sword: light swing", "Sword: heavy attack",
-    "Release / capture the mouse",
+    "Emote up",      "Emote down",    "Emote left",      "Emote right",    "Menu (character; back in menus)", "Highlight / inspect (R3)",
+    "X button (as on screen)", "Y button (as on screen)", "B button (as on screen)", "Start (character menu, also in orbit)",
+    "Sword: light swing", "Sword: heavy attack", "Release / capture the mouse",
 };
 static_assert(std::size(kActionLabels) == kActionCount, "one entry per Action");
 
@@ -184,7 +184,8 @@ void NotifyCapture(bool captured) {
   }
 }
 
-// The built-in layout (PLAN_KBM 3.6, the user's 2026-10-28 list: E interact, R reload, F super, Esc / F1 menu).
+// The built-in layout (PLAN_KBM 3.6, the user's 2026-10-28 list: E interact, R reload, F super, Esc / F1 menu; 2026-10-29: F1 is
+// Start everywhere, orbit included, Esc stays the menu key that is B in menus).
 void BindDefaults(Settings& s) {
   s.bindings = {};
   auto bind = [&s](Action a, std::initializer_list<uint16_t> codes) {
@@ -217,12 +218,13 @@ void BindDefaults(Settings& s) {
   bind(kEmoteDown, {108});
   bind(kEmoteLeft, {105});
   bind(kEmoteRight, {106});
-  bind(kMenu, {1, 59});              // Esc, F1
+  bind(kMenu, {1});                  // Esc
   bind(kHighlight, {kCodeMouse3, 23, kCodeMouse5});  // middle button, I, side button (R3: inspect a player in the Tower)
   // The pad's buttons by their letters, as the game's prompts show them: Y (orbit, the subclass / perk screens), X, B.
   bind(kPadX, {45});                 // X
   bind(kPadY, {21});                 // Y
   bind(kPadB, {48});                 // B
+  bind(kPadStart, {59});             // F1: Start in every mode (orbit is a menu, where the menu key is B)
   bind(kSwordLight, {kCodeMouse1});  // the raid sword: light swing (RB) on the left button
   bind(kSwordHeavy, {kCodeMouse2});  //                 heavy attack (RT) on the right button
   bind(kCaptureToggle, {67});        // F9
@@ -1214,6 +1216,7 @@ void XdrKbmInputDriver::Frame(X_INPUT_GAMEPAD& pad) {
   if (Bound(kPadX)) buttons |= kX;
   if (Bound(kPadY)) buttons |= kY;
   if (Bound(kPadB)) buttons |= kB;
+  if (Bound(kPadStart)) buttons |= kStart;
   if (Bound(kEmoteUp)) buttons |= kDpadUp;
   if (Bound(kEmoteDown)) buttons |= kDpadDown;
   if (Bound(kEmoteLeft)) buttons |= kDpadLeft;
